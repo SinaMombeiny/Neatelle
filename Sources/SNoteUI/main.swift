@@ -126,7 +126,18 @@ private struct SoftTextEditor: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let textView = SoftCaretTextView(frame: .zero)
+        let textStorage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        let textContainer = NSTextContainer(
+            containerSize: NSSize(
+                width: CGFloat.greatestFiniteMagnitude,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+        )
+        layoutManager.addTextContainer(textContainer)
+        textStorage.addLayoutManager(layoutManager)
+
+        let textView = SoftCaretTextView(frame: .zero, textContainer: textContainer)
         textView.delegate = context.coordinator
         textView.string = text
         textView.font = font
@@ -206,8 +217,8 @@ private struct SoftTextEditor: NSViewRepresentable {
 private final class SoftCaretTextView: NSTextView {
     private var caretLayer: CALayer?
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
+    override init(frame frameRect: NSRect, textContainer container: NSTextContainer?) {
+        super.init(frame: frameRect, textContainer: container)
         installCaretLayer()
     }
 
