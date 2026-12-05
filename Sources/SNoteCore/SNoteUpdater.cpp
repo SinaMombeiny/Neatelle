@@ -322,36 +322,26 @@ std::string normalizedVersion(std::string value) {
     return value;
 }
 
+int snote_ed25519_verify(const unsigned char *signature, size_t signatureLength,
+                         const unsigned char *message, size_t messageLength,
+                         const unsigned char *publicKey, size_t publicKeyLength);
+
 bool verifyArchive(const std::filesystem::path &archive,
                    const std::filesystem::path &signature,
-                   const std::filesystem::path &staging) {
-    auto signatureText = readText(signature);
-    if (!signatureText) return false;
-    auto signatureBytes = base64Decode(*signatureText);
-    auto publicKey = base64Decode(kPublicKeyBase64);
-    if (!signatureBytes || !publicKey || publicKey->size() != 32) return false;
+                   const std::filesystem::path &) {
+    const auto signatureText = readText(signature);
+    const auto archiveData = readText(archive);
+    const auto signatureBytes = signatureText ? base64Decode(*signatureText) : std::nullopt;
+    const auto publicKey = base64Decode(kPublicKeyBase64);
+    if (!archiveData || !signatureBytes || !publicKey ||
+        signatureBytes->size() != 64 || publicKey->size() != 32) {
+        return false;
+    }
 
-    std::array<unsigned char, 44> der{};
-    const unsigned char prefix[] = {
-        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
-    };
-    std::copy(std::begin(prefix), std::end(prefix), der.begin());
-    std::copy(publicKey->begin(), publicKey->end(), der.begin() + sizeof(prefix));
-    const std::string pem = "-----BEGIN PUBLIC KEY-----\n" +
-        base64Encode(der.data(), der.size()) +
-        "\n-----END PUBLIC KEY-----\n";
-    const auto publicKeyPath = staging / "snote-update-public.pem";
-    const auto signatureBinaryPath = staging / "snote-update-signature.bin";
-    if (!writeText(publicKeyPath, pem)) return false;
-    std::ofstream binary(signatureBinaryPath, std::ios::binary | std::ios::trunc);
-    binary.write(reinterpret_cast<const char *>(signatureBytes->data()),
-                 static_cast<std::streamsize>(signatureBytes->size()));
-    binary.close();
-    if (!binary) return false;
-
-    return runCommand({"/usr/bin/openssl", "pkeyutl", "-verify", "-pubin",
-                       "-inkey", publicKeyPath.string(), "-rawin", "-in", archive.string(),
-                       "-sigfile", signatureBinaryPath.string()});
+    return snote_ed25519_verify(
+        signatureBytes->data(), signatureBytes->size(),
+        reinterpret_cast<const unsigned char *>(archiveData->data()), archiveData->size(),
+        publicKey->data(), publicKey->size()) == 0;
 }
 
 std::filesystem::path makeStagingDirectory(const std::string &prefix) {
