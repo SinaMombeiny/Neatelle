@@ -17,7 +17,7 @@ struct SNoteApp: App {
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(after: .systemServices) {
-                Button("Update SNote") {
+                Button("Check for Updates...") {
                     SNoteCore.checkForUpdates()
                 }
             }
