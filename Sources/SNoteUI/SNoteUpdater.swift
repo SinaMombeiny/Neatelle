@@ -78,7 +78,7 @@ final class SNoteUpdater: NSObject {
         try signature.write(to: signatureFile, options: .atomic)
 
         let extractedApp = staging.appendingPathComponent("SNote.app", isDirectory: true)
-        try Self.run("/usr/bin/ditto", arguments: ["-x", "-k", archiveOnDisk.path, staging.path])
+        try Self.runInstallerCommand("/usr/bin/ditto", arguments: ["-x", "-k", archiveOnDisk.path, staging.path])
 
         guard let downloadedBundle = Bundle(url: extractedApp),
               downloadedBundle.bundleIdentifier == bundleIdentifier,
@@ -90,7 +90,7 @@ final class SNoteUpdater: NSObject {
         }
 
         // Only clear download quarantine after the signed archive has been verified.
-        try? Self.run("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", extractedApp.path])
+        try? Self.runInstallerCommand("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", extractedApp.path])
 
         let destination = Bundle.main.bundleURL.standardizedFileURL
         let parent = destination.deletingLastPathComponent()
