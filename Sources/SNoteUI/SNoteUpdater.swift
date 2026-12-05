@@ -138,7 +138,8 @@ final class SNoteUpdater: NSObject {
         let backup = parent.appendingPathComponent(".SNote-previous-\(UUID().uuidString).app", isDirectory: true)
 
         do {
-            guard let signatureText = String(contentsOf: signatureURL, encoding: .utf8)
+            let signatureContents = try String(contentsOf: signatureURL, encoding: .utf8)
+            guard let signatureText = signatureContents
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .nonEmpty,
                   let signature = Data(base64Encoded: signatureText) else {
