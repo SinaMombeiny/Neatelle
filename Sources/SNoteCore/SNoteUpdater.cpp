@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -40,6 +41,7 @@ constexpr char kPublicKeyBase64[] = "6V1bMwRYCZynKPPksgPvF7xuejCxC9bSTqiZR4RVzYY
 
 std::mutex updaterMutex;
 bool updaterRunning = false;
+std::atomic<UpdateMessageCallback> messageCallback{nullptr};
 
 struct CFReleaser {
     void operator()(const void *value) const {
@@ -308,6 +310,10 @@ std::string bundleString(const std::filesystem::path &app, CFStringRef key) {
 }
 
 void showMessage(const std::string &title, const std::string &message) {
+    if (const auto callback = messageCallback.load()) {
+        callback(title.c_str(), message.c_str());
+        return;
+    }
     CFStringRef heading = CFStringCreateWithCString(
         kCFAllocatorDefault, title.c_str(), kCFStringEncodingUTF8);
     CFStringRef body = CFStringCreateWithCString(
@@ -512,6 +518,10 @@ void checkForUpdatesWorker() {
 }
 
 } // namespace
+
+void setUpdateMessageCallback(UpdateMessageCallback callback) {
+    messageCallback.store(callback);
+}
 
 void checkForUpdates() {
     {
