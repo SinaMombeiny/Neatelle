@@ -1,0 +1,272 @@
+import AppKit
+import CryptoKit
+import Foundation
+
+@MainActor
+final class SNoteUpdater: NSObject {
+    static let shared = SNoteUpdater()
+
+    private let publicKey = Data(base64Encoded: "6V1bMwRYCZynKPPksgPvF7xuejCxC9bSTqiZR4RVzYY=")!
+    private let bundleIdentifier = "com.sinamombeiny.snote"
+    private let repository = "SinaMombeiny/SNote"
+    private var isChecking = false
+
+    func checkForUpdates() {
+        guard !isChecking else { return }
+        isChecking = true
+        Task {
+            defer { isChecking = false }
+            do {
+                try await downloadAndInstallIfNeeded()
+            } catch {
+                showMessage("Update SNote", message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func downloadAndInstallIfNeeded() async throws {
+        let apiURL = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
+        var request = URLRequest(url: apiURL)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("SNote macOS updater", forHTTPHeaderField: "User-Agent")
+
+        let (releaseData, response) = try await URLSession.shared.data(for: request)
+        try requireHTTP200(response)
+        let release = try JSONDecoder().decode(GitHubRelease.self, from: releaseData)
+
+        guard let installedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else {
+            throw UpdateError.missingInstalledVersion
+        }
+        guard isNewer(release.tagName, than: installedVersion) else {
+            showMessage("Update SNote", message: "SNote is already up to date.")
+            return
+        }
+
+        guard let archiveAsset = release.assets.first(where: { $0.name == "SNote-macOS.zip" }),
+              let signatureAsset = release.assets.first(where: { $0.name == "SNote-macOS.zip.sig" }),
+              let archiveURL = URL(string: archiveAsset.browserDownloadURL),
+              let signatureURL = URL(string: signatureAsset.browserDownloadURL) else {
+            throw UpdateError.missingReleaseAssets
+        }
+
+        let (signatureData, signatureResponse) = try await URLSession.shared.data(from: signatureURL)
+        try requireHTTP200(signatureResponse)
+        guard let signatureText = String(data: signatureData, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              let signature = Data(base64Encoded: signatureText) else {
+            throw UpdateError.invalidSignature
+        }
+
+        let (archiveURLOnDisk, archiveResponse) = try await URLSession.shared.download(from: archiveURL)
+        try requireHTTP200(archiveResponse)
+
+        let key = try Curve25519.Signing.PublicKey(rawRepresentation: publicKey)
+        let archive = try Data(contentsOf: archiveURLOnDisk, options: .mappedIfSafe)
+        guard key.isValidSignature(signature, for: archive) else {
+            throw UpdateError.signatureCheckFailed
+        }
+
+        let staging = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SNote-update-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: staging) }
+
+        let extractedApp = staging.appendingPathComponent("SNote.app", isDirectory: true)
+        try run("/usr/bin/ditto", arguments: ["-x", "-k", archiveURLOnDisk.path, staging.path])
+
+        guard let downloadedBundle = Bundle(url: extractedApp),
+              downloadedBundle.bundleIdentifier == bundleIdentifier,
+              let downloadedVersion = downloadedBundle.infoDictionary?["CFBundleShortVersionString"] as? String,
+              isNewer(downloadedVersion, than: installedVersion) else {
+            throw UpdateError.invalidApplication
+        }
+
+        let destination = Bundle.main.bundleURL.standardizedFileURL
+        let parent = destination.deletingLastPathComponent()
+        guard FileManager.default.isWritableFile(atPath: parent.path),
+              FileManager.default.isWritableFile(atPath: destination.path) else {
+            throw UpdateError.installLocationNotWritable
+        }
+
+        let process = Process()
+        guard let executable = Bundle.main.executableURL else {
+            throw UpdateError.missingExecutable
+        }
+        process.executableURL = executable
+        process.arguments = [
+            "--snote-install-update",
+            extractedApp.path,
+            destination.path,
+            String(ProcessInfo.processInfo.processIdentifier)
+        ]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        NSApp.terminate(nil)
+    }
+
+    static func runInstallerIfNeeded() -> Bool {
+        let arguments = CommandLine.arguments
+        guard arguments.count == 5, arguments[1] == "--snote-install-update" else {
+            return false
+        }
+
+        let staged = URL(fileURLWithPath: arguments[2])
+        let destination = URL(fileURLWithPath: arguments[3])
+        guard let oldPID = Int32(arguments[4]) else { exit(EXIT_FAILURE) }
+
+        while kill(oldPID, 0) == 0 {
+            usleep(100_000)
+        }
+
+        let fileManager = FileManager.default
+        let parent = destination.deletingLastPathComponent()
+        let replacement = parent.appendingPathComponent(".SNote-update-\(UUID().uuidString).app", isDirectory: true)
+        let backup = parent.appendingPathComponent(".SNote-previous-\(UUID().uuidString).app", isDirectory: true)
+
+        do {
+            try run("/usr/bin/ditto", arguments: [staged.path, replacement.path])
+            try fileManager.moveItem(at: destination, to: backup)
+            do {
+                try fileManager.moveItem(at: replacement, to: destination)
+            } catch {
+                try? fileManager.moveItem(at: backup, to: destination)
+                throw error
+            }
+            try? fileManager.removeItem(at: backup)
+            let open = Process()
+            open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            open.arguments = [destination.path]
+            try open.run()
+            exit(EXIT_SUCCESS)
+        } catch {
+            try? fileManager.removeItem(at: replacement)
+            exit(EXIT_FAILURE)
+        }
+    }
+
+    private func requireHTTP200(_ response: URLResponse) throws {
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw UpdateError.downloadFailed
+        }
+    }
+
+    private func isNewer(_ candidate: String, than current: String) -> Bool {
+        let candidateParts = versionParts(candidate)
+        let currentParts = versionParts(current)
+        for index in 0..<max(candidateParts.count, currentParts.count) {
+            let lhs = index < candidateParts.count ? candidateParts[index] : 0
+            let rhs = index < currentParts.count ? currentParts[index] : 0
+            if lhs != rhs { return lhs > rhs }
+        }
+        return false
+    }
+
+    private func versionParts(_ value: String) -> [Int] {
+        value.trimmingCharacters(in: CharacterSet(charactersIn: "v"))
+            .split(separator: ".")
+            .map { Int($0) ?? 0 }
+    }
+
+    private func run(_ executable: String, arguments: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw UpdateError.archiveExtractionFailed
+        }
+    }
+
+    private func showMessage(_ title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    private enum UpdateError: LocalizedError {
+        case missingInstalledVersion
+        case missingReleaseAssets
+        case invalidSignature
+        case signatureCheckFailed
+        case invalidApplication
+        case installLocationNotWritable
+        case missingExecutable
+        case downloadFailed
+        case archiveExtractionFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .missingInstalledVersion:
+                return "SNote could not read its installed version."
+            case .missingReleaseAssets:
+                return "This GitHub release does not contain the signed SNote update files yet."
+            case .invalidSignature:
+                return "The update signature file is invalid."
+            case .signatureCheckFailed:
+                return "The update signature did not match. SNote did not install this file."
+            case .invalidApplication:
+                return "The downloaded file is not a newer SNote application."
+            case .installLocationNotWritable:
+                return "SNote cannot replace itself in this location. Move SNote to your user Applications folder (~/Applications), reopen it there, then try again."
+            case .missingExecutable:
+                return "SNote could not locate its app executable."
+            case .downloadFailed:
+                return "SNote could not download the latest release from GitHub."
+            case .archiveExtractionFailed:
+                return "SNote could not unpack the update."
+            }
+        }
+    }
+}
+
+@MainActor
+final class SNoteAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            self?.installUpdateMenuItem()
+        }
+    }
+
+    private func installUpdateMenuItem() {
+        guard let appMenu = NSApp.mainMenu?.items.first?.submenu,
+              !appMenu.items.contains(where: { $0.identifier?.rawValue == "SNote.Update" }),
+              let servicesIndex = appMenu.items.firstIndex(where: { $0.title == "Services" }) else {
+            return
+        }
+
+        let item = NSMenuItem(title: "Update SNote", action: #selector(updateSNote), keyEquivalent: "")
+        item.identifier = NSUserInterfaceItemIdentifier("SNote.Update")
+        item.target = self
+        appMenu.insertItem(item, at: servicesIndex + 1)
+    }
+
+    @objc private func updateSNote() {
+        SNoteUpdater.shared.checkForUpdates()
+    }
+}
+
+private struct GitHubRelease: Decodable {
+    let tagName: String
+    let assets: [Asset]
+
+    enum CodingKeys: String, CodingKey {
+        case tagName = "tag_name"
+        case assets
+    }
+
+    struct Asset: Decodable {
+        let name: String
+        let browserDownloadURL: String
+
+        enum CodingKeys: String, CodingKey {
+            case name
+            case browserDownloadURL = "browser_download_url"
+        }
+    }
+}
