@@ -11,6 +11,8 @@ const char *body();
 void setTitle(const char *value);
 void setBody(const char *value);
 void save();
+void checkForUpdates();
+bool runInstallerIfNeeded();
 
 }
 
