@@ -7,6 +7,7 @@ using u8 = unsigned char;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using i64 = std::int64_t;
+#define crypto_sign_open crypto_sign_ed25519_tweet_open
 #define FOR(i,n) for (i = 0;i < n;++i)
 #define sv static void
 
@@ -14,10 +15,10 @@ typedef i64 gf[16];
 //extern void randombytes(u8 *,u64);
 
 static const u8
-  _0[16],
+  _0[16] = {},
   _9[32] = {9};
 static const gf
-  gf0,
+  gf0 = {},
   gf1 = {1},
   _121665 = {0xDB41,1},
   D = {0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070, 0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203},
@@ -124,7 +125,7 @@ int crypto_core_hsalsa20(u8 *out,const u8 *in,const u8 *k,const u8 *c)
   return 0;
 }
 
-static const u8 sigma[16] = "expand 32-byte k";
+static const u8 sigma[16] = {'e','x','p','a','n','d',' ','3','2','-','b','y','t','e',' ','k'};
 
 int crypto_stream_salsa20_xor(u8 *c,const u8 *m,u64 b,const u8 *n,const u8 *k)
 {
