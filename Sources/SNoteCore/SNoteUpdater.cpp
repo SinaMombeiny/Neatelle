@@ -176,23 +176,78 @@ bool isNewer(const std::string &candidate, const std::string &current) {
     return false;
 }
 
-CFPtr<CFDictionaryRef> parseJSONDictionary(const std::filesystem::path &path) {
-    auto bytes = readText(path);
-    if (!bytes) return {};
-    CFPtr<CFDataRef> data(CFDataCreate(
-        kCFAllocatorDefault,
-        reinterpret_cast<const UInt8 *>(bytes->data()),
-        static_cast<CFIndex>(bytes->size())));
-    if (!data) return {};
-    CFErrorRef error = nullptr;
-    auto object = CFJSONSerializationCreateWithData(
-        kCFAllocatorDefault, data.get(), 0, &error);
-    if (error) CFRelease(error);
-    if (object == nullptr || CFGetTypeID(object) != CFDictionaryGetTypeID()) {
-        if (object) CFRelease(object);
-        return {};
+std::optional<std::string> jsonStringField(
+    const std::string &json, const std::string &key) {
+    const std::string needle = "\"" + key + "\"";
+    const size_t keyPosition = json.find(needle);
+    if (keyPosition == std::string::npos) return std::nullopt;
+    const size_t colon = json.find(':', keyPosition + needle.size());
+    if (colon == std::string::npos) return std::nullopt;
+    const size_t quote = json.find('"', colon + 1);
+    if (quote == std::string::npos) return std::nullopt;
+
+    std::string value;
+    bool escaped = false;
+    for (size_t i = quote + 1; i < json.size(); ++i) {
+        const char character = json[i];
+        if (escaped) {
+            switch (character) {
+            case '"': value += '"'; break;
+            case '\\': value += '\\'; break;
+            case '/': value += '/'; break;
+            case 'b': value += '\b'; break;
+            case 'f': value += '\f'; break;
+            case 'n': value += '\n'; break;
+            case 'r': value += '\r'; break;
+            case 't': value += '\t'; break;
+            default: value += character; break;
+            }
+            escaped = false;
+        } else if (character == '\\') {
+            escaped = true;
+        } else if (character == '"') {
+            return value;
+        } else {
+            value += character;
+        }
     }
-    return CFPtr<CFDictionaryRef>(static_cast<CFDictionaryRef>(object));
+    return std::nullopt;
+}
+
+std::vector<std::string> jsonObjectsInArray(
+    const std::string &json, const std::string &key) {
+    const size_t keyPosition = json.find("\"" + key + "\"");
+    if (keyPosition == std::string::npos) return {};
+    const size_t arrayStart = json.find('[', keyPosition);
+    if (arrayStart == std::string::npos) return {};
+
+    std::vector<std::string> objects;
+    bool inString = false;
+    bool escaped = false;
+    int objectDepth = 0;
+    size_t objectStart = std::string::npos;
+    for (size_t i = arrayStart + 1; i < json.size(); ++i) {
+        const char character = json[i];
+        if (inString) {
+            if (escaped) escaped = false;
+            else if (character == '\\') escaped = true;
+            else if (character == '"') inString = false;
+            continue;
+        }
+        if (character == '"') {
+            inString = true;
+        } else if (character == '{') {
+            if (objectDepth++ == 0) objectStart = i;
+        } else if (character == '}' && objectDepth > 0) {
+            if (--objectDepth == 0 && objectStart != std::string::npos) {
+                objects.push_back(json.substr(objectStart, i - objectStart + 1));
+                objectStart = std::string::npos;
+            }
+        } else if (character == ']' && objectDepth == 0) {
+            break;
+        }
+    }
+    return objects;
 }
 
 std::optional<std::pair<std::string, std::string>> latestRelease(
@@ -207,25 +262,22 @@ std::optional<std::pair<std::string, std::string>> latestRelease(
         return std::nullopt;
     }
 
-    auto release = parseJSONDictionary(jsonPath);
-    if (!release) return std::nullopt;
-    const std::string tag = cfStringValue(release.get(), CFSTR("tag_name"));
-    auto assets = static_cast<CFArrayRef>(CFDictionaryGetValue(release.get(), CFSTR("assets")));
-    if (tag.empty() || assets == nullptr || CFGetTypeID(assets) != CFArrayGetTypeID()) {
-        return std::nullopt;
-    }
+    const auto json = readText(jsonPath);
+    if (!json) return std::nullopt;
+    const auto tag = jsonStringField(*json, "tag_name");
+    if (!tag || tag->empty()) return std::nullopt;
 
-    std::string archiveURL, signatureURL;
-    const CFIndex count = CFArrayGetCount(assets);
-    for (CFIndex i = 0; i < count; ++i) {
-        auto asset = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(assets, i));
-        const std::string name = cfStringValue(asset, CFSTR("name"));
-        const std::string url = cfStringValue(asset, CFSTR("browser_download_url"));
-        if (name == "SNote-macOS.zip") archiveURL = url;
-        if (name == "SNote-macOS.zip.sig") signatureURL = url;
+    std::string archiveURL;
+    std::string signatureURL;
+    for (const auto &asset : jsonObjectsInArray(*json, "assets")) {
+        const auto name = jsonStringField(asset, "name");
+        const auto url = jsonStringField(asset, "browser_download_url");
+        if (!name || !url) continue;
+        if (*name == "SNote-macOS.zip") archiveURL = *url;
+        if (*name == "SNote-macOS.zip.sig") signatureURL = *url;
     }
     if (archiveURL.empty() || signatureURL.empty()) return std::nullopt;
-    return std::pair{tag, archiveURL + "\n" + signatureURL};
+    return std::pair{*tag, archiveURL + "\n" + signatureURL};
 }
 
 std::string currentVersion() {
