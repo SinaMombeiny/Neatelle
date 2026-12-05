@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Foundation
 import SNoteCore
 
 @main
@@ -90,7 +91,7 @@ struct EditorView: View {
 private func snoteUpdateMessage(_ title: UnsafePointer<CChar>?, _ message: UnsafePointer<CChar>?) {
     let alertTitle = title.map(String.init(cString:)) ?? "Update SNote"
     let alertMessage = message.map(String.init(cString:)) ?? "SNote could not complete the update."
-    let presentAlert = {
+    let presentAlert = { @MainActor in
         let alert = NSAlert()
         alert.messageText = alertTitle
         alert.informativeText = alertMessage
@@ -98,8 +99,10 @@ private func snoteUpdateMessage(_ title: UnsafePointer<CChar>?, _ message: Unsaf
         alert.runModal()
     }
     if Thread.isMainThread {
-        presentAlert()
+        MainActor.assumeIsolated { presentAlert() }
     } else {
-        DispatchQueue.main.sync(execute: presentAlert)
+        DispatchQueue.main.sync {
+            MainActor.assumeIsolated { presentAlert() }
+        }
     }
 }
