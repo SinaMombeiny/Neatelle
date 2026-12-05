@@ -14,7 +14,8 @@ struct SNoteApp: App {
         WindowGroup {
             ContentView()
         }
-        .windowStyle(.hiddenTitleBar)
+        .windowStyle(.titleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(after: .systemServices) {
                 Button("Check for Updates...") {
@@ -33,6 +34,14 @@ struct ContentView: View {
         EditorView(title: $title, documentText: $documentText)
             .frame(minWidth: 700, minHeight: 480)
             .preferredColorScheme(.dark)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .accessibilityHidden(true)
+                }
+            }
+            .toolbarBackground(.ultraThinMaterial, for: .windowToolbar)
             .onAppear {
                 SNoteCore.initialize()
                 if let titlePointer = SNoteCore.title() {
