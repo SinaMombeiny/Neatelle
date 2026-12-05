@@ -4,7 +4,7 @@ import SNoteCore
 @main
 struct SNoteApp: App {
     init() {
-        _ = SNoteUpdater.runInstallerIfNeeded()
+        _ = SNoteCore.runInstallerIfNeeded()
     }
 
     var body: some Scene {
@@ -15,7 +15,7 @@ struct SNoteApp: App {
         .commands {
             CommandGroup(after: .systemServices) {
                 Button("Update SNote") {
-                    SNoteUpdater.shared.checkForUpdates()
+                    SNoteCore.checkForUpdates()
                 }
             }
         }
