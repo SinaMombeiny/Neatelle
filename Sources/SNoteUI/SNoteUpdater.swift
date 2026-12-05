@@ -74,6 +74,9 @@ final class SNoteUpdater: NSObject {
             throw UpdateError.signatureCheckFailed
         }
 
+        let signatureFile = staging.appendingPathComponent("SNote-macOS.zip.sig")
+        try signature.write(to: signatureFile, options: .atomic)
+
         let extractedApp = staging.appendingPathComponent("SNote.app", isDirectory: true)
         try Self.run("/usr/bin/ditto", arguments: ["-x", "-k", archiveOnDisk.path, staging.path])
 
@@ -105,7 +108,8 @@ final class SNoteUpdater: NSObject {
         process.executableURL = executable
         process.arguments = [
             "--snote-install-update",
-            extractedApp.path,
+            archiveOnDisk.path,
+            signatureFile.path,
             destination.path,
             String(ProcessInfo.processInfo.processIdentifier)
         ]
@@ -117,25 +121,59 @@ final class SNoteUpdater: NSObject {
 
     static func runInstallerIfNeeded() -> Bool {
         let arguments = CommandLine.arguments
-        guard arguments.count == 5, arguments[1] == "--snote-install-update" else {
+        guard arguments.count == 6, arguments[1] == "--snote-install-update" else {
             return false
         }
 
-        let staged = URL(fileURLWithPath: arguments[2])
-        let destination = URL(fileURLWithPath: arguments[3])
-        guard let oldPID = Int32(arguments[4]) else { exit(EXIT_FAILURE) }
-
-        while kill(oldPID, 0) == 0 || errno == EPERM {
-            usleep(100_000)
-        }
+        let archiveURL = URL(fileURLWithPath: arguments[2])
+        let signatureURL = URL(fileURLWithPath: arguments[3])
+        let destination = URL(fileURLWithPath: arguments[4])
+        guard let oldPID = Int32(arguments[5]) else { exit(EXIT_FAILURE) }
 
         let fileManager = FileManager.default
         let parent = destination.deletingLastPathComponent()
+        let verifiedStage = fileManager.temporaryDirectory
+            .appendingPathComponent("SNote-verified-\(UUID().uuidString)", isDirectory: true)
         let replacement = parent.appendingPathComponent(".SNote-update-\(UUID().uuidString).app", isDirectory: true)
         let backup = parent.appendingPathComponent(".SNote-previous-\(UUID().uuidString).app", isDirectory: true)
 
         do {
-            try runInstallerCommand("/usr/bin/ditto", arguments: [staged.path, replacement.path])
+            guard let signatureText = String(contentsOf: signatureURL, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .nonEmpty,
+                  let signature = Data(base64Encoded: signatureText) else {
+                throw UpdateError.invalidSignature
+            }
+
+            let publicKeyData = Data(base64Encoded: "6V1bMwRYCZynKPPksgPvF7xuejCxC9bSTqiZR4RVzYY=")!
+            let publicKey = try Curve25519.Signing.PublicKey(rawRepresentation: publicKeyData)
+            let archiveData = try Data(contentsOf: archiveURL, options: .mappedIfSafe)
+            guard publicKey.isValidSignature(signature, for: archiveData) else {
+                throw UpdateError.signatureCheckFailed
+            }
+
+            try fileManager.createDirectory(at: verifiedStage, withIntermediateDirectories: true)
+            try runInstallerCommand("/usr/bin/ditto", arguments: ["-x", "-k", archiveURL.path, verifiedStage.path])
+            let verifiedApp = verifiedStage.appendingPathComponent("SNote.app", isDirectory: true)
+
+            guard let newBundle = Bundle(url: verifiedApp),
+                  newBundle.bundleIdentifier == "com.sinamombeiny.snote",
+                  let newVersion = newBundle.infoDictionary?["CFBundleShortVersionString"] as? String,
+                  let oldBundle = Bundle(url: destination),
+                  oldBundle.bundleIdentifier == "com.sinamombeiny.snote",
+                  let oldVersion = oldBundle.infoDictionary?["CFBundleShortVersionString"] as? String,
+                  isVersionNewer(newVersion, than: oldVersion),
+                  fileManager.isWritableFile(atPath: parent.path) else {
+                throw UpdateError.invalidApplication
+            }
+
+            try? runInstallerCommand("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", verifiedApp.path])
+
+            while kill(oldPID, 0) == 0 || errno == EPERM {
+                usleep(100_000)
+            }
+
+            try runInstallerCommand("/usr/bin/ditto", arguments: [verifiedApp.path, replacement.path])
             try fileManager.moveItem(at: destination, to: backup)
             do {
                 try fileManager.moveItem(at: replacement, to: destination)
@@ -145,7 +183,8 @@ final class SNoteUpdater: NSObject {
             }
 
             try? fileManager.removeItem(at: backup)
-            try? fileManager.removeItem(at: staged.deletingLastPathComponent())
+            try? fileManager.removeItem(at: verifiedStage)
+            try? fileManager.removeItem(at: archiveURL.deletingLastPathComponent())
             let open = Process()
             open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
             open.arguments = [destination.path]
@@ -153,13 +192,29 @@ final class SNoteUpdater: NSObject {
             exit(EXIT_SUCCESS)
         } catch {
             try? fileManager.removeItem(at: replacement)
-            try? fileManager.removeItem(at: staged.deletingLastPathComponent())
-            if fileManager.fileExists(atPath: destination.path) == false,
+            try? fileManager.removeItem(at: verifiedStage)
+            if !fileManager.fileExists(atPath: destination.path),
                fileManager.fileExists(atPath: backup.path) {
                 try? fileManager.moveItem(at: backup, to: destination)
             }
             exit(EXIT_FAILURE)
         }
+    }
+
+    private static func isVersionNewer(_ candidate: String, than current: String) -> Bool {
+        func parts(_ value: String) -> [Int] {
+            let normalized = value.hasPrefix("v") ? String(value.dropFirst()) : value
+            return normalized.split(separator: ".").map { Int($0) ?? 0 }
+        }
+
+        let candidateParts = parts(candidate)
+        let currentParts = parts(current)
+        for index in 0..<max(candidateParts.count, currentParts.count) {
+            let lhs = index < candidateParts.count ? candidateParts[index] : 0
+            let rhs = index < currentParts.count ? currentParts[index] : 0
+            if lhs != rhs { return lhs > rhs }
+        }
+        return false
     }
 
     private static func runInstallerCommand(_ executable: String, arguments: [String]) throws {
@@ -268,6 +323,10 @@ final class SNoteAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func updateSNote() {
         SNoteUpdater.shared.checkForUpdates()
     }
+}
+
+private extension String {
+    var nonEmpty: String? { isEmpty ? nil : self }
 }
 
 private struct GitHubRelease: Decodable {
