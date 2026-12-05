@@ -3,6 +3,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <crt_externs.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -11,10 +12,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <spawn.h>
+#include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <thread>
 #include <vector>
 
@@ -22,6 +26,7 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <limits.h>
 
 extern char **environ;
 
@@ -42,7 +47,7 @@ struct CFRelease {
 };
 
 template <typename T>
-using CFPtr = std::unique_ptr<T, CFRelease>;
+using CFPtr = std::unique_ptr<std::remove_pointer_t<T>, CFRelease>;
 
 std::string stringFromCF(CFStringRef value) {
     if (value == nullptr) return {};
@@ -477,6 +482,7 @@ bool runInstallerIfNeeded() {
         showMessage("Update SNote", error.what());
         std::exit(EXIT_FAILURE);
     }
+    return false;
 }
 
 } // namespace SNoteCore
