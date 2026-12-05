@@ -3,8 +3,6 @@ import SNoteCore
 
 @main
 struct SNoteApp: App {
-    @NSApplicationDelegateAdaptor(SNoteAppDelegate.self) private var appDelegate
-
     init() {
         _ = SNoteUpdater.runInstallerIfNeeded()
     }
@@ -14,6 +12,13 @@ struct SNoteApp: App {
             ContentView()
         }
         .windowStyle(.hiddenTitleBar)
+        .commands {
+            CommandGroup(after: .systemServices) {
+                Button("Update SNote") {
+                    SNoteUpdater.shared.checkForUpdates()
+                }
+            }
+        }
     }
 }
 
