@@ -11,6 +11,8 @@ const char *body();
 void setTitle(const char *value);
 void setBody(const char *value);
 void save();
+using UpdateMessageCallback = void (*)(const char *, const char *);
+void setUpdateMessageCallback(UpdateMessageCallback callback);
 void checkForUpdates();
 bool runInstallerIfNeeded();
 
