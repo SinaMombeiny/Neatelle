@@ -58,21 +58,24 @@ final class SNoteUpdater: NSObject {
             throw UpdateError.invalidSignature
         }
 
-        let (archiveURLOnDisk, archiveResponse) = try await URLSession.shared.download(from: archiveURL)
-        try requireHTTP200(archiveResponse)
-
-        let key = try Curve25519.Signing.PublicKey(rawRepresentation: publicKey)
-        let archive = try Data(contentsOf: archiveURLOnDisk, options: .mappedIfSafe)
-        guard key.isValidSignature(signature, for: archive) else {
-            throw UpdateError.signatureCheckFailed
-        }
-
         let staging = FileManager.default.temporaryDirectory
             .appendingPathComponent("SNote-update-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
 
+        let archiveOnDisk = staging.appendingPathComponent("SNote-macOS.zip")
+        let (temporaryArchive, archiveResponse) = try await URLSession.shared.download(from: archiveURL)
+        try requireHTTP200(archiveResponse)
+        try FileManager.default.moveItem(at: temporaryArchive, to: archiveOnDisk)
+
+        let key = try Curve25519.Signing.PublicKey(rawRepresentation: publicKey)
+        let archive = try Data(contentsOf: archiveOnDisk, options: .mappedIfSafe)
+        guard key.isValidSignature(signature, for: archive) else {
+            try? FileManager.default.removeItem(at: staging)
+            throw UpdateError.signatureCheckFailed
+        }
+
         let extractedApp = staging.appendingPathComponent("SNote.app", isDirectory: true)
-        try Self.run("/usr/bin/ditto", arguments: ["-x", "-k", archiveURLOnDisk.path, staging.path])
+        try Self.run("/usr/bin/ditto", arguments: ["-x", "-k", archiveOnDisk.path, staging.path])
 
         guard let downloadedBundle = Bundle(url: extractedApp),
               downloadedBundle.bundleIdentifier == bundleIdentifier,
