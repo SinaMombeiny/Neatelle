@@ -314,7 +314,7 @@ void showMessage(const std::string &title, const std::string &message) {
         callback(title.c_str(), message.c_str());
         return;
     }
-    std::fprintf(stderr, "%s: %s\\n", title.c_str(), message.c_str());
+    std::fprintf(stderr, "%s: %s\n", title.c_str(), message.c_str());
 }
 
 std::string normalizedVersion(std::string value) {
