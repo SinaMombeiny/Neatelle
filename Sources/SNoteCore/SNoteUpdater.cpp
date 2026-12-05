@@ -32,6 +32,10 @@
 
 extern char **environ;
 
+int snote_ed25519_verify(const unsigned char *signature, size_t signatureLength,
+                         const unsigned char *message, size_t messageLength,
+                         const unsigned char *publicKey, size_t publicKeyLength);
+
 namespace SNoteCore {
 namespace {
 
@@ -321,10 +325,6 @@ std::string normalizedVersion(std::string value) {
     if (!value.empty() && value.front() == 'v') value.erase(value.begin());
     return value;
 }
-
-int snote_ed25519_verify(const unsigned char *signature, size_t signatureLength,
-                         const unsigned char *message, size_t messageLength,
-                         const unsigned char *publicKey, size_t publicKeyLength);
 
 bool verifyArchive(const std::filesystem::path &archive,
                    const std::filesystem::path &signature,
