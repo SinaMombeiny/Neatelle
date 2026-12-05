@@ -302,30 +302,6 @@ final class SNoteUpdater: NSObject {
     }
 }
 
-@MainActor
-final class SNoteAppDelegate: NSObject, NSApplicationDelegate {
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        installUpdateMenuItem()
-    }
-
-    private func installUpdateMenuItem() {
-        guard let appMenu = NSApp.mainMenu?.items.first?.submenu,
-              !appMenu.items.contains(where: { $0.identifier?.rawValue == "SNote.Update" }),
-              let servicesIndex = appMenu.items.firstIndex(where: { $0.title == "Services" }) else {
-            return
-        }
-
-        let item = NSMenuItem(title: "Update SNote", action: #selector(updateSNote), keyEquivalent: "")
-        item.identifier = NSUserInterfaceItemIdentifier("SNote.Update")
-        item.target = self
-        appMenu.insertItem(item, at: servicesIndex + 1)
-    }
-
-    @objc private func updateSNote() {
-        SNoteUpdater.shared.checkForUpdates()
-    }
-}
-
 private extension String {
     var nonEmpty: String? { isEmpty ? nil : self }
 }
