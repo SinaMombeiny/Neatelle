@@ -1,9 +1,11 @@
 import SwiftUI
+import AppKit
 import SNoteCore
 
 @main
 struct SNoteApp: App {
     init() {
+        SNoteCore.setUpdateMessageCallback(snoteUpdateMessage)
         _ = SNoteCore.runInstallerIfNeeded()
     }
 
@@ -81,5 +83,23 @@ struct EditorView: View {
             .background(Color.black)
         }
         .background(Color.black)
+    }
+}
+
+@_cdecl("SNoteUpdateMessage")
+private func snoteUpdateMessage(_ title: UnsafePointer<CChar>?, _ message: UnsafePointer<CChar>?) {
+    let alertTitle = title.map(String.init(cString:)) ?? "Update SNote"
+    let alertMessage = message.map(String.init(cString:)) ?? "SNote could not complete the update."
+    let presentAlert = {
+        let alert = NSAlert()
+        alert.messageText = alertTitle
+        alert.informativeText = alertMessage
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+    if Thread.isMainThread {
+        presentAlert()
+    } else {
+        DispatchQueue.main.sync(execute: presentAlert)
     }
 }
