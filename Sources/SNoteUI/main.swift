@@ -3,6 +3,12 @@ import SNoteCore
 
 @main
 struct SNoteApp: App {
+    @NSApplicationDelegateAdaptor(SNoteAppDelegate.self) private var appDelegate
+
+    init() {
+        _ = SNoteUpdater.runInstallerIfNeeded()
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()
