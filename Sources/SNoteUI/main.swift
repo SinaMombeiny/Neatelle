@@ -14,8 +14,7 @@ struct SNoteApp: App {
         WindowGroup {
             ContentView()
         }
-        .windowStyle(.titleBar)
-        .windowToolbarStyle(.unified(showsTitle: false))
+        .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(after: .systemServices) {
                 Button("Check for Updates...") {
@@ -34,14 +33,11 @@ struct ContentView: View {
         EditorView(title: $title, documentText: $documentText)
             .frame(minWidth: 700, minHeight: 480)
             .preferredColorScheme(.dark)
-            .toolbar {
-                ToolbarItem(placement: .principal) {
-                    Color.clear
-                        .frame(width: 1, height: 1)
-                        .accessibilityHidden(true)
-                }
+            .overlay {
+                TitlebarGlassAccessor()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
-            .toolbarBackground(.ultraThinMaterial, for: .windowToolbar)
             .onAppear {
                 SNoteCore.initialize()
                 if let titlePointer = SNoteCore.title() {
@@ -93,6 +89,83 @@ struct EditorView: View {
             .background(Color.black)
         }
         .background(Color.black)
+    }
+}
+
+private struct TitlebarGlassAccessor: NSViewRepresentable {
+    func makeNSView(context: Context) -> TitlebarGlassHostView {
+        TitlebarGlassHostView()
+    }
+
+    func updateNSView(_ nsView: TitlebarGlassHostView, context: Context) {
+        nsView.installGlassIfNeeded()
+    }
+}
+
+private final class TitlebarGlassHostView: NSView {
+    private weak var glassView: TrafficLightGlassView?
+
+    override var intrinsicContentSize: NSSize {
+        .zero
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        DispatchQueue.main.async { [weak self] in
+            self?.installGlassIfNeeded()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        installGlassIfNeeded()
+    }
+
+    func installGlassIfNeeded() {
+        guard let window,
+              let closeButton = window.standardWindowButton(.closeButton),
+              let parent = closeButton.superview
+        else {
+            return
+        }
+
+        let buttons = [
+            closeButton,
+            window.standardWindowButton(.miniaturizeButton),
+            window.standardWindowButton(.zoomButton)
+        ].compactMap { $0 }
+
+        let glass: TrafficLightGlassView
+        if let existing = glassView, existing.superview === parent {
+            glass = existing
+        } else {
+            glass = TrafficLightGlassView()
+            glass.material = .titlebar
+            glass.blendingMode = .withinWindow
+            glass.state = .followsWindowActiveState
+            glass.wantsLayer = true
+            glass.layer?.cornerRadius = 18
+            glass.layer?.masksToBounds = true
+            parent.addSubview(glass, positioned: .below, relativeTo: nil)
+            glassView = glass
+        }
+
+        let buttonBounds = buttons
+            .map { $0.convert($0.bounds, to: parent) }
+            .reduce(NSRect.null) { $0.union($1) }
+        guard !buttonBounds.isNull else { return }
+
+        glass.frame = buttonBounds.insetBy(dx: -12, dy: -8)
+    }
+}
+
+private final class TrafficLightGlassView: NSVisualEffectView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
     }
 }
 
