@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 
 @MainActor
@@ -69,29 +70,32 @@ final class SNoteUpdater: NSObject {
         let staging = FileManager.default.temporaryDirectory
             .appendingPathComponent("SNote-update-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: staging) }
 
         let extractedApp = staging.appendingPathComponent("SNote.app", isDirectory: true)
-        try run("/usr/bin/ditto", arguments: ["-x", "-k", archiveURLOnDisk.path, staging.path])
+        try Self.run("/usr/bin/ditto", arguments: ["-x", "-k", archiveURLOnDisk.path, staging.path])
 
         guard let downloadedBundle = Bundle(url: extractedApp),
               downloadedBundle.bundleIdentifier == bundleIdentifier,
               let downloadedVersion = downloadedBundle.infoDictionary?["CFBundleShortVersionString"] as? String,
-              isNewer(downloadedVersion, than: installedVersion) else {
+              isNewer(downloadedVersion, than: installedVersion),
+              normalizedVersion(release.tagName) == normalizedVersion(downloadedVersion) else {
+            try? FileManager.default.removeItem(at: staging)
             throw UpdateError.invalidApplication
         }
 
         let destination = Bundle.main.bundleURL.standardizedFileURL
         let parent = destination.deletingLastPathComponent()
-        guard FileManager.default.isWritableFile(atPath: parent.path),
-              FileManager.default.isWritableFile(atPath: destination.path) else {
+        guard FileManager.default.isWritableFile(atPath: parent.path) else {
+            try? FileManager.default.removeItem(at: staging)
             throw UpdateError.installLocationNotWritable
         }
 
-        let process = Process()
         guard let executable = Bundle.main.executableURL else {
+            try? FileManager.default.removeItem(at: staging)
             throw UpdateError.missingExecutable
         }
+
+        let process = Process()
         process.executableURL = executable
         process.arguments = [
             "--snote-install-update",
@@ -115,7 +119,7 @@ final class SNoteUpdater: NSObject {
         let destination = URL(fileURLWithPath: arguments[3])
         guard let oldPID = Int32(arguments[4]) else { exit(EXIT_FAILURE) }
 
-        while kill(oldPID, 0) == 0 {
+        while kill(oldPID, 0) == 0 || errno == EPERM {
             usleep(100_000)
         }
 
@@ -125,7 +129,7 @@ final class SNoteUpdater: NSObject {
         let backup = parent.appendingPathComponent(".SNote-previous-\(UUID().uuidString).app", isDirectory: true)
 
         do {
-            try run("/usr/bin/ditto", arguments: [staged.path, replacement.path])
+            try runInstallerCommand("/usr/bin/ditto", arguments: [staged.path, replacement.path])
             try fileManager.moveItem(at: destination, to: backup)
             do {
                 try fileManager.moveItem(at: replacement, to: destination)
@@ -133,7 +137,9 @@ final class SNoteUpdater: NSObject {
                 try? fileManager.moveItem(at: backup, to: destination)
                 throw error
             }
+
             try? fileManager.removeItem(at: backup)
+            try? fileManager.removeItem(at: staged.deletingLastPathComponent())
             let open = Process()
             open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
             open.arguments = [destination.path]
@@ -141,7 +147,25 @@ final class SNoteUpdater: NSObject {
             exit(EXIT_SUCCESS)
         } catch {
             try? fileManager.removeItem(at: replacement)
+            try? fileManager.removeItem(at: staged.deletingLastPathComponent())
+            if fileManager.fileExists(atPath: destination.path) == false,
+               fileManager.fileExists(atPath: backup.path) {
+                try? fileManager.moveItem(at: backup, to: destination)
+            }
             exit(EXIT_FAILURE)
+        }
+    }
+
+    private static func runInstallerCommand(_ executable: String, arguments: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw UpdateError.archiveExtractionFailed
         }
     }
 
@@ -162,23 +186,14 @@ final class SNoteUpdater: NSObject {
         return false
     }
 
-    private func versionParts(_ value: String) -> [Int] {
-        value.trimmingCharacters(in: CharacterSet(charactersIn: "v"))
-            .split(separator: ".")
-            .map { Int($0) ?? 0 }
+    private func normalizedVersion(_ value: String) -> String {
+        value.hasPrefix("v") ? String(value.dropFirst()) : value
     }
 
-    private func run(_ executable: String, arguments: [String]) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw UpdateError.archiveExtractionFailed
-        }
+    private func versionParts(_ value: String) -> [Int] {
+        normalizedVersion(value)
+            .split(separator: ".")
+            .map { Int($0) ?? 0 }
     }
 
     private func showMessage(_ title: String, message: String) {
@@ -211,7 +226,7 @@ final class SNoteUpdater: NSObject {
             case .signatureCheckFailed:
                 return "The update signature did not match. SNote did not install this file."
             case .invalidApplication:
-                return "The downloaded file is not a newer SNote application."
+                return "The downloaded file is not the matching newer SNote application."
             case .installLocationNotWritable:
                 return "SNote cannot replace itself in this location. Move SNote to your user Applications folder (~/Applications), reopen it there, then try again."
             case .missingExecutable:
@@ -228,9 +243,7 @@ final class SNoteUpdater: NSObject {
 @MainActor
 final class SNoteAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
-        DispatchQueue.main.async { [weak self] in
-            self?.installUpdateMenuItem()
-        }
+        installUpdateMenuItem()
     }
 
     private func installUpdateMenuItem() {
