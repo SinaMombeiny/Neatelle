@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -40,14 +41,14 @@ constexpr char kPublicKeyBase64[] = "6V1bMwRYCZynKPPksgPvF7xuejCxC9bSTqiZR4RVzYY
 std::mutex updaterMutex;
 bool updaterRunning = false;
 
-struct CFRelease {
+struct CFReleaser {
     void operator()(const void *value) const {
-        if (value != nullptr) CFRelease(static_cast<CFTypeRef>(value));
+        if (value != nullptr) ::CFRelease(static_cast<CFTypeRef>(value));
     }
 };
 
 template <typename T>
-using CFPtr = std::unique_ptr<std::remove_pointer_t<T>, CFRelease>;
+using CFPtr = std::unique_ptr<std::remove_pointer_t<T>, CFReleaser>;
 
 std::string stringFromCF(CFStringRef value) {
     if (value == nullptr) return {};
@@ -371,8 +372,8 @@ void verifyAndInstall(const std::filesystem::path &archive,
     while (kill(oldPID, 0) == 0 || errno == EPERM) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    if (!runCommand({"/usr/bin/xattr", "-dr", "com.apple.quarantine", extracted.string()}) ||
-        !runCommand({"/usr/bin/ditto", extracted.string(), replacement.string()})) {
+    (void)runCommand({"/usr/bin/xattr", "-dr", "com.apple.quarantine", extracted.string()});
+    if (!runCommand({"/usr/bin/ditto", extracted.string(), replacement.string()})) {
         throw std::runtime_error("Could not prepare the verified SNote application.");
     }
     std::filesystem::rename(destination, backup);
@@ -446,7 +447,10 @@ void checkForUpdatesWorker() {
         std::filesystem::remove_all(staging / "SNote.app");
         // The installer extracts and validates again after SNote has quit.
         launchInstaller(archive, signature, destination);
-        showMessage("Update SNote", "The signed update is ready. SNote will restart with the new version.");
+        if (kill(getpid(), SIGTERM) != 0) {
+            throw std::runtime_error("Could not quit SNote to finish installing the update.");
+        }
+        return;
     } catch (const std::exception &error) {
         showMessage("Update SNote", error.what());
         if (!staging.empty()) std::filesystem::remove_all(staging);
