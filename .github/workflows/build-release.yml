@@ -15,8 +15,8 @@ concurrency:
 
 jobs:
   build-macos:
-    # macos-26 standard runners use Apple silicon (arm64).
-    runs-on: macos-26
+    # Xcode 27 standard runners use Apple silicon (arm64).
+    runs-on: xcode-27
     timeout-minutes: 30
     permissions:
       contents: write

@@ -16,7 +16,7 @@ A simple native macOS notes app built with SwiftUI and a C++23 application core.
 
 ## Run as a standalone macOS app
 
-Install Xcode on macOS. You do not need to open the Xcode app.
+Install Xcode 27 with Swift 6.4 on macOS. You do not need to open the Xcode app.
 
 In VS Code, press `Shift+Command+B` and choose **Build and open SNote.app**.
 This task builds the SwiftPM executable, wraps it as `dist/SNote.app`, signs it

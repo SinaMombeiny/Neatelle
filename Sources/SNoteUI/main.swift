@@ -7,6 +7,7 @@ struct SNoteApp: App {
         WindowGroup {
             ContentView()
         }
+        .windowStyle(.hiddenTitleBar)
     }
 }
 
