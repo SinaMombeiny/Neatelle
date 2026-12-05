@@ -41,6 +41,24 @@ added. Local ad-hoc signing is for development; distributing the app to other
 people requires the Developer ID signing and notarization process described
 below.
 
+## Updating SNote
+
+Choose **SNote → Update SNote** from the macOS menu to check GitHub Releases.
+The updater downloads the app archive and verifies its Ed25519 signature before
+installing it. It is implemented with the macOS SDK and does not bundle Sparkle.
+
+To publish signed update archives, add a GitHub Actions repository secret named
+`SNOTE_UPDATE_PRIVATE_KEY` containing the PEM private key matching the public
+key embedded in `Sources/SNoteUI/SNoteUpdater.swift`. Keep that private key
+out of the repository. If the secret is missing, the release workflow publishes
+the installer but skips the auto-update archive and signature.
+
+The updater can replace SNote without administrator access only when its
+current app folder is writable. For this, install the app at
+`~/Applications/SNote.app`; an app installed in `/Applications` may require
+administrator authorization. The first updater-enabled version must be installed
+manually because older installed versions do not contain the updater.
+
 ## macOS download
 
 Download `SNote-macOS.dmg` or `SNote-macOS.zip` from
