@@ -14,22 +14,27 @@ A simple native macOS notes app built with SwiftUI and a C++23 application core.
 - Notes are saved to `~/Library/Application Support/SNote/Document.json`.
   Existing `SNote.notes` UserDefaults data is migrated on first launch.
 
-## Run
+## Run as a standalone macOS app
 
-Install Xcode on macOS, open Terminal, and run:
+Install Xcode on macOS. You do not need to open the Xcode app.
+
+In VS Code, press `Shift+Command+B` and choose **Build and open SNote.app**.
+This task builds the SwiftPM executable, wraps it as `dist/SNote.app`, signs it
+with an ad-hoc local signature, and opens it through macOS Launch Services.
+The app runs as its own macOS application and is no longer attached to the
+VS Code terminal.
+
+To create and open a release build from the integrated terminal:
 
 ```sh
-cd /path/to/SNote
-swift run
+Scripts/package-app.sh release
 ```
 
-SNote opens with a notes sidebar and a text editor.
-
-To build a release executable:
-
-```sh
-swift build -c release
-```
+The generated app is at `dist/SNote.app`. You can open it from Finder or drag
+it to Applications. It uses the generic macOS app icon until a custom icon is
+added. Local ad-hoc signing is for development; distributing the app to other
+people requires the Developer ID signing and notarization process described
+below.
 
 ## macOS download
 

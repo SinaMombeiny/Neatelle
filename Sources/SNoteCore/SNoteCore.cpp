@@ -8,9 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
-#include <condition_variable>
 #include <string>
-#include <thread>
 
 namespace {
 
@@ -22,11 +20,6 @@ struct Document {
 Document document;
 std::mutex documentMutex;
 bool initialized = false;
-std::condition_variable saveCondition;
-std::thread saveWorker;
-bool saveWorkerRunning = false;
-bool savePending = false;
-std::chrono::steady_clock::time_point saveDeadline;
 
 std::string jsonEscape(const std::string &value) {
     std::string escaped;
@@ -219,53 +212,6 @@ void saveDocumentLocked() {
     }
 }
 
-void saveWorkerLoop() {
-    std::unique_lock<std::mutex> lock(documentMutex);
-    while (savePending) {
-        const auto deadline = saveDeadline;
-        if (saveCondition.wait_until(lock, deadline) == std::cv_status::timeout &&
-            savePending && std::chrono::steady_clock::now() >= saveDeadline) {
-            savePending = false;
-            saveDocumentLocked();
-            saveWorkerRunning = false;
-            return;
-        }
-    }
-    saveWorkerRunning = false;
-}
-
-void scheduleSaveLocked() {
-    savePending = true;
-    saveDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-
-    if (saveWorker.joinable() && !saveWorkerRunning) {
-        saveWorker.join();
-    }
-    if (!saveWorkerRunning) {
-        saveWorkerRunning = true;
-        saveWorker = std::thread(saveWorkerLoop);
-    }
-    saveCondition.notify_all();
-}
-
-struct SaveWorkerCleanup {
-    ~SaveWorkerCleanup() {
-        {
-            std::lock_guard<std::mutex> lock(documentMutex);
-            if (saveWorkerRunning) {
-                savePending = true;
-                saveDeadline = std::chrono::steady_clock::now();
-            }
-        }
-        saveCondition.notify_all();
-        if (saveWorker.joinable()) {
-            saveWorker.join();
-        }
-    }
-};
-
-SaveWorkerCleanup saveWorkerCleanup;
-
 }
 
 namespace SNoteCore {
@@ -306,19 +252,15 @@ const char *body() {
 void setTitle(const char *value) {
     std::lock_guard<std::mutex> lock(documentMutex);
     document.title = value == nullptr ? "" : value;
-    scheduleSaveLocked();
 }
 
 void setBody(const char *value) {
     std::lock_guard<std::mutex> lock(documentMutex);
     document.body = value == nullptr ? "" : value;
-    scheduleSaveLocked();
 }
 
 void save() {
     std::lock_guard<std::mutex> lock(documentMutex);
-    savePending = false;
-    saveCondition.notify_all();
     saveDocumentLocked();
 }
 

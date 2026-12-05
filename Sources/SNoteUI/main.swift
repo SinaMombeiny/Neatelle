@@ -1,6 +1,5 @@
 import SwiftUI
 import SNoteCore
-import AppKit
 
 @main
 struct SNoteApp: App {
@@ -8,8 +7,6 @@ struct SNoteApp: App {
         WindowGroup {
             ContentView()
         }
-        .windowStyle(.hiddenTitleBar)
-        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
     }
 }
 
@@ -21,7 +18,6 @@ struct ContentView: View {
         EditorView(title: $title, documentText: $documentText)
             .frame(minWidth: 700, minHeight: 480)
             .preferredColorScheme(.dark)
-            .background(WindowAccessor())
             .onAppear {
                 SNoteCore.initialize()
                 if let titlePointer = SNoteCore.title() {
@@ -74,23 +70,4 @@ struct EditorView: View {
         }
         .background(Color.black)
     }
-}
-
-private struct WindowAccessor: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-
-        DispatchQueue.main.async {
-            guard let window = view.window else { return }
-            window.titleVisibility = .hidden
-            window.titlebarAppearsTransparent = true
-            window.styleMask.insert(.fullSizeContentView)
-            window.backgroundColor = NSColor.black
-            window.isOpaque = true
-        }
-
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {}
 }

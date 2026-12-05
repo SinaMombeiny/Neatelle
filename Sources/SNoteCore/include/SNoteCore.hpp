@@ -1,6 +1,8 @@
 #ifndef SNOTE_CORE_HPP
 #define SNOTE_CORE_HPP
 
+#include <string>
+
 namespace SNoteCore {
 
 void initialize();
