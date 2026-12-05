@@ -86,6 +86,9 @@ final class SNoteUpdater: NSObject {
             throw UpdateError.invalidApplication
         }
 
+        // Only clear download quarantine after the signed archive has been verified.
+        try? Self.run("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", extractedApp.path])
+
         let destination = Bundle.main.bundleURL.standardizedFileURL
         let parent = destination.deletingLastPathComponent()
         guard FileManager.default.isWritableFile(atPath: parent.path) else {
