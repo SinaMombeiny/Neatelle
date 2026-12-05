@@ -314,17 +314,7 @@ void showMessage(const std::string &title, const std::string &message) {
         callback(title.c_str(), message.c_str());
         return;
     }
-    CFStringRef heading = CFStringCreateWithCString(
-        kCFAllocatorDefault, title.c_str(), kCFStringEncodingUTF8);
-    CFStringRef body = CFStringCreateWithCString(
-        kCFAllocatorDefault, message.c_str(), kCFStringEncodingUTF8);
-    if (heading && body) {
-        CFUserNotificationDisplayAlert(
-            0, kCFUserNotificationNoteAlertLevel, nullptr, nullptr, nullptr,
-            heading, body, CFSTR("OK"), nullptr, nullptr, nullptr);
-    }
-    if (heading) CFRelease(heading);
-    if (body) CFRelease(body);
+    std::fprintf(stderr, "%s: %s\\n", title.c_str(), message.c_str());
 }
 
 std::string normalizedVersion(std::string value) {
