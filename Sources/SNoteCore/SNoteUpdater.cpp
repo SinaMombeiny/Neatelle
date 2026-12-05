@@ -186,7 +186,7 @@ CFPtr<CFDictionaryRef> parseJSONDictionary(const std::filesystem::path &path) {
     if (!data) return {};
     CFErrorRef error = nullptr;
     auto object = CFJSONSerializationCreateWithData(
-        kCFAllocatorDefault, data.get(), kCFJSONSerializationReadOptions, &error);
+        kCFAllocatorDefault, data.get(), 0, &error);
     if (error) CFRelease(error);
     if (object == nullptr || CFGetTypeID(object) != CFDictionaryGetTypeID()) {
         if (object) CFRelease(object);
