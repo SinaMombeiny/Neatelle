@@ -67,8 +67,7 @@ the installer but skips the auto-update archive and signature.
 The updater can replace Neatelle without administrator access only when its
 current app folder is writable. For this, install the app at
 `~/Applications/Neatelle.app`; an app installed in `/Applications` may require
-administrator authorization. Because this rebrand changes the app bundle and release asset names, replace the old
-`SNote.app` with `Neatelle.app` manually once. Later Neatelle releases can update in place.
+administrator authorization. Releases include a signed compatibility archive so an existing SNote installation can update across the rename. Later Neatelle releases use the Neatelle app and archive names.
 
 ## macOS download
 
