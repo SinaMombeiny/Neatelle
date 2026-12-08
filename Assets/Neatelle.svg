@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title description">
+  <title id="title">Neatelle app icon</title>
+  <desc id="description">An editable Liquid Glass inspired Neatelle notes icon. Each visual element is a separate vector shape.</desc>
+  <defs>
+    <linearGradient id="glass-base" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#142b49"/>
+      <stop offset=".46" stop-color="#06101f"/>
+      <stop offset="1" stop-color="#071a32"/>
+    </linearGradient>
+    <linearGradient id="glass-edge" x1=".1" y1="0" x2=".9" y2="1">
+      <stop offset="0" stop-color="#f7fbff"/>
+      <stop offset=".18" stop-color="#b8d7ff"/>
+      <stop offset=".48" stop-color="#354c70"/>
+      <stop offset=".76" stop-color="#e8f4ff"/>
+      <stop offset="1" stop-color="#67bfff"/>
+    </linearGradient>
+    <linearGradient id="glass-sheen" x1="0" y1="0" x2=".9" y2="1">
+      <stop offset="0" stop-color="#d9eeff" stop-opacity=".78"/>
+      <stop offset=".27" stop-color="#9cc9ff" stop-opacity=".17"/>
+      <stop offset=".68" stop-color="#4779b6" stop-opacity=".03"/>
+      <stop offset="1" stop-color="#44baff" stop-opacity=".36"/>
+    </linearGradient>
+    <linearGradient id="paper-fill" x1=".2" y1="0" x2=".8" y2="1">
+      <stop offset="0" stop-color="#263b59" stop-opacity=".96"/>
+      <stop offset=".55" stop-color="#0c1c31" stop-opacity=".98"/>
+      <stop offset="1" stop-color="#172c48" stop-opacity=".96"/>
+    </linearGradient>
+    <linearGradient id="paper-ribbon" x1=".2" y1="0" x2=".75" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset=".38" stop-color="#d7e9ff"/>
+      <stop offset=".7" stop-color="#8eb9ee"/>
+      <stop offset="1" stop-color="#f9fdff"/>
+    </linearGradient>
+    <linearGradient id="fold-fill" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset=".6" stop-color="#b8d2f5"/>
+      <stop offset="1" stop-color="#6989b4"/>
+    </linearGradient>
+    <filter id="soft-glow" x="-.3" y="-.3" width="1.6" height="1.6">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+    <filter id="shadow" x="-.3" y="-.3" width="1.6" height="1.6">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="15"/>
+      <feOffset dy="18"/>
+      <feComponentTransfer><feFuncA type="linear" slope=".5"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <clipPath id="icon-clip"><rect x="48" y="48" width="928" height="928" rx="218"/></clipPath>
+  </defs>
+
+  <!-- Editable background and Liquid Glass shell -->
+  <g id="glass-icon-background">
+    <rect width="1024" height="1024" rx="240" fill="#02050a"/>
+    <rect x="48" y="48" width="928" height="928" rx="218" fill="url(#glass-base)" stroke="url(#glass-edge)" stroke-width="11"/>
+    <g clip-path="url(#icon-clip)">
+      <path d="M62 358C152 132 330 68 551 70H842C917 70 958 112 970 190V470C914 339 822 284 691 279 500 271 328 387 163 566 108 625 75 674 48 735Z" fill="url(#glass-sheen)"/>
+      <path d="M54 309C153 111 301 77 496 76" fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="10" stroke-linecap="round" filter="url(#soft-glow)"/>
+      <path d="M60 300C152 117 301 80 484 80" fill="none" stroke="#f4faff" stroke-opacity=".78" stroke-width="5" stroke-linecap="round"/>
+      <path d="M195 942C429 887 680 924 855 832 918 799 955 752 976 696V956H68Z" fill="#2f9dff" opacity=".13"/>
+      <rect x="58" y="58" width="908" height="908" rx="208" fill="none" stroke="#d9edff" stroke-opacity=".22" stroke-width="3"/>
+    </g>
+  </g>
+
+  <!-- Editable note silhouette and folded page corner -->
+  <g id="note-paper" filter="url(#shadow)">
+    <path d="M244 232H624L748 356V722C748 770 713 805 665 799L273 752C233 747 207 714 207 674V271C207 249 223 232 244 232Z" fill="url(#paper-fill)" stroke="url(#glass-edge)" stroke-width="9" stroke-linejoin="round"/>
+    <path d="M624 238V327C624 349 640 365 663 365H741L624 238Z" fill="url(#fold-fill)" opacity=".92"/>
+    <path d="M624 238V327C624 349 640 365 663 365H741" fill="none" stroke="#fff" stroke-opacity=".8" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M235 270V664C235 692 253 712 282 716L650 760" fill="none" stroke="#e9f5ff" stroke-opacity=".2" stroke-width="4"/>
+  </g>
+
+  <!-- Editable note lines -->
+  <g id="note-lines" fill="url(#paper-ribbon)" opacity=".8">
+    <rect x="352" y="327" width="232" height="23" rx="11.5"/>
+    <rect x="352" y="383" width="232" height="23" rx="11.5" opacity=".72"/>
+    <rect x="352" y="439" width="147" height="23" rx="11.5" opacity=".62"/>
+  </g>
+
+  <!-- Editable Neatelle ribbon monogram -->
+  <g id="neatelle-monogram" fill="none" stroke="url(#paper-ribbon)" stroke-width="76" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M292 649C344 572 411 500 477 446C522 410 561 391 591 391C626 391 635 420 620 455C592 520 515 603 438 658C395 689 366 700 347 685C324 668 339 636 361 601"/>
+    <path d="M362 602C411 535 483 465 548 421C577 401 598 391 615 391"/>
+  </g>
+  <path d="M305 642C372 555 462 466 544 416" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="9" stroke-linecap="round" filter="url(#soft-glow)"/>
+</svg>
