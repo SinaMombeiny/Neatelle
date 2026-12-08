@@ -2,7 +2,7 @@
 <img width="971" height="639" alt="713777249-4d0833d8-4703-490b-a8b0-d93ae0afca11" src="https://github.com/user-attachments/assets/55e571f7-b6c3-479e-b419-cb919cf18571" />
 
 
-A simple native macOS notes app built with SwiftUI and a C++23 application core.
+A native macOS notes app built with SwiftUI and a C++23 application core.
 
 ## Architecture
 
@@ -70,7 +70,7 @@ administrator authorization. Releases include a signed compatibility archive so 
 
 ## macOS download
 
-Download `Neatelle-macOS.dmg` or `Neatelle-macOS.zip` from
+Download `Neatelle-macOS.pkg` or `Neatelle-macOS.zip` from
 [GitHub Releases](https://github.com/SinaMombeiny/Neatelle/releases).
 
 Open the DMG and drag `Neatelle.app` to the Applications folder.
