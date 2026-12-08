@@ -15,6 +15,7 @@ using UpdateMessageCallback = void (*)(const char *, const char *);
 void setUpdateMessageCallback(UpdateMessageCallback callback);
 void checkForUpdates();
 bool runInstallerIfNeeded();
+bool runInstallerIfNeeded(int argc, char **argv);
 
 }
 
