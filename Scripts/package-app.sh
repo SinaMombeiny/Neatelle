@@ -58,6 +58,9 @@ PLIST
 /usr/bin/codesign --force --sign - "$STAGING_PATH"
 rm -rf "$APP_PATH"
 mv "$STAGING_PATH" "$APP_PATH"
-/usr/bin/open "$APP_PATH"
-
-echo "Opened $APP_PATH"
+if [[ "${CI:-}" == "true" ]]; then
+    echo "Created $APP_PATH"
+else
+    /usr/bin/open "$APP_PATH"
+    echo "Opened $APP_PATH"
+fi
