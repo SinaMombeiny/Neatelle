@@ -43,13 +43,13 @@ below.
 
 ## Automatic macOS builds
 
-Every push to `main` also builds SNote as a macOS disk image. The build does
+Every push to `main` also builds SNote as a macOS ZIP archive. The build does
 not create a GitHub Release or require a version tag.
 
 To download the latest build, open the repository's **Actions** tab, select the
 latest successful **Build macOS app** run, and download the
-`SNote-macOS-app` artifact. Extract the downloaded artifact, open
-`SNote-macOS.dmg`, then drag `SNote.app` to Applications. Artifacts are kept
+`SNote-macOS-app` artifact. Extract the downloaded artifact, then extract
+`SNote-macOS.zip` and move `SNote.app` to Applications. Artifacts are kept
 for 14 days. This is a build for manual installation; it does not replace the
 app already installed on your Mac.
 
