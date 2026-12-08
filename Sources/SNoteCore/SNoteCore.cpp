@@ -1,6 +1,8 @@
 #include "SNoteCore.hpp"
 
+#if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -154,11 +156,26 @@ Document parseDocument(const std::string &json) {
 }
 
 std::filesystem::path storageDirectory() {
-    const char *home = std::getenv("HOME");
-    if (home == nullptr) {
-        return std::filesystem::temp_directory_path() / "SNote";
+#if defined(_WIN32)
+    if (const char *appData = std::getenv("APPDATA"); appData != nullptr && *appData != '\\0') {
+        return std::filesystem::path(appData) / "SNote";
     }
-    return std::filesystem::path(home) / "Library" / "Application Support" / "SNote";
+    if (const char *home = std::getenv("USERPROFILE"); home != nullptr && *home != '\\0') {
+        return std::filesystem::path(home) / "AppData" / "Roaming" / "SNote";
+    }
+#elif defined(__APPLE__)
+    if (const char *home = std::getenv("HOME"); home != nullptr && *home != '\\0') {
+        return std::filesystem::path(home) / "Library" / "Application Support" / "SNote";
+    }
+#else
+    if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg != nullptr && *xdg == '/') {
+        return std::filesystem::path(xdg) / "SNote";
+    }
+    if (const char *home = std::getenv("HOME"); home != nullptr && *home != '\\0') {
+        return std::filesystem::path(home) / ".local" / "share" / "SNote";
+    }
+#endif
+    return std::filesystem::temp_directory_path() / "SNote";
 }
 
 std::filesystem::path storageFile() {
@@ -174,25 +191,26 @@ std::string readFile(const std::filesystem::path &path) {
 }
 
 bool loadLegacyPreference() {
+#if defined(__APPLE__)
     CFPropertyListRef value = CFPreferencesCopyAppValue(
         CFSTR("SNote.notes"), kCFPreferencesCurrentApplication);
-    if (value == nullptr) {
-        return false;
-    }
+    if (value == nullptr) return false;
     bool loaded = false;
     if (CFGetTypeID(value) == CFDataGetTypeID()) {
         auto data = static_cast<CFDataRef>(value);
         const UInt8 *bytes = CFDataGetBytePtr(data);
-        CFIndex length = CFDataGetLength(data);
+        const CFIndex length = CFDataGetLength(data);
         if (bytes != nullptr && length > 0) {
-            Document migrated = parseDocument(std::string(
+            document = parseDocument(std::string(
                 reinterpret_cast<const char *>(bytes), static_cast<size_t>(length)));
-            document = migrated;
             loaded = true;
         }
     }
     CFRelease(value);
     return loaded;
+#else
+    return false;
+#endif
 }
 
 void saveDocumentLocked() {
