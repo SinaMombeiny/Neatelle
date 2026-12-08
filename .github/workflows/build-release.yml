@@ -57,7 +57,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          RUN_ID="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build-macos.yml/runs" \
+          RUN_ID="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/build-macos.yml/runs" \
             -f head_sha="${GITHUB_SHA}" \
             -f event=push \
             -f status=success \
