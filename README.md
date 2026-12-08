@@ -1,10 +1,6 @@
 # Neatelle
+<img width="971" height="639" alt="713777249-4d0833d8-4703-490b-a8b0-d93ae0afca11" src="https://github.com/user-attachments/assets/55e571f7-b6c3-479e-b419-cb919cf18571" />
 
-<p align="center">
-  <img src="Assets/Neatelle.svg" alt="Neatelle app icon" width="320">
-</p>
-
-[Editable SVG icon source](Assets/Neatelle.svg) — the original artwork is preserved as one image layer that you can move or resize in Figma, Inkscape, or Illustrator.
 
 A simple native macOS notes app built with SwiftUI and a C++23 application core.
 
