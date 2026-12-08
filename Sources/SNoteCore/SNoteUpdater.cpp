@@ -1,7 +1,11 @@
 #include "SNoteCore.hpp"
 
+#if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <crt_externs.h>
+#elif defined(__linux__)
+#include <sys/types.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -47,6 +51,7 @@ std::mutex updaterMutex;
 bool updaterRunning = false;
 std::atomic<UpdateMessageCallback> messageCallback{nullptr};
 
+#if defined(__APPLE__)
 struct CFReleaser {
     void operator()(const void *value) const {
         if (value != nullptr) ::CFRelease(static_cast<CFTypeRef>(value));
@@ -71,6 +76,17 @@ std::string cfStringValue(CFDictionaryRef dictionary, CFStringRef key) {
     if (value == nullptr || CFGetTypeID(value) != CFStringGetTypeID()) return {};
     return stringFromCF(value);
 }
+#endif
+
+#if defined(__APPLE__)
+constexpr char kUpdateArchiveName[] = "SNote-macOS.zip";
+constexpr char kInstallSuffix[] = ".app";
+#elif defined(__linux__)
+constexpr char kUpdateArchiveName[] = "SNote-linux-x86_64.tar.gz";
+constexpr char kInstallSuffix[] = ".dir";
+#else
+#error "SNote updater platform is not supported"
+#endif
 
 std::optional<std::string> readText(const std::filesystem::path &path) {
     std::ifstream input(path, std::ios::binary);
@@ -264,7 +280,7 @@ std::optional<std::pair<std::string, std::string>> latestRelease(
     if (!runCommand({"/usr/bin/curl", "--fail", "--location", "--silent", "--show-error",
                      "--connect-timeout", "20", "--max-time", "60", "--header",
                      "Accept: application/vnd.github+json", "--header",
-                     "User-Agent: SNote macOS updater", "--output", jsonPath.string(), apiURL})) {
+                     "User-Agent: SNote updater", "--output", jsonPath.string(), apiURL})) {
         return std::nullopt;
     }
 
@@ -279,28 +295,32 @@ std::optional<std::pair<std::string, std::string>> latestRelease(
         const auto name = jsonStringField(asset, "name");
         const auto url = jsonStringField(asset, "browser_download_url");
         if (!name || !url) continue;
-        if (*name == "SNote-macOS.zip") archiveURL = *url;
-        if (*name == "SNote-macOS.zip.sig") signatureURL = *url;
+        if (*name == kUpdateArchiveName) archiveURL = *url;
+        if (*name == std::string(kUpdateArchiveName) + ".sig") signatureURL = *url;
     }
     if (archiveURL.empty() || signatureURL.empty()) return std::nullopt;
     return std::pair{*tag, archiveURL + "\n" + signatureURL};
 }
 
-std::string currentVersion() {
-    return cfStringValue(CFBundleGetInfoDictionary(CFBundleGetMainBundle()),
-                         CFSTR("CFBundleShortVersionString"));
-}
+std::string executablePath();
 
 std::filesystem::path currentAppPath() {
+#if defined(__APPLE__)
     CFURLRef url = CFBundleCopyBundleURL(CFBundleGetMainBundle());
     if (url == nullptr) return {};
     UInt8 path[PATH_MAX]{};
     const bool ok = CFURLGetFileSystemRepresentation(url, true, path, sizeof(path));
     CFRelease(url);
     return ok ? std::filesystem::path(reinterpret_cast<char *>(path)) : std::filesystem::path{};
+#elif defined(__linux__)
+    const std::string executable = executablePath();
+    return executable.empty() ? std::filesystem::path{} :
+                               std::filesystem::path(executable).parent_path();
+#endif
 }
 
-std::string bundleString(const std::filesystem::path &app, CFStringRef key) {
+std::string bundleString(const std::filesystem::path &app, const char *key) {
+#if defined(__APPLE__)
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(
         kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(app.c_str()),
         static_cast<CFIndex>(app.native().size()), true);
@@ -308,9 +328,23 @@ std::string bundleString(const std::filesystem::path &app, CFStringRef key) {
     CFBundleRef bundle = CFBundleCreate(kCFAllocatorDefault, url);
     CFRelease(url);
     if (bundle == nullptr) return {};
-    const std::string value = cfStringValue(CFBundleGetInfoDictionary(bundle), key);
+    CFPtr<CFStringRef> keyString(CFStringCreateWithCString(
+        kCFAllocatorDefault, key, kCFStringEncodingUTF8));
+    const std::string value = cfStringValue(CFBundleGetInfoDictionary(bundle), keyString.get());
     CFRelease(bundle);
     return value;
+#elif defined(__linux__)
+    if (std::strcmp(key, "CFBundleIdentifier") == 0) return kBundleIdentifier;
+    if (std::strcmp(key, "CFBundleShortVersionString") == 0) {
+        auto version = readText(app / "VERSION");
+        return version.value_or("");
+    }
+    return {};
+#endif
+}
+
+std::string currentVersion() {
+    return bundleString(currentAppPath(), "CFBundleShortVersionString");
 }
 
 void showMessage(const std::string &title, const std::string &message) {
@@ -353,13 +387,70 @@ std::filesystem::path makeStagingDirectory(const std::string &prefix) {
     return created ? std::filesystem::path(created) : std::filesystem::path{};
 }
 
+bool extractArchive(const std::filesystem::path &archive,
+                    const std::filesystem::path &destination) {
+#if defined(__APPLE__)
+    return runCommand({"/usr/bin/ditto", "-x", "-k", archive.string(), destination.string()});
+#elif defined(__linux__)
+    return runCommand({"/usr/bin/tar", "-xzf", archive.string(), "-C", destination.string()});
+#endif
+}
+
+std::filesystem::path extractedInstallPath(const std::filesystem::path &staging) {
+#if defined(__APPLE__)
+    return staging / "SNote.app";
+#elif defined(__linux__)
+    return staging / "SNote";
+#endif
+}
+
+bool prepareReplacement(const std::filesystem::path &source,
+                        const std::filesystem::path &replacement) {
+#if defined(__APPLE__)
+    return runCommand({"/usr/bin/ditto", source.string(), replacement.string()});
+#elif defined(__linux__)
+    std::error_code error;
+    std::filesystem::copy(source, replacement,
+        std::filesystem::copy_options::recursive |
+        std::filesystem::copy_options::copy_symlinks, error);
+    return !error;
+#endif
+}
+
+void clearQuarantine(const std::filesystem::path &path) {
+#if defined(__APPLE__)
+    (void)runCommand({"/usr/bin/xattr", "-dr", "com.apple.quarantine", path.string()});
+#else
+    (void)path;
+#endif
+}
+
+bool launchInstalledApp(const std::filesystem::path &path) {
+#if defined(__APPLE__)
+    return runCommand({"/usr/bin/open", path.string()});
+#elif defined(__linux__)
+    const std::string executable = (path / "SNote").string();
+    pid_t child = 0;
+    char *const arguments[] = {const_cast<char *>(executable.c_str()), nullptr};
+    return posix_spawn(&child, executable.c_str(), nullptr, nullptr, arguments, environ) == 0;
+#endif
+}
+
 std::string executablePath() {
+#if defined(__APPLE__)
     CFURLRef url = CFBundleCopyExecutableURL(CFBundleGetMainBundle());
     if (!url) return {};
     UInt8 path[PATH_MAX]{};
     const bool ok = CFURLGetFileSystemRepresentation(url, true, path, sizeof(path));
     CFRelease(url);
     return ok ? reinterpret_cast<char *>(path) : std::string{};
+#elif defined(__linux__)
+    char path[PATH_MAX]{};
+    const ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (length <= 0) return {};
+    path[length] = '\\0';
+    return path;
+#endif
 }
 
 void launchInstaller(const std::filesystem::path &archive,
@@ -394,15 +485,15 @@ void verifyAndInstall(const std::filesystem::path &archive,
     if (!verifyArchive(archive, signature, staging)) {
         throw std::runtime_error("The update signature is invalid; SNote was not replaced.");
     }
-    if (!runCommand({"/usr/bin/ditto", "-x", "-k", archive.string(), staging.string()})) {
+    if (!extractArchive(archive, staging)) {
         throw std::runtime_error("Could not unpack the SNote update.");
     }
 
-    const auto extracted = staging / "SNote.app";
-    const std::string newVersion = bundleString(extracted, CFSTR("CFBundleShortVersionString"));
-    const std::string oldVersion = bundleString(destination, CFSTR("CFBundleShortVersionString"));
-    if (bundleString(extracted, CFSTR("CFBundleIdentifier")) != kBundleIdentifier ||
-        bundleString(destination, CFSTR("CFBundleIdentifier")) != kBundleIdentifier ||
+    const auto extracted = extractedInstallPath(staging);
+    const std::string newVersion = bundleString(extracted, "CFBundleShortVersionString");
+    const std::string oldVersion = bundleString(destination, "CFBundleShortVersionString");
+    if (bundleString(extracted, "CFBundleIdentifier") != kBundleIdentifier ||
+        bundleString(destination, "CFBundleIdentifier") != kBundleIdentifier ||
         newVersion.empty() || !isNewer(newVersion, oldVersion)) {
         throw std::runtime_error("The downloaded file is not a newer SNote application.");
     }
@@ -410,8 +501,8 @@ void verifyAndInstall(const std::filesystem::path &archive,
     while (kill(oldPID, 0) == 0 || errno == EPERM) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    (void)runCommand({"/usr/bin/xattr", "-dr", "com.apple.quarantine", extracted.string()});
-    if (!runCommand({"/usr/bin/ditto", extracted.string(), replacement.string()})) {
+    clearQuarantine(extracted);
+    if (!prepareReplacement(extracted, replacement)) {
         throw std::runtime_error("Could not prepare the verified SNote application.");
     }
     std::filesystem::rename(destination, backup);
@@ -424,7 +515,7 @@ void verifyAndInstall(const std::filesystem::path &archive,
     std::filesystem::remove_all(backup);
     std::filesystem::remove_all(staging);
     std::filesystem::remove_all(archive.parent_path());
-    if (!runCommand({"/usr/bin/open", destination.string()})) {
+    if (!launchInstalledApp(destination)) {
         throw std::runtime_error("SNote was updated, but macOS could not reopen it.");
     }
 }
@@ -451,8 +542,8 @@ void checkForUpdatesWorker() {
         if (split == std::string::npos) throw std::runtime_error("The release is missing signed update files.");
         const std::string archiveURL = release->second.substr(0, split);
         const std::string signatureURL = release->second.substr(split + 1);
-        const auto archive = staging / "SNote-macOS.zip";
-        const auto signature = staging / "SNote-macOS.zip.sig";
+        const auto archive = staging / kUpdateArchiveName;
+        const auto signature = staging / (std::string(kUpdateArchiveName) + ".sig");
         for (const auto &[url, path] : std::array{
                  std::pair<std::string, std::filesystem::path>{archiveURL, archive},
                  std::pair<std::string, std::filesystem::path>{signatureURL, signature}}) {
@@ -466,12 +557,12 @@ void checkForUpdatesWorker() {
         if (!verifyArchive(archive, signature, staging)) {
             throw std::runtime_error("The update signature did not match. SNote did not install it.");
         }
-        if (!runCommand({"/usr/bin/ditto", "-x", "-k", archive.string(), staging.string()})) {
+        if (!extractArchive(archive, staging)) {
             throw std::runtime_error("Could not unpack the SNote update.");
         }
-        const auto extracted = staging / "SNote.app";
-        const std::string newVersion = bundleString(extracted, CFSTR("CFBundleShortVersionString"));
-        if (bundleString(extracted, CFSTR("CFBundleIdentifier")) != kBundleIdentifier ||
+        const auto extracted = extractedInstallPath(staging);
+        const std::string newVersion = bundleString(extracted, "CFBundleShortVersionString");
+        if (bundleString(extracted, "CFBundleIdentifier") != kBundleIdentifier ||
             newVersion.empty() || !isNewer(newVersion, installed) ||
             normalizedVersion(tag) != normalizedVersion(newVersion)) {
             throw std::runtime_error("The downloaded release is not the expected newer SNote app.");
@@ -482,7 +573,7 @@ void checkForUpdatesWorker() {
             throw std::runtime_error(
                 "SNote cannot replace itself here. Move it to ~/Applications and reopen it first.");
         }
-        std::filesystem::remove_all(staging / "SNote.app");
+        std::filesystem::remove_all(extracted);
         // The installer extracts and validates again after SNote has quit.
         launchInstaller(archive, signature, destination);
         if (kill(getpid(), SIGTERM) != 0) {
@@ -512,12 +603,16 @@ void checkForUpdates() {
     std::thread(checkForUpdatesWorker).detach();
 }
 
-bool runInstallerIfNeeded() {
-    int *argumentCount = _NSGetArgc();
-    char ***argumentVector = _NSGetArgv();
-    if (argumentCount == nullptr || argumentVector == nullptr || *argumentCount != 6) return false;
-    char **arguments = *argumentVector;
-    if (arguments == nullptr || std::strcmp(arguments[1], "--snote-install-update") != 0) return false;
+bool runInstallerIfNeeded(int argc, char **arguments) {
+#if defined(__APPLE__) && (argc == 0 || arguments == nullptr)
+    int *processArgc = _NSGetArgc();
+    char ***processArgv = _NSGetArgv();
+    if (processArgc == nullptr || processArgv == nullptr) return false;
+    argc = *processArgc;
+    arguments = *processArgv;
+#endif
+    if (argc != 6 || arguments == nullptr ||
+        std::strcmp(arguments[1], "--snote-install-update") != 0) return false;
 
     const long oldPID = std::strtol(arguments[5], nullptr, 10);
     if (oldPID <= 0) std::exit(EXIT_FAILURE);
@@ -529,6 +624,10 @@ bool runInstallerIfNeeded() {
         std::exit(EXIT_FAILURE);
     }
     return false;
+}
+
+bool runInstallerIfNeeded() {
+    return runInstallerIfNeeded(0, nullptr);
 }
 
 } // namespace SNoteCore
