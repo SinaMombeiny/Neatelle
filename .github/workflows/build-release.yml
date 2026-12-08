@@ -305,9 +305,24 @@ jobs:
             openssl pkeyutl -sign -rawin -inkey "$PRIVATE_KEY_PATH" \
               -in "$ZIP_PATH" -out "$SIGNATURE_BINARY"
             base64 < "$SIGNATURE_BINARY" | tr -d '\n' > "$SIGNATURE_PATH"
-            rm -f "$PRIVATE_KEY_PATH" "$SIGNATURE_BINARY"
+
+            # Keep one signed SNote-compatible package so existing SNote installs can
+            # discover and apply this Neatelle release through their old updater.
+            LEGACY_APP_DIR="dist/SNote.app"
+            LEGACY_ZIP_PATH="dist/SNote-macOS.zip"
+            LEGACY_SIGNATURE_PATH="dist/SNote-macOS.zip.sig"
+            LEGACY_SIGNATURE_BINARY="$RUNNER_TEMP/snote-update-signature.bin"
+            ditto "$APP_DIR" "$LEGACY_APP_DIR"
+            ditto -c -k --sequesterRsrc --keepParent "$LEGACY_APP_DIR" "$LEGACY_ZIP_PATH"
+            openssl pkeyutl -sign -rawin -inkey "$PRIVATE_KEY_PATH" \
+              -in "$LEGACY_ZIP_PATH" -out "$LEGACY_SIGNATURE_BINARY"
+            base64 < "$LEGACY_SIGNATURE_BINARY" | tr -d '\n' > "$LEGACY_SIGNATURE_PATH"
+            rm -rf "$LEGACY_APP_DIR"
+            rm -f "$PRIVATE_KEY_PATH" "$SIGNATURE_BINARY" "$LEGACY_SIGNATURE_BINARY"
             test -s "$ZIP_PATH"
             test -s "$SIGNATURE_PATH"
+            test -s "$LEGACY_ZIP_PATH"
+            test -s "$LEGACY_SIGNATURE_PATH"
           else
             echo "::warning::NEATELLE_UPDATE_PRIVATE_KEY is not configured; this release will not include signed auto-update assets."
           fi
@@ -334,9 +349,12 @@ jobs:
           if [[ -s "dist/Neatelle-macOS.zip" && -s "dist/Neatelle-macOS.zip.sig" ]]; then
             ASSETS+=("dist/Neatelle-macOS.zip" "dist/Neatelle-macOS.zip.sig")
           fi
+          if [[ -s "dist/SNote-macOS.zip" && -s "dist/SNote-macOS.zip.sig" ]]; then
+            ASSETS+=("dist/SNote-macOS.zip" "dist/SNote-macOS.zip.sig")
+          fi
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            for old_asset in Neatelle-macOS.dmg Neatelle-macOS.zip Neatelle-macOS.zip.sig; do
+            for old_asset in Neatelle-macOS.dmg Neatelle-macOS.zip Neatelle-macOS.zip.sig SNote-macOS.dmg SNote-macOS.zip SNote-macOS.zip.sig; do
               if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
                 --jq ".assets[].name" | grep -Fxq "$old_asset"; then
                 gh release delete-asset "$TAG" "$old_asset" \
