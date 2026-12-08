@@ -1,4 +1,4 @@
-#include "SNoteCore.hpp"
+#include "NeatelleCore.hpp"
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -36,14 +36,14 @@
 
 extern char **environ;
 
-int snote_ed25519_verify(const unsigned char *signature, size_t signatureLength,
+int neatelle_ed25519_verify(const unsigned char *signature, size_t signatureLength,
                          const unsigned char *message, size_t messageLength,
                          const unsigned char *publicKey, size_t publicKeyLength);
 
-namespace SNoteCore {
+namespace NeatelleCore {
 namespace {
 
-constexpr char kRepository[] = "SinaMombeiny/SNote";
+constexpr char kRepository[] = "SinaMombeiny/Neatelle";
 constexpr char kBundleIdentifier[] = "com.sinamombeiny.snote";
 constexpr char kPublicKeyBase64[] = "6V1bMwRYCZynKPPksgPvF7xuejCxC9bSTqiZR4RVzYY=";
 
@@ -79,13 +79,13 @@ std::string cfStringValue(CFDictionaryRef dictionary, CFStringRef key) {
 #endif
 
 #if defined(__APPLE__)
-constexpr char kUpdateArchiveName[] = "SNote-macOS.zip";
+constexpr char kUpdateArchiveName[] = "Neatelle-macOS.zip";
 constexpr char kInstallSuffix[] = ".app";
 #elif defined(__linux__)
-constexpr char kUpdateArchiveName[] = "SNote-linux-x86_64.tar.gz";
+constexpr char kUpdateArchiveName[] = "Neatelle-linux-x86_64.tar.gz";
 constexpr char kInstallSuffix[] = ".dir";
 #else
-#error "SNote updater platform is not supported"
+#error "Neatelle updater platform is not supported"
 #endif
 
 std::optional<std::string> readText(const std::filesystem::path &path) {
@@ -280,7 +280,7 @@ std::optional<std::pair<std::string, std::string>> latestRelease(
     if (!runCommand({"/usr/bin/curl", "--fail", "--location", "--silent", "--show-error",
                      "--connect-timeout", "20", "--max-time", "60", "--header",
                      "Accept: application/vnd.github+json", "--header",
-                     "User-Agent: SNote updater", "--output", jsonPath.string(), apiURL})) {
+                     "User-Agent: Neatelle updater", "--output", jsonPath.string(), apiURL})) {
         return std::nullopt;
     }
 
@@ -372,7 +372,7 @@ bool verifyArchive(const std::filesystem::path &archive,
         return false;
     }
 
-    return snote_ed25519_verify(
+    return neatelle_ed25519_verify(
         signatureBytes->data(), signatureBytes->size(),
         reinterpret_cast<const unsigned char *>(archiveData->data()), archiveData->size(),
         publicKey->data(), publicKey->size()) == 0;
@@ -398,9 +398,9 @@ bool extractArchive(const std::filesystem::path &archive,
 
 std::filesystem::path extractedInstallPath(const std::filesystem::path &staging) {
 #if defined(__APPLE__)
-    return staging / "SNote.app";
+    return staging / "Neatelle.app";
 #elif defined(__linux__)
-    return staging / "SNote";
+    return staging / "Neatelle";
 #endif
 }
 
@@ -429,7 +429,7 @@ bool launchInstalledApp(const std::filesystem::path &path) {
 #if defined(__APPLE__)
     return runCommand({"/usr/bin/open", path.string()});
 #elif defined(__linux__)
-    const std::string executable = (path / "SNote").string();
+    const std::string executable = (path / "Neatelle").string();
     pid_t child = 0;
     char *const arguments[] = {const_cast<char *>(executable.c_str()), nullptr};
     return posix_spawn(&child, executable.c_str(), nullptr, nullptr, arguments, environ) == 0;
@@ -457,10 +457,10 @@ void launchInstaller(const std::filesystem::path &archive,
                      const std::filesystem::path &signature,
                      const std::filesystem::path &destination) {
     const std::string executable = executablePath();
-    if (executable.empty()) throw std::runtime_error("Could not locate SNote's executable.");
+    if (executable.empty()) throw std::runtime_error("Could not locate Neatelle's executable.");
     const std::string pid = std::to_string(getpid());
     std::vector<std::string> arguments{
-        executable, "--snote-install-update", archive.string(), signature.string(),
+        executable, "--neatelle-install-update", archive.string(), signature.string(),
         destination.string(), pid
     };
     std::vector<char *> argv;
@@ -475,18 +475,18 @@ void verifyAndInstall(const std::filesystem::path &archive,
                       const std::filesystem::path &signature,
                       const std::filesystem::path &destination,
                       pid_t oldPID) {
-    const auto staging = makeStagingDirectory("SNote-verified");
+    const auto staging = makeStagingDirectory("Neatelle-verified");
     if (staging.empty()) throw std::runtime_error("Could not create a temporary update folder.");
     const auto replacement = destination.parent_path() /
-        (".SNote-update-" + std::to_string(getpid()) + ".app");
+        (".Neatelle-update-" + std::to_string(getpid()) + ".app");
     const auto backup = destination.parent_path() /
-        (".SNote-previous-" + std::to_string(getpid()) + ".app");
+        (".Neatelle-previous-" + std::to_string(getpid()) + ".app");
 
     if (!verifyArchive(archive, signature, staging)) {
-        throw std::runtime_error("The update signature is invalid; SNote was not replaced.");
+        throw std::runtime_error("The update signature is invalid; Neatelle was not replaced.");
     }
     if (!extractArchive(archive, staging)) {
-        throw std::runtime_error("Could not unpack the SNote update.");
+        throw std::runtime_error("Could not unpack the Neatelle update.");
     }
 
     const auto extracted = extractedInstallPath(staging);
@@ -495,7 +495,7 @@ void verifyAndInstall(const std::filesystem::path &archive,
     if (bundleString(extracted, "CFBundleIdentifier") != kBundleIdentifier ||
         bundleString(destination, "CFBundleIdentifier") != kBundleIdentifier ||
         newVersion.empty() || !isNewer(newVersion, oldVersion)) {
-        throw std::runtime_error("The downloaded file is not a newer SNote application.");
+        throw std::runtime_error("The downloaded file is not a newer Neatelle application.");
     }
 
     while (kill(oldPID, 0) == 0 || errno == EPERM) {
@@ -503,7 +503,7 @@ void verifyAndInstall(const std::filesystem::path &archive,
     }
     clearQuarantine(extracted);
     if (!prepareReplacement(extracted, replacement)) {
-        throw std::runtime_error("Could not prepare the verified SNote application.");
+        throw std::runtime_error("Could not prepare the verified Neatelle application.");
     }
     std::filesystem::rename(destination, backup);
     try {
@@ -516,22 +516,22 @@ void verifyAndInstall(const std::filesystem::path &archive,
     std::filesystem::remove_all(staging);
     std::filesystem::remove_all(archive.parent_path());
     if (!launchInstalledApp(destination)) {
-        throw std::runtime_error("SNote was updated, but macOS could not reopen it.");
+        throw std::runtime_error("Neatelle was updated, but macOS could not reopen it.");
     }
 }
 
 void checkForUpdatesWorker() {
-    const auto staging = makeStagingDirectory("SNote-update");
+    const auto staging = makeStagingDirectory("Neatelle-update");
     try {
         if (staging.empty()) throw std::runtime_error("Could not create a temporary update folder.");
         const auto release = latestRelease(staging);
-        if (!release) throw std::runtime_error("Could not read the latest signed SNote release from GitHub.");
+        if (!release) throw std::runtime_error("Could not read the latest signed Neatelle release from GitHub.");
 
         const std::string installed = currentVersion();
         const std::string tag = release->first;
-        if (installed.empty()) throw std::runtime_error("Could not read SNote's installed version.");
+        if (installed.empty()) throw std::runtime_error("Could not read Neatelle's installed version.");
         if (!isNewer(tag, installed)) {
-            showMessage("Update SNote", "SNote is already up to date.");
+            showMessage("Update Neatelle", "Neatelle is already up to date.");
             std::filesystem::remove_all(staging);
             std::lock_guard lock(updaterMutex);
             updaterRunning = false;
@@ -550,38 +550,38 @@ void checkForUpdatesWorker() {
             if (!runCommand({"/usr/bin/curl", "--fail", "--location", "--silent", "--show-error",
                              "--connect-timeout", "20", "--max-time", "300",
                              "--output", path.string(), url})) {
-                throw std::runtime_error("Could not download the signed SNote update.");
+                throw std::runtime_error("Could not download the signed Neatelle update.");
             }
         }
 
         if (!verifyArchive(archive, signature, staging)) {
-            throw std::runtime_error("The update signature did not match. SNote did not install it.");
+            throw std::runtime_error("The update signature did not match. Neatelle did not install it.");
         }
         if (!extractArchive(archive, staging)) {
-            throw std::runtime_error("Could not unpack the SNote update.");
+            throw std::runtime_error("Could not unpack the Neatelle update.");
         }
         const auto extracted = extractedInstallPath(staging);
         const std::string newVersion = bundleString(extracted, "CFBundleShortVersionString");
         if (bundleString(extracted, "CFBundleIdentifier") != kBundleIdentifier ||
             newVersion.empty() || !isNewer(newVersion, installed) ||
             normalizedVersion(tag) != normalizedVersion(newVersion)) {
-            throw std::runtime_error("The downloaded release is not the expected newer SNote app.");
+            throw std::runtime_error("The downloaded release is not the expected newer Neatelle app.");
         }
 
         const auto destination = currentAppPath();
         if (destination.empty() || access(destination.parent_path().c_str(), W_OK) != 0) {
             throw std::runtime_error(
-                "SNote cannot replace itself here. Move it to ~/Applications and reopen it first.");
+                "Neatelle cannot replace itself here. Move it to ~/Applications and reopen it first.");
         }
         std::filesystem::remove_all(extracted);
-        // The installer extracts and validates again after SNote has quit.
+        // The installer extracts and validates again after Neatelle has quit.
         launchInstaller(archive, signature, destination);
         if (kill(getpid(), SIGTERM) != 0) {
-            throw std::runtime_error("Could not quit SNote to finish installing the update.");
+            throw std::runtime_error("Could not quit Neatelle to finish installing the update.");
         }
         return;
     } catch (const std::exception &error) {
-        showMessage("Update SNote", error.what());
+        showMessage("Update Neatelle", error.what());
         if (!staging.empty()) std::filesystem::remove_all(staging);
     }
     std::lock_guard lock(updaterMutex);
@@ -612,7 +612,7 @@ bool runInstallerIfNeeded(int argc, char **arguments) {
     arguments = *processArgv;
 #endif
     if (argc != 6 || arguments == nullptr ||
-        std::strcmp(arguments[1], "--snote-install-update") != 0) return false;
+        std::strcmp(arguments[1], "--neatelle-install-update") != 0) return false;
 
     const long oldPID = std::strtol(arguments[5], nullptr, 10);
     if (oldPID <= 0) std::exit(EXIT_FAILURE);
@@ -620,7 +620,7 @@ bool runInstallerIfNeeded(int argc, char **arguments) {
         verifyAndInstall(arguments[2], arguments[3], arguments[4], static_cast<pid_t>(oldPID));
         std::exit(EXIT_SUCCESS);
     } catch (const std::exception &error) {
-        showMessage("Update SNote", error.what());
+        showMessage("Update Neatelle", error.what());
         std::exit(EXIT_FAILURE);
     }
     return false;
@@ -630,4 +630,4 @@ bool runInstallerIfNeeded() {
     return runInstallerIfNeeded(0, nullptr);
 }
 
-} // namespace SNoteCore
+} // namespace NeatelleCore

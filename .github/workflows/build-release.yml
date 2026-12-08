@@ -84,8 +84,8 @@ jobs:
           set -euo pipefail
           gh run download "${{ steps.prebuilt.outputs.run_id }}" \
             --repo "$GITHUB_REPOSITORY" \
-            --name SNote-macOS-app \
-            --dir "$RUNNER_TEMP/snote-prebuilt"
+            --name Neatelle-macOS-app \
+            --dir "$RUNNER_TEMP/neatelle-prebuilt"
 
       - name: Prepare executable from the app build
         if: steps.prebuilt.outputs.found == 'true'
@@ -93,24 +93,24 @@ jobs:
         run: |
           set -euo pipefail
 
-          ARCHIVE="$RUNNER_TEMP/snote-prebuilt/SNote-macOS.zip"
-          UNPACKED="$RUNNER_TEMP/snote-prebuilt/unpacked"
+          ARCHIVE="$RUNNER_TEMP/neatelle-prebuilt/Neatelle-macOS.zip"
+          UNPACKED="$RUNNER_TEMP/neatelle-prebuilt/unpacked"
           mkdir -p "$UNPACKED"
           ditto -x -k "$ARCHIVE" "$UNPACKED"
 
-          SNOTE_BINARY="$UNPACKED/SNote.app/Contents/MacOS/SNote"
-          if [[ ! -x "$SNOTE_BINARY" ]]; then
-            echo "::error::The matching Actions artifact does not contain SNote.app."
+          NEATELLE_BINARY="$UNPACKED/Neatelle.app/Contents/MacOS/Neatelle"
+          if [[ ! -x "$NEATELLE_BINARY" ]]; then
+            echo "::error::The matching Actions artifact does not contain Neatelle.app."
             exit 1
           fi
 
-          ARCHS="$(lipo -archs "$SNOTE_BINARY")"
+          ARCHS="$(lipo -archs "$NEATELLE_BINARY")"
           if [[ "$ARCHS" != "arm64" ]]; then
             echo "::error::Expected an ARM64-only executable, found: $ARCHS"
             exit 1
           fi
 
-          echo "SNOTE_BINARY=$SNOTE_BINARY" >> "$GITHUB_ENV"
+          echo "NEATELLE_BINARY=$NEATELLE_BINARY" >> "$GITHUB_ENV"
 
       - name: Build ARM64 executable when no matching artifact exists
         if: steps.prebuilt.outputs.found != 'true'
@@ -121,20 +121,20 @@ jobs:
           # Two compiler jobs keep peak memory low on the 7 GB standard Apple silicon runner.
           swift build -c release --arch arm64 --jobs 2
           BIN_DIR="$(swift build --show-bin-path -c release --arch arm64)"
-          SNOTE_BINARY="$BIN_DIR/SNote"
+          NEATELLE_BINARY="$BIN_DIR/Neatelle"
 
-          if [[ ! -x "$SNOTE_BINARY" ]]; then
-            echo "::error::Could not find the release executable at $SNOTE_BINARY."
+          if [[ ! -x "$NEATELLE_BINARY" ]]; then
+            echo "::error::Could not find the release executable at $NEATELLE_BINARY."
             exit 1
           fi
 
-          ARCHS="$(lipo -archs "$SNOTE_BINARY")"
+          ARCHS="$(lipo -archs "$NEATELLE_BINARY")"
           if [[ "$ARCHS" != "arm64" ]]; then
             echo "::error::Expected an ARM64-only executable, found: $ARCHS"
             exit 1
           fi
 
-          echo "SNOTE_BINARY=$SNOTE_BINARY" >> "$GITHUB_ENV"
+          echo "NEATELLE_BINARY=$NEATELLE_BINARY" >> "$GITHUB_ENV"
 
       - name: Package, sign, and notarize installer
         env:
@@ -146,20 +146,22 @@ jobs:
           NOTARIZATION_APPLE_ID: ${{ secrets.NOTARIZATION_APPLE_ID }}
           NOTARIZATION_PASSWORD: ${{ secrets.NOTARIZATION_PASSWORD }}
           NOTARIZATION_TEAM_ID: ${{ secrets.NOTARIZATION_TEAM_ID }}
-          SNOTE_UPDATE_PRIVATE_KEY: ${{ secrets.SNOTE_UPDATE_PRIVATE_KEY }}
+          NEATELLE_UPDATE_PRIVATE_KEY: ${{ secrets.NEATELLE_UPDATE_PRIVATE_KEY || secrets.SNOTE_UPDATE_PRIVATE_KEY }}
           VERSION: ${{ steps.release.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
 
-          APP_DIR="dist/SNote.app"
+          APP_DIR="dist/Neatelle.app"
           CONTENTS="$APP_DIR/Contents"
           BUNDLE_ID="com.sinamombeiny.snote"
-          PKG_PATH="dist/SNote-macOS.pkg"
+          PKG_PATH="dist/Neatelle-macOS.pkg"
           mkdir -p "$CONTENTS/MacOS" dist
-          cp "$SNOTE_BINARY" "$CONTENTS/MacOS/SNote"
+          cp "$NEATELLE_BINARY" "$CONTENTS/MacOS/Neatelle"
+          mkdir -p "$CONTENTS/Resources"
+          cp "Assets/Neatelle.icns" "$CONTENTS/Resources/Neatelle.icns"
 
-          ARCHS="$(lipo -archs "$CONTENTS/MacOS/SNote")"
+          ARCHS="$(lipo -archs "$CONTENTS/MacOS/Neatelle")"
           if [[ "$ARCHS" != "arm64" ]]; then
             echo "::error::Expected an ARM64-only app executable, found: $ARCHS"
             exit 1
@@ -171,13 +173,13 @@ jobs:
           <plist version="1.0">
           <dict>
               <key>CFBundleName</key>
-              <string>SNote</string>
+              <string>Neatelle</string>
               <key>CFBundleDisplayName</key>
-              <string>SNote</string>
+              <string>Neatelle</string>
               <key>CFBundleIdentifier</key>
               <string>com.sinamombeiny.snote</string>
               <key>CFBundleExecutable</key>
-              <string>SNote</string>
+              <string>Neatelle</string>
               <key>CFBundlePackageType</key>
               <string>APPL</string>
               <key>CFBundleShortVersionString</key>
@@ -214,9 +216,9 @@ jobs:
               fi
             done
 
-            KEYCHAIN_PATH="$RUNNER_TEMP/snote-build.keychain-db"
-            APP_CERTIFICATE_PATH="$RUNNER_TEMP/snote-app-certificate.p12"
-            INSTALLER_CERTIFICATE_PATH="$RUNNER_TEMP/snote-installer-certificate.p12"
+            KEYCHAIN_PATH="$RUNNER_TEMP/neatelle-build.keychain-db"
+            APP_CERTIFICATE_PATH="$RUNNER_TEMP/neatelle-app-certificate.p12"
+            INSTALLER_CERTIFICATE_PATH="$RUNNER_TEMP/neatelle-installer-certificate.p12"
             ORIGINAL_KEYCHAIN="$(security default-keychain -d user | tr -d '"')"
             cleanup() {
               security default-keychain -d user -s "$ORIGINAL_KEYCHAIN" || true
@@ -264,12 +266,12 @@ jobs:
               --sign "$INSTALLER_SIGNING_IDENTITY" \
               "$PKG_PATH"
 
-            xcrun notarytool store-credentials "SNote-notary" \
+            xcrun notarytool store-credentials "Neatelle-notary" \
               --apple-id "$NOTARIZATION_APPLE_ID" \
               --password "$NOTARIZATION_PASSWORD" \
               --team-id "$NOTARIZATION_TEAM_ID"
             xcrun notarytool submit "$PKG_PATH" \
-              --keychain-profile "SNote-notary" \
+              --keychain-profile "Neatelle-notary" \
               --wait
             xcrun stapler staple "$PKG_PATH"
             pkgutil --check-signature "$PKG_PATH"
@@ -285,17 +287,17 @@ jobs:
             echo "::warning::No signing secrets were provided. This PKG is unsigned and is not notarized; macOS may block installation until the user explicitly allows it."
           fi
 
-          ZIP_PATH="dist/SNote-macOS.zip"
-          SIGNATURE_PATH="dist/SNote-macOS.zip.sig"
-          SIGNATURE_BINARY="$RUNNER_TEMP/snote-update-signature.bin"
-          if [[ -n "${SNOTE_UPDATE_PRIVATE_KEY:-}" ]]; then
-            PRIVATE_KEY_PATH="$RUNNER_TEMP/snote-update-private.pem"
-            printf '%s\n' "$SNOTE_UPDATE_PRIVATE_KEY" > "$PRIVATE_KEY_PATH"
+          ZIP_PATH="dist/Neatelle-macOS.zip"
+          SIGNATURE_PATH="dist/Neatelle-macOS.zip.sig"
+          SIGNATURE_BINARY="$RUNNER_TEMP/neatelle-update-signature.bin"
+          if [[ -n "${NEATELLE_UPDATE_PRIVATE_KEY:-}" ]]; then
+            PRIVATE_KEY_PATH="$RUNNER_TEMP/neatelle-update-private.pem"
+            printf '%s\n' "$NEATELLE_UPDATE_PRIVATE_KEY" > "$PRIVATE_KEY_PATH"
             EXPECTED_PUBLIC_KEY="6V1bMwRYCZynKPPksgPvF7xuejCxC9bSTqiZR4RVzYY="
             ACTUAL_PUBLIC_KEY="$(openssl pkey -in "$PRIVATE_KEY_PATH" -pubout -outform DER \
               | tail -c 32 | base64 | tr -d '\n')"
             if [[ "$ACTUAL_PUBLIC_KEY" != "$EXPECTED_PUBLIC_KEY" ]]; then
-              echo "::error::SNOTE_UPDATE_PRIVATE_KEY does not match the public key embedded in SNoteUpdater.swift."
+              echo "::error::NEATELLE_UPDATE_PRIVATE_KEY does not match the public key embedded in NeatelleUpdater.swift."
               exit 1
             fi
 
@@ -307,7 +309,7 @@ jobs:
             test -s "$ZIP_PATH"
             test -s "$SIGNATURE_PATH"
           else
-            echo "::warning::SNOTE_UPDATE_PRIVATE_KEY is not configured; this release will not include signed auto-update assets."
+            echo "::warning::NEATELLE_UPDATE_PRIVATE_KEY is not configured; this release will not include signed auto-update assets."
           fi
 
           test -s "$PKG_PATH"
@@ -315,8 +317,8 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: SNote-macOS-arm64
-          path: dist/SNote-macOS.pkg
+          name: Neatelle-macOS-arm64
+          path: dist/Neatelle-macOS.pkg
           if-no-files-found: error
           retention-days: 14
 
@@ -327,14 +329,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PKG_PATH="dist/SNote-macOS.pkg"
+          PKG_PATH="dist/Neatelle-macOS.pkg"
           ASSETS=("$PKG_PATH")
-          if [[ -s "dist/SNote-macOS.zip" && -s "dist/SNote-macOS.zip.sig" ]]; then
-            ASSETS+=("dist/SNote-macOS.zip" "dist/SNote-macOS.zip.sig")
+          if [[ -s "dist/Neatelle-macOS.zip" && -s "dist/Neatelle-macOS.zip.sig" ]]; then
+            ASSETS+=("dist/Neatelle-macOS.zip" "dist/Neatelle-macOS.zip.sig")
           fi
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            for old_asset in SNote-macOS.dmg SNote-macOS.zip SNote-macOS.zip.sig; do
+            for old_asset in Neatelle-macOS.dmg Neatelle-macOS.zip Neatelle-macOS.zip.sig; do
               if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
                 --jq ".assets[].name" | grep -Fxq "$old_asset"; then
                 gh release delete-asset "$TAG" "$old_asset" \
@@ -349,7 +351,7 @@ jobs:
           else
             gh release create "$TAG" \
               --repo "$GITHUB_REPOSITORY" \
-              --title "SNote $TAG" \
-              --notes "Apple silicon (ARM64) SNote release." \
+              --title "Neatelle $TAG" \
+              --notes "Apple silicon (ARM64) Neatelle release." \
               "${ASSETS[@]}"
           fi

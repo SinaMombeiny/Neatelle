@@ -1,13 +1,13 @@
 import SwiftUI
 import AppKit
 import Foundation
-import SNoteCore
+import NeatelleCore
 
 @main
-struct SNoteApp: App {
+struct NeatelleApp: App {
     init() {
-        SNoteCore.setUpdateMessageCallback(snoteUpdateMessage)
-        _ = SNoteCore.runInstallerIfNeeded()
+        NeatelleCore.setUpdateMessageCallback(neatelleUpdateMessage)
+        _ = NeatelleCore.runInstallerIfNeeded()
     }
 
     var body: some Scene {
@@ -18,7 +18,7 @@ struct SNoteApp: App {
         .commands {
             CommandGroup(after: .systemServices) {
                 Button("Check for Updates...") {
-                    SNoteCore.checkForUpdates()
+                    NeatelleCore.checkForUpdates()
                 }
             }
         }
@@ -34,22 +34,22 @@ struct ContentView: View {
             .frame(minWidth: 700, minHeight: 480)
             .preferredColorScheme(.dark)
             .onAppear {
-                SNoteCore.initialize()
-                if let titlePointer = SNoteCore.title() {
+                NeatelleCore.initialize()
+                if let titlePointer = NeatelleCore.title() {
                     title = String(cString: titlePointer)
                 }
-                if let bodyPointer = SNoteCore.body() {
+                if let bodyPointer = NeatelleCore.body() {
                     documentText = String(cString: bodyPointer)
                 }
             }
             .onChange(of: title) { newValue in
-                SNoteCore.setTitle(newValue)
+                NeatelleCore.setTitle(newValue)
             }
             .onChange(of: documentText) { newValue in
-                SNoteCore.setBody(newValue)
+                NeatelleCore.setBody(newValue)
             }
             .onDisappear {
-                SNoteCore.save()
+                NeatelleCore.save()
             }
     }
 }
@@ -87,10 +87,10 @@ struct EditorView: View {
     }
 }
 
-@_cdecl("SNoteUpdateMessage")
-private func snoteUpdateMessage(_ title: UnsafePointer<CChar>?, _ message: UnsafePointer<CChar>?) {
-    let alertTitle = title.map(String.init(cString:)) ?? "Update SNote"
-    let alertMessage = message.map(String.init(cString:)) ?? "SNote could not complete the update."
+@_cdecl("NeatelleUpdateMessage")
+private func neatelleUpdateMessage(_ title: UnsafePointer<CChar>?, _ message: UnsafePointer<CChar>?) {
+    let alertTitle = title.map(String.init(cString:)) ?? "Update Neatelle"
+    let alertMessage = message.map(String.init(cString:)) ?? "Neatelle could not complete the update."
     let presentAlert = { @MainActor in
         let alert = NSAlert()
         alert.messageText = alertTitle

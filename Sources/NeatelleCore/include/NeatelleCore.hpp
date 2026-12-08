@@ -1,9 +1,9 @@
-#ifndef SNOTE_CORE_HPP
-#define SNOTE_CORE_HPP
+#ifndef NEATELLE_CORE_HPP
+#define NEATELLE_CORE_HPP
 
 #include <string>
 
-namespace SNoteCore {
+namespace NeatelleCore {
 
 void initialize();
 const char *title();

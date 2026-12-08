@@ -1,4 +1,4 @@
-#include "SNoteCore.hpp"
+#include "NeatelleCore.hpp"
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -158,28 +158,32 @@ Document parseDocument(const std::string &json) {
 std::filesystem::path storageDirectory() {
 #if defined(_WIN32)
     if (const char *appData = std::getenv("APPDATA"); appData != nullptr && *appData != '\\0') {
-        return std::filesystem::path(appData) / "SNote";
+        return std::filesystem::path(appData) / "Neatelle";
     }
     if (const char *home = std::getenv("USERPROFILE"); home != nullptr && *home != '\\0') {
-        return std::filesystem::path(home) / "AppData" / "Roaming" / "SNote";
+        return std::filesystem::path(home) / "AppData" / "Roaming" / "Neatelle";
     }
 #elif defined(__APPLE__)
     if (const char *home = std::getenv("HOME"); home != nullptr && *home != '\\0') {
-        return std::filesystem::path(home) / "Library" / "Application Support" / "SNote";
+        return std::filesystem::path(home) / "Library" / "Application Support" / "Neatelle";
     }
 #else
     if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg != nullptr && *xdg == '/') {
-        return std::filesystem::path(xdg) / "SNote";
+        return std::filesystem::path(xdg) / "Neatelle";
     }
     if (const char *home = std::getenv("HOME"); home != nullptr && *home != '\\0') {
-        return std::filesystem::path(home) / ".local" / "share" / "SNote";
+        return std::filesystem::path(home) / ".local" / "share" / "Neatelle";
     }
 #endif
-    return std::filesystem::temp_directory_path() / "SNote";
+    return std::filesystem::temp_directory_path() / "Neatelle";
 }
 
 std::filesystem::path storageFile() {
     return storageDirectory() / "Document.json";
+}
+
+std::filesystem::path legacyStorageFile() {
+    return storageDirectory().parent_path() / "SNote" / "Document.json";
 }
 
 std::string readFile(const std::filesystem::path &path) {
@@ -232,7 +236,7 @@ void saveDocumentLocked() {
 
 }
 
-namespace SNoteCore {
+namespace NeatelleCore {
 
 void initialize() {
     std::lock_guard<std::mutex> lock(documentMutex);
@@ -244,6 +248,13 @@ void initialize() {
     std::string stored = readFile(storageFile());
     if (!stored.empty()) {
         document = parseDocument(stored);
+        return;
+    }
+
+    const std::string legacyFile = readFile(legacyStorageFile());
+    if (!legacyFile.empty()) {
+        document = parseDocument(legacyFile);
+        saveDocumentLocked();
         return;
     }
 

@@ -3,14 +3,14 @@
 import PackageDescription
 
 let package = Package(
-    name: "SNote",
+    name: "Neatelle",
     platforms: [
         .macOS(.v13)
     ],
     targets: [
         .target(
-            name: "SNoteCore",
-            path: "Sources/SNoteCore",
+            name: "NeatelleCore",
+            path: "Sources/NeatelleCore",
             publicHeadersPath: "include",
             cxxSettings: [
                 .headerSearchPath("include"),
@@ -21,9 +21,9 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "SNote",
-            dependencies: ["SNoteCore"],
-            path: "Sources/SNoteUI",
+            name: "Neatelle",
+            dependencies: ["NeatelleCore"],
+            path: "Sources/NeatelleUI",
             swiftSettings: [
                 .interoperabilityMode(.Cxx)
             ]

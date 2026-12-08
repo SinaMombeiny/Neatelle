@@ -819,7 +819,7 @@ int crypto_sign_open(u8 *m,u64 *mlen,const u8 *sm,u64 n,const u8 *pk)
 
 
 
-int snote_ed25519_verify(const unsigned char *signature, size_t signatureLength,
+int neatelle_ed25519_verify(const unsigned char *signature, size_t signatureLength,
                          const unsigned char *message, size_t messageLength,
                          const unsigned char *publicKey, size_t publicKeyLength) {
     if (signature == nullptr || message == nullptr || publicKey == nullptr ||

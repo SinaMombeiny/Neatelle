@@ -1,6 +1,6 @@
-# SNote
+# Neatelle
 
-<img width="971" height="639" alt="SNote" src="https://github.com/user-attachments/assets/4d0833d8-4703-490b-a8b0-d93ae0afca11" />
+![Neatelle app icon](Assets/Neatelle.png)
 
 
 A simple native macOS notes app built with SwiftUI and a C++23 application core.
@@ -9,10 +9,10 @@ A simple native macOS notes app built with SwiftUI and a C++23 application core.
 
 - Swift and SwiftUI contain presentation code only: views, layout, typography,
   window styling, and forwarding text changes.
-- `SNoteCore` owns document state, text processing, JSON serialization,
+- `NeatelleCore` owns document state, text processing, JSON serialization,
   legacy preference migration, automatic saving, and file persistence.
-- Notes are saved to `~/Library/Application Support/SNote/Document.json`.
-  Existing `SNote.notes` UserDefaults data is migrated on first launch.
+- Notes are saved to `~/Library/Application Support/Neatelle/Document.json`.
+  The previous `SNote` data folder and `SNote.notes` UserDefaults entry are migrated on first launch.
 
 ## Run as a standalone macOS app
 
@@ -24,10 +24,10 @@ From the project root, run this in the integrated terminal:
 Scripts/package-app.sh
 ```
 
-The script builds the SwiftPM executable, wraps it as `dist/SNote.app`, signs
+The script builds the SwiftPM executable, wraps it as `dist/Neatelle.app`, signs
 it with an ad-hoc local signature, and opens it through macOS Launch Services.
 The app runs independently from the terminal. You can also open
-`dist/SNote.app` directly from Finder.
+`dist/Neatelle.app` directly from Finder.
 
 To create and open a release build from the integrated terminal:
 
@@ -35,7 +35,7 @@ To create and open a release build from the integrated terminal:
 Scripts/package-app.sh release
 ```
 
-The generated app is at `dist/SNote.app`. You can open it from Finder or drag
+The generated app is at `dist/Neatelle.app`. You can open it from Finder or drag
 it to Applications. It uses the generic macOS app icon until a custom icon is
 added. Local ad-hoc signing is for development; distributing the app to other
 people requires the Developer ID signing and notarization process described
@@ -43,46 +43,46 @@ below.
 
 ## Automatic macOS builds
 
-Every push to `main` also builds SNote as a macOS ZIP archive. The build does
+Every push to `main` also builds Neatelle as a macOS ZIP archive. The build does
 not create a GitHub Release or require a version tag.
 
 To download the latest build, open the repository's **Actions** tab, select the
 latest successful **Build macOS app** run, and download the
-`SNote-macOS-app` artifact. Extract the downloaded artifact, then extract
-`SNote-macOS.zip` and move `SNote.app` to Applications. Artifacts are kept
+`Neatelle-macOS-app` artifact. Extract the downloaded artifact, then extract
+`Neatelle-macOS.zip` and move `Neatelle.app` to Applications. Artifacts are kept
 for 14 days. This is a build for manual installation; it does not replace the
 app already installed on your Mac.
 
-## Updating SNote
+## Updating Neatelle
 
-Choose **SNote → Update SNote** from the macOS menu to check GitHub Releases.
+Choose **Neatelle → Update Neatelle** from the macOS menu to check GitHub Releases.
 The updater downloads the app archive and verifies its Ed25519 signature before
 installing it. It is implemented with the macOS SDK and does not bundle Sparkle.
 
 To publish signed update archives, add a GitHub Actions repository secret named
-`SNOTE_UPDATE_PRIVATE_KEY` containing the PEM private key matching the public
-key embedded in `Sources/SNoteUI/SNoteUpdater.swift`. Keep that private key
+`NEATELLE_UPDATE_PRIVATE_KEY` (or the existing `SNOTE_UPDATE_PRIVATE_KEY`) containing the PEM private key matching the public
+key embedded in `Sources/NeatelleUI/NeatelleUpdater.swift`. Keep that private key
 out of the repository. If the secret is missing, the release workflow publishes
 the installer but skips the auto-update archive and signature.
 
-The updater can replace SNote without administrator access only when its
+The updater can replace Neatelle without administrator access only when its
 current app folder is writable. For this, install the app at
-`~/Applications/SNote.app`; an app installed in `/Applications` may require
+`~/Applications/Neatelle.app`; an app installed in `/Applications` may require
 administrator authorization. The first updater-enabled version must be installed
 manually because older installed versions do not contain the updater.
 
 ## macOS download
 
-Download `SNote-macOS.dmg` or `SNote-macOS.zip` from
-[GitHub Releases](https://github.com/SinaMombeiny/SNote/releases).
+Download `Neatelle-macOS.dmg` or `Neatelle-macOS.zip` from
+[GitHub Releases](https://github.com/SinaMombeiny/Neatelle/releases).
 
-Open the DMG and drag `SNote.app` to the Applications folder.
+Open the DMG and drag `Neatelle.app` to the Applications folder.
 If macOS says Apple could not verify the app, remove the downloaded app
 quarantine flag, then open it:
 
 ```sh
-xattr -cr /Applications/SNote.app
-open /Applications/SNote.app
+xattr -cr /Applications/Neatelle.app
+open /Applications/Neatelle.app
 ```
 
 For a warning-free download, this repository supports Apple Developer

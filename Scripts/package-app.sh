@@ -9,22 +9,24 @@ if [[ "$CONFIGURATION" != "debug" && "$CONFIGURATION" != "release" ]]; then
     exit 2
 fi
 
-swift build --package-path "$ROOT" --configuration "$CONFIGURATION" --product SNote
+swift build --package-path "$ROOT" --configuration "$CONFIGURATION" --product Neatelle
 BIN_PATH="$(swift build --package-path "$ROOT" --configuration "$CONFIGURATION" --show-bin-path)"
-EXECUTABLE="$BIN_PATH/SNote"
+EXECUTABLE="$BIN_PATH/Neatelle"
 
 if [[ ! -x "$EXECUTABLE" ]]; then
-    echo "SNote executable not found: $EXECUTABLE" >&2
+    echo "Neatelle executable not found: $EXECUTABLE" >&2
     exit 1
 fi
 
-APP_PATH="$ROOT/dist/SNote.app"
-STAGING_PATH="$ROOT/dist/SNote-staging.app"
+APP_PATH="$ROOT/dist/Neatelle.app"
+STAGING_PATH="$ROOT/dist/Neatelle-staging.app"
 CONTENTS="$STAGING_PATH/Contents"
 
 rm -rf "$STAGING_PATH"
 mkdir -p "$CONTENTS/MacOS"
-cp "$EXECUTABLE" "$CONTENTS/MacOS/SNote"
+cp "$EXECUTABLE" "$CONTENTS/MacOS/Neatelle"
+mkdir -p "$CONTENTS/Resources"
+cp "$ROOT/Assets/Neatelle.icns" "$CONTENTS/Resources/Neatelle.icns"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -32,13 +34,15 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>SNote</string>
+    <string>Neatelle</string>
     <key>CFBundleDisplayName</key>
-    <string>SNote</string>
+    <string>Neatelle</string>
     <key>CFBundleIdentifier</key>
     <string>com.sinamombeiny.snote</string>
     <key>CFBundleExecutable</key>
-    <string>SNote</string>
+    <string>Neatelle</string>
+    <key>CFBundleIconFile</key>
+    <string>Neatelle.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
