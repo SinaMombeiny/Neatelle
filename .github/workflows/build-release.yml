@@ -297,7 +297,7 @@ jobs:
             ACTUAL_PUBLIC_KEY="$(openssl pkey -in "$PRIVATE_KEY_PATH" -pubout -outform DER \
               | tail -c 32 | base64 | tr -d '\n')"
             if [[ "$ACTUAL_PUBLIC_KEY" != "$EXPECTED_PUBLIC_KEY" ]]; then
-              echo "::error::NEATELLE_UPDATE_PRIVATE_KEY does not match the public key embedded in NeatelleUpdater.swift."
+              echo "::error::NEATELLE_UPDATE_PRIVATE_KEY does not match the public key embedded in Sources/NeatelleCore/NeatelleUpdater.cpp."
               exit 1
             fi
 

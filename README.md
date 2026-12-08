@@ -36,8 +36,7 @@ Scripts/package-app.sh release
 ```
 
 The generated app is at `dist/Neatelle.app`. You can open it from Finder or drag
-it to Applications. It uses the generic macOS app icon until a custom icon is
-added. Local ad-hoc signing is for development; distributing the app to other
+it to Applications. The Neatelle glass logo is included as the macOS app icon. Local ad-hoc signing is for development; distributing the app to other
 people requires the Developer ID signing and notarization process described
 below.
 
@@ -55,21 +54,21 @@ app already installed on your Mac.
 
 ## Updating Neatelle
 
-Choose **Neatelle → Update Neatelle** from the macOS menu to check GitHub Releases.
+Choose **Neatelle → Check for Updates...** from the macOS menu to check GitHub Releases.
 The updater downloads the app archive and verifies its Ed25519 signature before
 installing it. It is implemented with the macOS SDK and does not bundle Sparkle.
 
 To publish signed update archives, add a GitHub Actions repository secret named
 `NEATELLE_UPDATE_PRIVATE_KEY` (or the existing `SNOTE_UPDATE_PRIVATE_KEY`) containing the PEM private key matching the public
-key embedded in `Sources/NeatelleUI/NeatelleUpdater.swift`. Keep that private key
+key embedded in `Sources/NeatelleCore/NeatelleUpdater.cpp`. Keep that private key
 out of the repository. If the secret is missing, the release workflow publishes
 the installer but skips the auto-update archive and signature.
 
 The updater can replace Neatelle without administrator access only when its
 current app folder is writable. For this, install the app at
 `~/Applications/Neatelle.app`; an app installed in `/Applications` may require
-administrator authorization. The first updater-enabled version must be installed
-manually because older installed versions do not contain the updater.
+administrator authorization. Because this rebrand changes the app bundle and release asset names, replace the old
+`SNote.app` with `Neatelle.app` manually once. Later Neatelle releases can update in place.
 
 ## macOS download
 
