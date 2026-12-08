@@ -29,17 +29,14 @@ jobs:
         run: |
           set -euo pipefail
           Scripts/package-app.sh release
-          hdiutil create \
-            -volname "SNote" \
-            -srcfolder "dist/SNote.app" \
-            -ov \
-            -format UDZO \
-            "dist/SNote-macOS.dmg"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "dist/SNote.app" \
+            "dist/SNote-macOS.zip"
 
       - name: Upload macOS app artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: SNote-macOS-app
-          path: dist/SNote-macOS.dmg
+          path: dist/SNote-macOS.zip
           if-no-files-found: error
           retention-days: 14
