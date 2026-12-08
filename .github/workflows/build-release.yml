@@ -19,6 +19,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: write
 
     steps:
@@ -48,7 +49,71 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Build ARM64 executable
+      - name: Find a successful app build for this commit
+        id: prebuilt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RUN_ID="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build-macos.yml/runs" \
+            -f head_sha="${GITHUB_SHA}" \
+            -f event=push \
+            -f status=success \
+            -f per_page=10 \
+            --jq ".workflow_runs[] | select(.head_sha == \"${GITHUB_SHA}\") | .id" \
+            | head -n 1)"
+
+          if [[ -z "$RUN_ID" ]]; then
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "No successful app build exists for this commit; the release job will compile it."
+            exit 0
+          fi
+
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Reusing app build from Actions run $RUN_ID."
+
+      - name: Download the matching app build
+        if: steps.prebuilt.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download "${{ steps.prebuilt.outputs.run_id }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name SNote-macOS-app \
+            --dir "$RUNNER_TEMP/snote-prebuilt"
+
+      - name: Prepare executable from the app build
+        if: steps.prebuilt.outputs.found == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ARCHIVE="$RUNNER_TEMP/snote-prebuilt/SNote-macOS.zip"
+          UNPACKED="$RUNNER_TEMP/snote-prebuilt/unpacked"
+          mkdir -p "$UNPACKED"
+          ditto -x -k "$ARCHIVE" "$UNPACKED"
+
+          SNOTE_BINARY="$UNPACKED/SNote.app/Contents/MacOS/SNote"
+          if [[ ! -x "$SNOTE_BINARY" ]]; then
+            echo "::error::The matching Actions artifact does not contain SNote.app."
+            exit 1
+          fi
+
+          ARCHS="$(lipo -archs "$SNOTE_BINARY")"
+          if [[ "$ARCHS" != "arm64" ]]; then
+            echo "::error::Expected an ARM64-only executable, found: $ARCHS"
+            exit 1
+          fi
+
+          echo "SNOTE_BINARY=$SNOTE_BINARY" >> "$GITHUB_ENV"
+
+      - name: Build ARM64 executable when no matching artifact exists
+        if: steps.prebuilt.outputs.found != 'true'
         shell: bash
         run: |
           set -euo pipefail
