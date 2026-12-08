@@ -1,9 +1,10 @@
 # Neatelle
 
 <p align="center">
-  <img src="Assets/Neatelle.png" alt="Neatelle app icon" width="320">
+  <img src="Assets/Neatelle.svg" alt="Neatelle app icon" width="320">
 </p>
 
+[Editable SVG icon source](Assets/Neatelle.svg) — open it in Figma, Inkscape, or Illustrator to edit individual shapes.
 
 A simple native macOS notes app built with SwiftUI and a C++23 application core.
 
