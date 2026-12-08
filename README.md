@@ -1,6 +1,8 @@
 # Neatelle
 
-![Neatelle app icon](Assets/Neatelle.png)
+<p align="center">
+  <img src="Assets/Neatelle.png" alt="Neatelle app icon" width="320">
+</p>
 
 
 A simple native macOS notes app built with SwiftUI and a C++23 application core.
