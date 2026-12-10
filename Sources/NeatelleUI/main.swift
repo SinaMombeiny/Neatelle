@@ -5,14 +5,23 @@ import NeatelleCore
 
 @main
 struct NeatelleApp: App {
+    @State private var preferences: WritingPreferences
+    @State private var showsNotes = false
+
     init() {
         NeatelleCore.setUpdateMessageCallback(neatelleUpdateMessage)
         _ = NeatelleCore.runInstallerIfNeeded()
+        NeatelleCore.initialize()
+        _preferences = State(initialValue: WritingPreferences.load())
     }
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView(preferences: $preferences, showsNotes: $showsNotes)
+                .preferredColorScheme(preferences.colorScheme)
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    NeatelleCore.shutdown()
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
@@ -21,69 +30,199 @@ struct NeatelleApp: App {
                     NeatelleCore.checkForUpdates()
                 }
             }
+            CommandGroup(replacing: .printItem) {}
+            CommandGroup(after: .textEditing) {
+                Button("Make Text Bigger") {
+                    preferences.fontSize = min(48, preferences.fontSize + 1)
+                    preferences.persist()
+                }
+                .keyboardShortcut("+", modifiers: .command)
+
+                Button("Make Text Smaller") {
+                    preferences.fontSize = max(9, preferences.fontSize - 1)
+                    preferences.persist()
+                }
+                .keyboardShortcut("-", modifiers: .command)
+            }
+        }
+
+        Settings {
+            WritingPreferencesView(preferences: $preferences)
+                .preferredColorScheme(preferences.colorScheme)
         }
     }
 }
 
 struct ContentView: View {
-    @State private var title = ""
     @State private var documentText = ""
-
-    var body: some View {
-        EditorView(title: $title, documentText: $documentText)
-            .frame(minWidth: 700, minHeight: 480)
-            .preferredColorScheme(.dark)
-            .onAppear {
-                NeatelleCore.initialize()
-                if let titlePointer = NeatelleCore.title() {
-                    title = String(cString: titlePointer)
-                }
-                if let bodyPointer = NeatelleCore.body() {
-                    documentText = String(cString: bodyPointer)
-                }
-            }
-            .onChange(of: title) { newValue in
-                NeatelleCore.setTitle(newValue)
-            }
-            .onChange(of: documentText) { newValue in
-                NeatelleCore.setBody(newValue)
-            }
-            .onDisappear {
-                NeatelleCore.save()
-            }
-    }
-}
-
-struct EditorView: View {
-    @Binding var title: String
-    @Binding var documentText: String
-
-    private let ink = Color(red: 0.86, green: 0.86, blue: 0.84)
+    @State private var notes: [NoteSummary] = []
+    @State private var activeNote = ""
+    @State private var pendingLibraryRefresh: Task<Void, Never>?
+    @State private var linkRequest: LinkRequest?
+    @State private var linkInsertion: LinkInsertion?
+    @Binding var preferences: WritingPreferences
+    @Binding var showsNotes: Bool
 
     var body: some View {
         GeometryReader { geometry in
-            VStack(alignment: .leading, spacing: 8) {
-                TextField("Untitled", text: $title)
-                    .font(.custom("Menlo-Bold", size: 18))
-                    .foregroundStyle(ink)
-                    .textFieldStyle(.plain)
-                    .padding(.bottom, 2)
+            let sidebarWidth = min(310.0, geometry.size.width * 0.36)
+            let occupiedSidebarWidth = showsNotes ? sidebarWidth + 1.0 : 0.0
+            let availableEditorWidth = max(0.0, geometry.size.width - occupiedSidebarWidth - 96.0)
+            let editorWidth = min(availableEditorWidth, CGFloat(preferences.editorMaxWidth))
 
-                TextEditor(text: $documentText)
-                    .font(.custom("Menlo-Regular", size: 15))
-                    .lineSpacing(4)
-                    .foregroundStyle(ink)
-                    .scrollContentBackground(.hidden)
-                    .padding(.horizontal, -5)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityLabel("Document text")
+            HStack(spacing: 0) {
+                if showsNotes {
+                    NotesPanel(
+                        notes: notes,
+                        activeNote: activeNote,
+                        onCreate: createNote,
+                        onSelect: selectNote
+                    )
+                    .frame(width: sidebarWidth)
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+
+                    Rectangle()
+                        .fill(Color.white.opacity(0.08))
+                        .frame(width: 1)
+                        .transition(.opacity)
+                }
+
+                EditorTextView(
+                    text: $documentText,
+                    preferences: preferences,
+                    linkRequest: $linkRequest,
+                    linkInsertion: $linkInsertion,
+                    toggleNotes: { showsNotes.toggle() }
+                )
+                .frame(maxWidth: editorWidth, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.top, 48)
             }
-            .frame(width: min(geometry.size.width - 100, 760), height: geometry.size.height - 100, alignment: .topLeading)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .padding(.top, 52)
             .background(Color.black)
+            .animation(.spring(response: 0.38, dampingFraction: 0.88), value: showsNotes)
         }
         .background(Color.black)
+        .frame(minWidth: 700, minHeight: 480)
+        .onAppear {
+            loadCurrentNote()
+        }
+        .onChange(of: documentText) { newValue in
+            NeatelleCore.setBody(newValue)
+            scheduleNotesRefresh()
+        }
+        .onChange(of: preferences) { newValue in
+            newValue.persist()
+        }
+        .onDisappear {
+            pendingLibraryRefresh?.cancel()
+            NeatelleCore.save()
+        }
+        .sheet(item: $linkRequest) { request in
+            LinkInsertionSheet(initialText: request.selectedText, initialDestination: request.destination) { destination in
+                insertLink(destination, for: request)
+            }
+            .preferredColorScheme(.dark)
+        }
+    }
+
+    private func loadCurrentNote() {
+        if let body = NeatelleCore.body() {
+            documentText = String(cString: body)
+        }
+        if let identifier = NeatelleCore.activeNoteId() {
+            activeNote = String(cString: identifier)
+        }
+        refreshNotes()
+    }
+
+    private func refreshNotes() {
+        guard let encoded = NeatelleCore.notesJSON() else { return }
+        let json = String(cString: encoded)
+        guard let data = json.data(using: .utf8),
+              let loaded = try? JSONDecoder().decode([NoteSummary].self, from: data) else { return }
+        notes = loaded
+    }
+
+    private func scheduleNotesRefresh() {
+        pendingLibraryRefresh?.cancel()
+        pendingLibraryRefresh = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            refreshNotes()
+        }
+    }
+
+    private func createNote() {
+        guard let identifier = NeatelleCore.createNote() else { return }
+        let createdIdentifier = String(cString: identifier)
+        guard !createdIdentifier.isEmpty else { return }
+        activeNote = createdIdentifier
+        documentText = ""
+        refreshNotes()
+    }
+
+    private func selectNote(_ identifier: String) {
+        guard NeatelleCore.selectNote(identifier) else { return }
+        activeNote = identifier
+        if let body = NeatelleCore.body() {
+            documentText = String(cString: body)
+        }
+        refreshNotes()
+    }
+
+    private func insertLink(_ destination: String, for request: LinkRequest) {
+        linkInsertion = LinkInsertion(
+            location: request.location,
+            length: request.length,
+            selectedText: request.selectedText,
+            destination: destination.replacingOccurrences(of: ")", with: "%29")
+        )
+        linkRequest = nil
+    }
+}
+
+private struct LinkInsertionSheet: View {
+    let initialText: String
+    let initialDestination: String
+    let onInsert: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var destination: String
+
+    init(initialText: String, initialDestination: String, onInsert: @escaping (String) -> Void) {
+        self.initialText = initialText
+        self.initialDestination = initialDestination
+        self.onInsert = onInsert
+        _destination = State(initialValue: initialDestination.isEmpty ? "https://" : initialDestination)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Insert Link")
+                .font(.title2.weight(.semibold))
+            Text(initialText.isEmpty ? "Add a link to your note." : "Link “\(initialText)” to a destination.")
+                .foregroundStyle(.secondary)
+            TextField("https://example.com", text: $destination)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(insert)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Insert Link", action: insert)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || destination == "https://")
+            }
+        }
+        .padding(22)
+        .frame(width: 420)
+        .background(Color.black)
+    }
+
+    private func insert() {
+        let value = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, value != "https://" else { return }
+        onInsert(value)
+        dismiss()
     }
 }
 
