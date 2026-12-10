@@ -27,6 +27,14 @@ let package = Package(
             swiftSettings: [
                 .interoperabilityMode(.Cxx)
             ]
+        ),
+        .testTarget(
+            name: "NeatelleCoreTests",
+            dependencies: ["NeatelleCore"],
+            path: "Tests/NeatelleCoreTests",
+            swiftSettings: [
+                .interoperabilityMode(.Cxx)
+            ]
         )
     ],
     swiftLanguageModes: [.v6]

@@ -305,6 +305,8 @@ jobs:
 
           ZIP_PATH="dist/Neatelle-macOS.zip"
           SIGNATURE_PATH="dist/Neatelle-macOS.zip.sig"
+          LEGACY_ZIP_PATH="dist/SNote-macOS.zip"
+          LEGACY_SIGNATURE_PATH="dist/SNote-macOS.zip.sig"
           SIGNATURE_BINARY="$RUNNER_TEMP/neatelle-update-signature.bin"
           if [[ -n "${NEATELLE_UPDATE_PRIVATE_KEY:-}" ]]; then
             PRIVATE_KEY_PATH="$RUNNER_TEMP/neatelle-update-private.pem"
@@ -321,6 +323,9 @@ jobs:
             openssl pkeyutl -sign -rawin -inkey "$PRIVATE_KEY_PATH" \
               -in "$ZIP_PATH" -out "$SIGNATURE_BINARY"
             base64 < "$SIGNATURE_BINARY" | tr -d '\n' > "$SIGNATURE_PATH"
+            # Keep the historic asset names available to installed SNote updaters.
+            cp "$ZIP_PATH" "$LEGACY_ZIP_PATH"
+            cp "$SIGNATURE_PATH" "$LEGACY_SIGNATURE_PATH"
 
             rm -f "$PRIVATE_KEY_PATH" "$SIGNATURE_BINARY"
             test -s "$ZIP_PATH"
@@ -351,7 +356,8 @@ jobs:
           PKG_PATH="dist/Neatelle-macOS.pkg"
           ASSETS=("$PKG_PATH")
           if [[ -s "dist/Neatelle-macOS.zip" && -s "dist/Neatelle-macOS.zip.sig" ]]; then
-            ASSETS+=("dist/Neatelle-macOS.zip" "dist/Neatelle-macOS.zip.sig")
+            ASSETS+=("dist/Neatelle-macOS.zip" "dist/Neatelle-macOS.zip.sig"
+              "dist/SNote-macOS.zip" "dist/SNote-macOS.zip.sig")
           fi
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
