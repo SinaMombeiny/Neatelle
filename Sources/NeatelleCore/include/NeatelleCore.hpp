@@ -2,6 +2,7 @@
 #define NEATELLE_CORE_HPP
 
 #include <string>
+#include <cstdint>
 
 namespace NeatelleCore {
 
@@ -31,6 +32,18 @@ void setEditorMaxWidth(double value);
 void setTextAlignment(const char *value);
 void setAppearance(const char *value);
 void resetWritingPreferences();
+const char *markdownParseJSON(const char *markdown);
+const char *markdownSerialize(const char *plainText, const char *spansJSON);
+const char *markdownToggleBold(const char *spansJSON, std::int64_t location, std::int64_t length);
+const char *markdownSetLink(const char *spansJSON, std::int64_t location, std::int64_t length,
+                            const char *destination);
+const char *markdownInsertLink(const char *plainText, const char *spansJSON,
+                              std::int64_t location, std::int64_t length,
+                              const char *label, const char *destination);
+const char *markdownLinkAt(const char *spansJSON, std::int64_t location, std::int64_t length);
+const char *markdownWordRangeJSON(const char *plainText, std::int64_t cursor);
+const char *markdownNormalizeURL(const char *value);
+const char *markdownSyntaxSpansJSON(const char *code, const char *language);
 using UpdateMessageCallback = void (*)(const char *, const char *);
 void setUpdateMessageCallback(UpdateMessageCallback callback);
 void checkForUpdates();
