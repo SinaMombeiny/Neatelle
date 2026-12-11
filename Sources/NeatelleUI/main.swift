@@ -19,6 +19,7 @@ struct NeatelleApp: App {
         WindowGroup {
             ContentView(preferences: $preferences, showsNotes: $showsNotes)
                 .preferredColorScheme(preferences.colorScheme)
+                .background(TahoeWindowChrome())
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     NeatelleCore.shutdown()
                 }
@@ -30,6 +31,9 @@ struct NeatelleApp: App {
                     NeatelleCore.checkForUpdates()
                 }
             }
+            // Keep SwiftUI's standard Undo/Redo commands. They target the focused
+            // responder's UndoManager, which is the editor's own manager, so menu
+            // enablement and Cmd-Z/Cmd-Shift-Z stay in sync with the actual stack.
             CommandGroup(replacing: .printItem) {}
             CommandGroup(after: .textEditing) {
                 Button("Make Text Bigger") {
@@ -50,6 +54,38 @@ struct NeatelleApp: App {
             WritingPreferencesView(preferences: $preferences)
                 .preferredColorScheme(preferences.colorScheme)
         }
+    }
+}
+
+private struct TahoeWindowChrome: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { Self.apply(to: view.window) }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        Self.apply(to: nsView.window)
+    }
+
+    private static func apply(to window: NSWindow?) {
+        guard let window else { return }
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.backgroundColor = .black
+        window.isOpaque = true
+        window.isMovableByWindowBackground = true
+        window.styleMask.insert(.fullSizeContentView)
+        window.toolbarStyle = .unified
+        if window.toolbar == nil {
+            let toolbar = NSToolbar(identifier: "Neatelle.MainToolbar")
+            toolbar.showsBaselineSeparator = false
+            toolbar.displayMode = .iconOnly
+            toolbar.allowsUserCustomization = false
+            window.toolbar = toolbar
+        }
+        window.toolbar?.isVisible = true
     }
 }
 
@@ -76,7 +112,9 @@ struct ContentView: View {
                         notes: notes,
                         activeNote: activeNote,
                         onCreate: createNote,
-                        onSelect: selectNote
+                        onSelect: selectNote,
+                        onTogglePin: toggleNotePin,
+                        onDelete: deleteNote
                     )
                     .frame(width: sidebarWidth)
                     .transition(.move(edge: .leading).combined(with: .opacity))
@@ -118,9 +156,12 @@ struct ContentView: View {
             NeatelleCore.save()
         }
         .sheet(item: $linkRequest) { request in
-            LinkInsertionSheet(initialText: request.selectedText, initialDestination: request.destination) { destination in
-                insertLink(destination, for: request)
-            }
+            LinkInsertionSheet(
+                initialText: request.selectedText,
+                initialDestination: request.destination,
+                onInsert: { destination in insertLink(destination, for: request) },
+                onRemove: { removeLink(for: request) }
+            )
             .preferredColorScheme(.dark)
         }
     }
@@ -170,12 +211,34 @@ struct ContentView: View {
         refreshNotes()
     }
 
+    private func toggleNotePin(_ identifier: String, pinned: Bool) {
+        guard NeatelleCore.setNotePinned(identifier, pinned) else { return }
+        refreshNotes()
+    }
+
+    private func deleteNote(_ identifier: String) {
+        guard NeatelleCore.deleteNote(identifier) else { return }
+        loadCurrentNote()
+    }
+
     private func insertLink(_ destination: String, for request: LinkRequest) {
         linkInsertion = LinkInsertion(
             location: request.location,
             length: request.length,
             selectedText: request.selectedText,
-            destination: destination.replacingOccurrences(of: ")", with: "%29")
+            destination: destination.replacingOccurrences(of: ")", with: "%29"),
+            removeLink: false
+        )
+        linkRequest = nil
+    }
+
+    private func removeLink(for request: LinkRequest) {
+        linkInsertion = LinkInsertion(
+            location: request.location,
+            length: request.length,
+            selectedText: request.selectedText,
+            destination: request.destination,
+            removeLink: true
         )
         linkRequest = nil
     }
@@ -185,13 +248,16 @@ private struct LinkInsertionSheet: View {
     let initialText: String
     let initialDestination: String
     let onInsert: (String) -> Void
+    let onRemove: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var destination: String
 
-    init(initialText: String, initialDestination: String, onInsert: @escaping (String) -> Void) {
+    init(initialText: String, initialDestination: String,
+         onInsert: @escaping (String) -> Void, onRemove: @escaping () -> Void) {
         self.initialText = initialText
         self.initialDestination = initialDestination
         self.onInsert = onInsert
+        self.onRemove = onRemove
         _destination = State(initialValue: initialDestination.isEmpty ? "https://" : initialDestination)
     }
 
@@ -206,6 +272,12 @@ private struct LinkInsertionSheet: View {
                 .onSubmit(insert)
             HStack {
                 Spacer()
+                if !initialDestination.isEmpty {
+                    Button("Remove Link", role: .destructive) {
+                        onRemove()
+                        dismiss()
+                    }
+                }
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Insert Link", action: insert)
@@ -214,7 +286,7 @@ private struct LinkInsertionSheet: View {
             }
         }
         .padding(22)
-        .frame(width: 420)
+        .frame(width: initialDestination.isEmpty ? 420 : 500)
         .background(Color.black)
     }
 

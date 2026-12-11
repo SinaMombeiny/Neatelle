@@ -14,6 +14,8 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -37,6 +39,7 @@ struct WritingPreferences {
 
 Document document;
 std::string currentNoteIdentifier;
+std::set<std::string> pinnedNoteIdentifiers;
 WritingPreferences preferences;
 std::mutex documentMutex;
 std::condition_variable saveCondition;
@@ -219,6 +222,10 @@ std::filesystem::path activeNoteFile() {
     return storageDirectory() / "ActiveNote.txt";
 }
 
+std::filesystem::path pinnedNotesFile() {
+    return storageDirectory() / "PinnedNotes.txt";
+}
+
 std::filesystem::path legacyStorageFile() {
     return storageDirectory().parent_path() / "SNote" / "Document.json";
 }
@@ -311,7 +318,10 @@ struct NoteSummary {
     std::string preview;
     long long modified = 0;
     bool active = false;
+    bool pinned = false;
 };
+
+bool writeAtomically(const std::filesystem::path &destination, const std::string &contents);
 
 std::vector<NoteSummary> noteSummariesLocked() {
     std::vector<NoteSummary> summaries;
@@ -325,7 +335,8 @@ std::vector<NoteSummary> noteSummariesLocked() {
             const Document note = identifier == currentNoteIdentifier && documentDirty
                 ? document : parseDocument(contents);
             summaries.push_back({identifier, noteDisplayTitle(note), notePreview(note.body),
-                                 modifiedAt(contents), identifier == currentNoteIdentifier});
+                                 modifiedAt(contents), identifier == currentNoteIdentifier,
+                                 pinnedNoteIdentifiers.contains(identifier)});
         }
     }
     if (!currentNoteIdentifier.empty() &&
@@ -333,14 +344,33 @@ std::vector<NoteSummary> noteSummariesLocked() {
             return summary.active;
         })) {
         summaries.push_back({currentNoteIdentifier, noteDisplayTitle(document),
-                             notePreview(document.body), 0, true});
+                             notePreview(document.body), 0, true,
+                             pinnedNoteIdentifiers.contains(currentNoteIdentifier)});
     }
     std::sort(summaries.begin(), summaries.end(), [](const NoteSummary &left, const NoteSummary &right) {
-        if (left.active != right.active) return left.active;
+        if (left.pinned != right.pinned) return left.pinned;
         if (left.modified != right.modified) return left.modified > right.modified;
         return left.title < right.title;
     });
     return summaries;
+}
+
+void loadPinnedNotesLocked() {
+    pinnedNoteIdentifiers.clear();
+    std::istringstream lines(readFile(pinnedNotesFile()));
+    std::string identifier;
+    while (std::getline(lines, identifier)) {
+        if (!identifier.empty() && identifier.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == std::string::npos) {
+            pinnedNoteIdentifiers.insert(identifier);
+        }
+    }
+}
+
+bool savePinnedNotesLocked() {
+    std::string contents;
+    for (const auto &identifier : pinnedNoteIdentifiers) contents += identifier + '\n';
+    return writeAtomically(pinnedNotesFile(), contents);
 }
 
 void loadPreferencesLocked() {
@@ -483,6 +513,7 @@ void initialize() {
     documentDirty = false;
     preferencesDirty = false;
     saveScheduled = false;
+    loadPinnedNotesLocked();
     initialized = true;
     stopAutosave = false;
     autosaveThread = std::thread(autosaveWorker);
@@ -555,7 +586,8 @@ const char *notesJSON() {
             "\",\"title\":\"" + jsonEscape(summary.title) +
             "\",\"preview\":\"" + jsonEscape(summary.preview) +
             "\",\"modifiedAt\":" + std::to_string(summary.modified) +
-            ",\"active\":" + std::string(summary.active ? "true" : "false") + "}";
+            ",\"active\":" + std::string(summary.active ? "true" : "false") +
+            ",\"pinned\":" + std::string(summary.pinned ? "true" : "false") + "}";
     }
     snapshot += ']';
     return snapshot.c_str();
@@ -601,6 +633,82 @@ bool selectNote(const char *identifier) {
     documentDirty = false;
     writeAtomically(activeNoteFile(), currentNoteIdentifier);
     writeAtomically(storageFile(), contents);
+    return true;
+}
+
+bool setNotePinned(const char *identifier, bool pinned) {
+    if (identifier == nullptr || *identifier == '\0') return false;
+    const std::string selected(identifier);
+    if (selected.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != std::string::npos) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(documentMutex);
+    if (selected != currentNoteIdentifier && !std::filesystem::exists(noteFile(selected))) return false;
+    const bool wasPinned = pinnedNoteIdentifiers.contains(selected);
+    if (wasPinned == pinned) return true;
+    if (pinned) pinnedNoteIdentifiers.insert(selected);
+    else pinnedNoteIdentifiers.erase(selected);
+    if (!savePinnedNotesLocked()) {
+        if (wasPinned) pinnedNoteIdentifiers.insert(selected);
+        else pinnedNoteIdentifiers.erase(selected);
+        return false;
+    }
+    return true;
+}
+
+bool deleteNote(const char *identifier) {
+    if (identifier == nullptr || *identifier == '\0') return false;
+    const std::string selected(identifier);
+    if (selected.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != std::string::npos) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(documentMutex);
+    if (!saveDirtyLocked()) return false;
+    const auto deletedPath = noteFile(selected);
+    if (!std::filesystem::exists(deletedPath)) return false;
+
+    const bool wasPinned = pinnedNoteIdentifiers.erase(selected) > 0;
+    if (wasPinned && !savePinnedNotesLocked()) {
+        pinnedNoteIdentifiers.insert(selected);
+        return false;
+    }
+    std::error_code error;
+    if (!std::filesystem::remove(deletedPath, error) || error) {
+        if (wasPinned) {
+            pinnedNoteIdentifiers.insert(selected);
+            savePinnedNotesLocked();
+        }
+        return false;
+    }
+
+    if (selected == currentNoteIdentifier) {
+        std::vector<std::filesystem::path> remaining;
+        error.clear();
+        if (std::filesystem::exists(notesDirectory(), error)) {
+            for (const auto &entry : std::filesystem::directory_iterator(notesDirectory(), error)) {
+                if (error) break;
+                if (entry.is_regular_file() && entry.path().extension() == ".json") remaining.push_back(entry.path());
+            }
+        }
+        if (!remaining.empty()) {
+            const auto next = std::max_element(remaining.begin(), remaining.end(), [](const auto &left, const auto &right) {
+                return modifiedAt(readFile(left)) < modifiedAt(readFile(right));
+            });
+            currentNoteIdentifier = next->stem().string();
+            const std::string contents = readFile(*next);
+            document = parseDocument(contents);
+            documentDirty = false;
+            writeAtomically(activeNoteFile(), currentNoteIdentifier);
+            writeAtomically(storageFile(), contents);
+        } else {
+            currentNoteIdentifier = makeNoteIdentifier();
+            document = Document{};
+            documentDirty = true;
+            writeAtomically(activeNoteFile(), currentNoteIdentifier);
+            scheduleSaveLocked();
+            saveDocumentLocked();
+        }
+    }
     return true;
 }
 

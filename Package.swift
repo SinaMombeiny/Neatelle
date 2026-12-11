@@ -1,6 +1,33 @@
 // swift-tools-version: 6.4
 
+import Foundation
 import PackageDescription
+
+/// AppKit picks Tahoe window chrome from `LC_BUILD_VERSION`'s SDK, not the
+/// deployment target. SwiftPM records the platform version as the SDK unless
+/// we stamp the SDK the compiler is actually using.
+private let macOSSDKVersion: String = {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    process.arguments = ["--sdk", "macosx", "--show-sdk-version"]
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = FileHandle.nullDevice
+    try? process.run()
+    process.waitUntilExit()
+    let version = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return version.isEmpty ? "13.0" : version
+}()
+
+private let macOSBuildVersionLinkerSettings: [LinkerSetting] = [
+    .unsafeFlags([
+        "-Xlinker", "-platform_version",
+        "-Xlinker", "macos",
+        "-Xlinker", "13.0",
+        "-Xlinker", macOSSDKVersion
+    ])
+]
 
 let package = Package(
     name: "Neatelle",
@@ -26,7 +53,8 @@ let package = Package(
             path: "Sources/NeatelleUI",
             swiftSettings: [
                 .interoperabilityMode(.Cxx)
-            ]
+            ],
+            linkerSettings: macOSBuildVersionLinkerSettings
         ),
         .testTarget(
             name: "NeatelleCoreTests",

@@ -4,6 +4,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIGURATION="${1:-debug}"
 
+stamp_macos_sdk_version() {
+    local binary="$1"
+    local sdk_version
+    sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
+    xcrun vtool -set-build-version macos 13.0 "$sdk_version" -replace -output "$binary" "$binary"
+}
+
 if [[ "$CONFIGURATION" != "debug" && "$CONFIGURATION" != "release" ]]; then
     echo "Usage: $0 [debug|release]" >&2
     exit 2
@@ -25,6 +32,7 @@ CONTENTS="$STAGING_PATH/Contents"
 rm -rf "$STAGING_PATH"
 mkdir -p "$CONTENTS/MacOS"
 cp "$EXECUTABLE" "$CONTENTS/MacOS/Neatelle"
+stamp_macos_sdk_version "$CONTENTS/MacOS/Neatelle"
 mkdir -p "$CONTENTS/Resources"
 cp "$ROOT/Assets/Neatelle.icns" "$CONTENTS/Resources/Neatelle.icns"
 

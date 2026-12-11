@@ -434,6 +434,36 @@ const char *markdownInsertLink(const char *plainText, const char *spansJSONValue
     return result.c_str();
 }
 
+const char *markdownRemoveLink(const char *plainText, const char *spansJSONValue,
+                               std::int64_t location, std::int64_t length) {
+    thread_local std::string result;
+    const std::string_view text = plainText ? plainText : "";
+    auto spans = parseSpans(spansJSONValue ? spansJSONValue : "[]");
+    const auto textLength = utf16Length(text);
+    location = std::clamp<std::int64_t>(location, 0, textLength);
+    length = std::clamp<std::int64_t>(length, 0, textLength - location);
+    const auto end = location + length;
+
+    std::vector<Span> updated;
+    updated.reserve(spans.size() + 1);
+    for (const auto &span : spans) {
+        const auto spanEnd = span.start + span.length;
+        if (span.kind != "link" || length == 0 || spanEnd <= location || span.start >= end) {
+            updated.push_back(span);
+            continue;
+        }
+        if (span.start < location) {
+            updated.push_back({span.start, location - span.start, span.kind, span.value});
+        }
+        if (spanEnd > end) {
+            updated.push_back({end, spanEnd - end, span.kind, span.value});
+        }
+    }
+
+    result = "{\"text\":\"" + jsonEscape(text) + "\",\"spans\":" + spansJSON(updated) + "}";
+    return result.c_str();
+}
+
 const char *markdownLinkAt(const char *spansJSONValue, std::int64_t location, std::int64_t length) {
     thread_local std::string result;
     result.clear();

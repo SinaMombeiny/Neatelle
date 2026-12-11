@@ -7,6 +7,7 @@ struct NoteSummary: Decodable, Identifiable, Equatable {
     let preview: String
     let modifiedAt: Int64
     let active: Bool
+    let pinned: Bool
 }
 
 struct NotesPanel: View {
@@ -14,20 +15,10 @@ struct NotesPanel: View {
     let activeNote: String
     let onCreate: () -> Void
     let onSelect: (String) -> Void
+    let onTogglePin: (String, Bool) -> Void
+    let onDelete: (String) -> Void
 
-    @State private var filter = ""
-    @State private var sortByTitle = false
-
-    private var visibleNotes: [NoteSummary] {
-        let filtered = notes.filter {
-            filter.isEmpty || $0.title.localizedCaseInsensitiveContains(filter) ||
-                $0.preview.localizedCaseInsensitiveContains(filter)
-        }
-        if sortByTitle {
-            return filtered.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
-        }
-        return filtered.sorted { $0.modifiedAt > $1.modifiedAt }
-    }
+    @State private var noteToDelete: NoteSummary?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -50,57 +41,44 @@ struct NotesPanel: View {
             .padding(.top, 18)
             .padding(.bottom, 14)
 
-            Menu {
-                Button("Date Modified") { sortByTitle = false }
-                Button("Name") { sortByTitle = true }
-            } label: {
-                HStack(spacing: 8) {
-                    Text("Sort by \(sortByTitle ? "Name" : "Date Modified")")
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.72))
-                .padding(.horizontal, 12)
-                .frame(height: 30)
-                .background(Color.white.opacity(0.06), in: Capsule())
-            }
-            .menuStyle(.borderlessButton)
-            .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-            .padding(.bottom, 12)
-
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(visibleNotes) { note in
+                    ForEach(notes) { note in
                         Button { onSelect(note.id) } label: {
                             noteRow(note)
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            Button(note.pinned ? "Unpin Note" : "Pin Note",
+                                   systemImage: note.pinned ? "pin.slash" : "pin") {
+                                onTogglePin(note.id, !note.pinned)
+                            }
+                            Divider()
+                            Button("Delete Note", systemImage: "trash", role: .destructive) {
+                                noteToDelete = note
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 12)
             }
-
-            HStack(spacing: 8) {
-                Image(systemName: "line.3.horizontal.decrease.circle")
-                    .foregroundStyle(Color.white.opacity(0.48))
-                TextField("Filter", text: $filter)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .foregroundStyle(Color.white.opacity(0.82))
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 38)
-            .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.07), lineWidth: 1))
-            .padding(12)
         }
         .background {
             Rectangle()
                 .fill(.ultraThinMaterial)
                 .overlay(Color.black.opacity(0.48))
                 .ignoresSafeArea()
+        }
+        .confirmationDialog("Delete this note?", isPresented: Binding(
+            get: { noteToDelete != nil },
+            set: { if !$0 { noteToDelete = nil } }
+        ), titleVisibility: .visible) {
+            Button("Delete Note", role: .destructive) {
+                if let noteToDelete { onDelete(noteToDelete.id) }
+                noteToDelete = nil
+            }
+        } message: {
+            if let noteToDelete { Text("\"\(noteToDelete.title)\" will be permanently deleted.") }
         }
     }
 
@@ -115,6 +93,11 @@ struct NotesPanel: View {
                         .font(.system(size: 15, weight: note.id == activeNote ? .medium : .regular))
                         .foregroundStyle(Color.white.opacity(note.id == activeNote ? 0.95 : 0.64))
                         .lineLimit(1)
+                    if note.pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.55))
+                    }
                     Spacer(minLength: 2)
                     if note.modifiedAt > 0 {
                         Text(Date(timeIntervalSince1970: TimeInterval(note.modifiedAt)).formatted(date: .omitted, time: .shortened))
