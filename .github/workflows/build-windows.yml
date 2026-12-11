@@ -1,0 +1,54 @@
+name: Build Windows app
+
+on:
+  push:
+    branches:
+      - main
+      - Neatelle-next
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Qt 6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.2"
+          arch: "win64_msvc2022_64"
+          cache: true
+
+      - name: Configure and build NeatelleQt
+        shell: pwsh
+        run: |
+          cmake -S NeatelleQt -B NeatelleQt/build -G "Visual Studio 17 2022" -A x64 -DCMAKE_PREFIX_PATH="$env:Qt6_DIR"
+          cmake --build NeatelleQt/build --config Release --parallel
+
+      - name: Package Windows app
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/NeatelleQt-Windows | Out-Null
+          Copy-Item NeatelleQt/build/Release/NeatelleQt.exe dist/NeatelleQt-Windows/
+          & "$env:Qt6_DIR/bin/windeployqt.exe" --release --no-translations --qmldir NeatelleQt/qml dist/NeatelleQt-Windows/NeatelleQt.exe
+          Compress-Archive -Path dist/NeatelleQt-Windows/* -DestinationPath dist/NeatelleQt-Windows.zip -Force
+
+      - name: Upload Windows app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Neatelle-Windows-app
+          path: dist/NeatelleQt-Windows.zip
+          if-no-files-found: error
+          retention-days: 14
