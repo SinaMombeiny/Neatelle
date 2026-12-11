@@ -13,6 +13,8 @@ const char *notesJSON();
 const char *activeNoteId();
 const char *createNote();
 bool selectNote(const char *identifier);
+bool setNotePinned(const char *identifier, bool pinned);
+bool deleteNote(const char *identifier);
 void setTitle(const char *value);
 void setBody(const char *value);
 void save();
@@ -40,6 +42,8 @@ const char *markdownSetLink(const char *spansJSON, std::int64_t location, std::i
 const char *markdownInsertLink(const char *plainText, const char *spansJSON,
                               std::int64_t location, std::int64_t length,
                               const char *label, const char *destination);
+const char *markdownRemoveLink(const char *plainText, const char *spansJSON,
+                               std::int64_t location, std::int64_t length);
 const char *markdownLinkAt(const char *spansJSON, std::int64_t location, std::int64_t length);
 const char *markdownWordRangeJSON(const char *plainText, std::int64_t cursor);
 const char *markdownNormalizeURL(const char *value);

@@ -16,6 +16,7 @@ struct LinkInsertion: Identifiable {
     let length: Int
     let selectedText: String
     let destination: String
+    let removeLink: Bool
 }
 
 private extension NSAttributedString.Key {
@@ -170,7 +171,8 @@ struct EditorTextView: NSViewRepresentable {
         }
         textView.linkTextAttributes = [
             .foregroundColor: NSColor(calibratedRed: 0.36, green: 0.70, blue: 1, alpha: 1),
-            .underlineStyle: NSUnderlineStyle.single.rawValue
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .cursor: NSCursor.pointingHand
         ]
         textView.window?.invalidateCursorRects(for: textView)
 
@@ -201,6 +203,17 @@ struct EditorTextView: NSViewRepresentable {
         private var applyingMarkdown = false
         private var centeringScheduled = false
         private var pendingUserUndoRegistration = false
+        private var pendingLinkSpansAfterEdit: [CoreMarkdownSpan]?
+        private var undoCoalesceMode: UndoCoalesceMode = .none
+        private var undoCoalescePoint = 0
+        private var undoCoalesceTime = Date.distantPast
+        private let undoCoalesceWindow: TimeInterval = 1.0
+
+        private enum UndoCoalesceMode {
+            case none
+            case typing
+            case deleting
+        }
 
         init(parent: EditorTextView) {
             self.parent = parent
@@ -208,9 +221,15 @@ struct EditorTextView: NSViewRepresentable {
 
         fileprivate func loadMarkdown(_ markdown: String, into textView: MarkdownTextView) {
             applyingMarkdown = true
+            undoCoalesceMode = .none
+            pendingUserUndoRegistration = false
             let parsed = MarkdownPresentationAdapter.parse(markdown)
+            let undoManager = textView.undoManager
+            undoManager?.disableUndoRegistration()
             textView.textStorage?.setAttributedString(parsed)
             textView.setSelectedRange(NSRange(location: parsed.length, length: 0))
+            undoManager?.enableUndoRegistration()
+            undoManager?.removeAllActions()
             lastSerializedMarkdown = markdown
             applyVisualStyles(to: textView)
             applyingMarkdown = false
@@ -241,7 +260,25 @@ struct EditorTextView: NSViewRepresentable {
                 let end = min(max(mappedEnd, start), parsed.length)
                 textView.setSelectedRange(NSRange(location: start, length: end - start))
                 applyingMarkdown = false
+            } else if let linkSpans = pendingLinkSpansAfterEdit {
+                // NSTextView can extend a link attribute when text is deleted or replaced
+                // at a link boundary. Rebuild link ranges from the pre-edit ranges instead
+                // of trusting the attributes AppKit propagated during the edit.
+                applyingMarkdown = true
+                let fullRange = NSRange(location: 0, length: storage.length)
+                if storage.length > 0 {
+                    storage.removeAttribute(.link, range: fullRange)
+                }
+                for span in linkSpans where span.kind == "link" && span.length > 0 {
+                    let range = NSRange(location: span.start, length: span.length)
+                    guard range.location >= 0, NSMaxRange(range) <= storage.length,
+                          let normalized = NeatelleCore.markdownNormalizeURL(span.value),
+                          let url = URL(string: String(cString: normalized)) else { continue }
+                    storage.addAttribute(.link, value: url, range: range)
+                }
+                applyingMarkdown = false
             }
+            pendingLinkSpansAfterEdit = nil
 
             publishDocument(from: textView)
             applyVisualStyles(to: textView)
@@ -250,6 +287,9 @@ struct EditorTextView: NSViewRepresentable {
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView = notification.object as? MarkdownTextView else { return }
+            if !applyingMarkdown && !pendingUserUndoRegistration {
+                undoCoalesceMode = .none
+            }
             centerInsertionPoint(in: textView)
         }
 
@@ -261,11 +301,57 @@ struct EditorTextView: NSViewRepresentable {
                   NSMaxRange(affectedCharRange) <= storage.length else { return true }
             let oldValue = (textView.string as NSString).substring(with: affectedCharRange)
             guard oldValue != (replacementString ?? "") else { return true }
-            if !pendingUserUndoRegistration {
-                registerUndoSnapshot(textView.attributedString(), for: textView)
-                textView.undoManager?.disableUndoRegistration()
-                pendingUserUndoRegistration = true
+            let replacementLength = ((replacementString ?? "") as NSString).length
+            let changeStart = affectedCharRange.location
+            let changeEnd = NSMaxRange(affectedCharRange)
+            let delta = replacementLength - affectedCharRange.length
+            pendingLinkSpansAfterEdit = MarkdownPresentationAdapter.spans(from: storage).flatMap { span -> [CoreMarkdownSpan] in
+                guard span.kind == "link" else { return [] }
+                let spanStart = span.start
+                let spanEnd = span.start + span.length
+                if spanEnd <= changeStart { return [span] }
+                if spanStart >= changeEnd {
+                    return [CoreMarkdownSpan(start: spanStart + delta, length: span.length,
+                                             kind: span.kind, value: span.value)]
+                }
+
+                // When an edit stays inside a link, keep the replacement linked.
+                // If the selection crosses a link boundary, preserve only the old
+                // linked characters on each side; never extend the link to neighbors.
+                if changeStart >= spanStart && changeEnd <= spanEnd {
+                    let newLength = span.length + delta
+                    return newLength > 0
+                        ? [CoreMarkdownSpan(start: spanStart, length: newLength,
+                                            kind: span.kind, value: span.value)]
+                        : []
+                }
+
+                var mapped: [CoreMarkdownSpan] = []
+                if spanStart < changeStart {
+                    let leftEnd = min(spanEnd, changeStart)
+                    if leftEnd > spanStart {
+                        let includesReplacement = changeStart < spanEnd && replacementLength > 0
+                        let leftLength = leftEnd - spanStart + (includesReplacement ? replacementLength : 0)
+                        mapped.append(CoreMarkdownSpan(start: spanStart, length: leftLength,
+                                                       kind: span.kind, value: span.value))
+                    }
+                } else if changeStart >= spanStart && changeStart < spanEnd && replacementLength > 0 {
+                    mapped.append(CoreMarkdownSpan(start: spanStart,
+                                                   length: changeStart - spanStart + replacementLength,
+                                                   kind: span.kind, value: span.value))
+                }
+                if spanEnd > changeEnd {
+                    let rightStart = changeStart + replacementLength
+                    let rightEnd = spanEnd + delta
+                    if rightEnd > rightStart {
+                        mapped.append(CoreMarkdownSpan(start: rightStart, length: rightEnd - rightStart,
+                                                       kind: span.kind, value: span.value))
+                    }
+                }
+                return mapped
             }
+            registerUserEditUndo(for: textView, affectedCharRange: affectedCharRange,
+                                 replacementString: replacementString)
             return true
         }
 
@@ -293,7 +379,8 @@ struct EditorTextView: NSViewRepresentable {
             guard let updatedPointer = NeatelleCore.markdownToggleBold(currentSpans, Int64(target.location), Int64(target.length)) else { return }
             let updatedSpans = MarkdownPresentationAdapter.decodeSpans(String(cString: updatedPointer))
 
-            registerUndoSnapshot(textView.attributedString(), for: textView)
+            prepareProgrammaticUndo(in: textView)
+            defer { textView.undoManager?.enableUndoRegistration() }
             storage.removeAttribute(.neatelleBold, range: NSRange(location: 0, length: storage.length))
             for span in updatedSpans where span.kind == "bold" {
                 let range = NSRange(location: span.start, length: span.length)
@@ -314,19 +401,36 @@ struct EditorTextView: NSViewRepresentable {
             let length = min(selection.length, source.length - start)
             let selectionRange = NSRange(location: start, length: length)
             var target = selectionRange
-            let storage = textView.textStorage
-            let probe = length > 0 ? start : (start == source.length ? max(0, start - 1) : start)
             var existingDestination = ""
-            if source.length > 0, let storage {
-                let spansJSON = MarkdownPresentationAdapter.spansJSON(MarkdownPresentationAdapter.spans(from: storage))
-                if let destination = NeatelleCore.markdownLinkAt(spansJSON, Int64(probe), Int64(length)) {
-                    existingDestination = String(cString: destination)
-                }
-                if !existingDestination.isEmpty {
-                    var existingRange = NSRange(location: 0, length: 0)
-                    if storage.attribute(.link, at: probe, effectiveRange: &existingRange) != nil {
-                        target = length > 0 ? NSIntersectionRange(existingRange, selectionRange) : existingRange
+            if let storage = textView.textStorage, storage.length > 0 {
+                var linkedRange: NSRange?
+                var linkedValue: Any?
+                if length > 0 {
+                    storage.enumerateAttribute(.link, in: selectionRange) { value, range, stop in
+                        guard let value else { return }
+                        linkedRange = range
+                        linkedValue = value
+                        stop.pointee = true
                     }
+                } else {
+                    let probes = [start, start - 1].filter { $0 >= 0 && $0 < storage.length }
+                    for probe in probes {
+                        var range = NSRange(location: 0, length: 0)
+                        if let value = storage.attribute(.link, at: probe, effectiveRange: &range) {
+                            linkedRange = range
+                            linkedValue = value
+                            break
+                        }
+                    }
+                }
+                if let linkedRange, let linkedValue {
+                    var completeRange = linkedRange
+                    let completeValue = storage.attribute(.link, at: linkedRange.location,
+                                                          effectiveRange: &completeRange) ?? linkedValue
+                    target = completeRange
+                    existingDestination = (completeValue as? URL)?.absoluteString
+                        ?? (completeValue as? String)
+                        ?? ""
                 }
             }
             let selectedText = target.length > 0 ? source.substring(with: target) : ""
@@ -339,25 +443,35 @@ struct EditorTextView: NSViewRepresentable {
             let start = min(max(insertion.location, 0), storage.length)
             let length = min(max(insertion.length, 0), storage.length - start)
             let currentSpans = MarkdownPresentationAdapter.spansJSON(MarkdownPresentationAdapter.spans(from: storage))
-            guard let documentPointer = NeatelleCore.markdownInsertLink(
-                textView.string, currentSpans, Int64(start), Int64(length),
-                insertion.selectedText, insertion.destination
-            ) else { return }
+            let documentPointer: UnsafePointer<CChar>?
+            if insertion.removeLink {
+                documentPointer = NeatelleCore.markdownRemoveLink(
+                    textView.string, currentSpans, Int64(start), Int64(length)
+                )
+            } else {
+                documentPointer = NeatelleCore.markdownInsertLink(
+                    textView.string, currentSpans, Int64(start), Int64(length),
+                    insertion.selectedText, insertion.destination
+                )
+            }
+            guard let documentPointer else { return }
             let documentJSON = String(cString: documentPointer)
             guard let document = MarkdownPresentationAdapter.decodeDocument(documentJSON) else { return }
 
-            registerUndoSnapshot(textView.attributedString(), for: textView)
+            prepareProgrammaticUndo(in: textView)
+            defer { textView.undoManager?.enableUndoRegistration() }
             applyingMarkdown = true
             storage.setAttributedString(MarkdownPresentationAdapter.attributedText(for: document))
             let labelLength = (insertion.selectedText.isEmpty && length == 0
                                ? "link text" : insertion.selectedText) as NSString
             let insertedSelectionLength = length == 0 ? labelLength.length : length
-            let selectedLocation = length == 0 ? start : start
-            textView.setSelectedRange(NSRange(location: selectedLocation, length: insertedSelectionLength))
-            applyingMarkdown = false
+            let resultingLength = (document.text as NSString).length
+            let safeSelectionLength = min(insertedSelectionLength, max(0, resultingLength - start))
+            textView.setSelectedRange(NSRange(location: start, length: safeSelectionLength))
             publishDocument(from: textView)
             applyVisualStyles(to: textView)
             textView.didChangeText()
+            applyingMarkdown = false
         }
 
         func applyVisualStyles(to textView: NSTextView) {
@@ -385,7 +499,8 @@ struct EditorTextView: NSViewRepresentable {
             ]
             textView.linkTextAttributes = [
                 .foregroundColor: NSColor(calibratedRed: 0.36, green: 0.70, blue: 1, alpha: 1),
-                .underlineStyle: NSUnderlineStyle.single.rawValue
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+                .cursor: NSCursor.pointingHand
             ]
             lastPreferences = parent.preferences
 
@@ -416,8 +531,12 @@ struct EditorTextView: NSViewRepresentable {
                 defaults[.font] = NSFontManager.shared.convert(baseFont, toHaveTrait: .boldFontMask)
                 defaults[.neatelleBold] = true
             }
-            if location < storage.length, let link = storage.attribute(.link, at: location, effectiveRange: nil) {
-                defaults[.link] = link
+            if selection.length == 0, location < storage.length {
+                var linkRange = NSRange(location: 0, length: 0)
+                if let link = storage.attribute(.link, at: location, effectiveRange: &linkRange),
+                   location > linkRange.location, location < NSMaxRange(linkRange) {
+                    defaults[.link] = link
+                }
             }
             if location < storage.length,
                let language = storage.attribute(.neatelleCodeLanguage, at: location, effectiveRange: nil) as? String {
@@ -499,18 +618,94 @@ struct EditorTextView: NSViewRepresentable {
             parent.text = markdown
         }
 
-        private func registerUndoSnapshot(_ snapshot: NSAttributedString, for textView: NSTextView) {
+        private func registerUserEditUndo(for textView: NSTextView, affectedCharRange: NSRange,
+                                          replacementString: String?) {
+            let replacement = replacementString ?? ""
+            let replacementLength = (replacement as NSString).length
+            let hasNewline = replacement.contains { $0 == "\n" || $0 == "\r" }
+            let isSingleInsert = affectedCharRange.length == 0 && replacementLength == 1 && !hasNewline
+            let isSingleDelete = replacementLength == 0 && affectedCharRange.length == 1
+            let mode: UndoCoalesceMode
+            if isSingleInsert {
+                mode = .typing
+            } else if isSingleDelete {
+                mode = .deleting
+            } else {
+                mode = .none
+            }
+
+            let now = Date()
+            let withinWindow = now.timeIntervalSince(undoCoalesceTime) <= undoCoalesceWindow
+            let canCoalesce: Bool
+            switch mode {
+            case .typing:
+                canCoalesce = undoCoalesceMode == .typing
+                    && withinWindow
+                    && affectedCharRange.location == undoCoalescePoint
+            case .deleting:
+                canCoalesce = undoCoalesceMode == .deleting
+                    && withinWindow
+                    && (NSMaxRange(affectedCharRange) == undoCoalescePoint
+                        || affectedCharRange.location == undoCoalescePoint)
+            case .none:
+                canCoalesce = false
+            }
+
+            if !canCoalesce {
+                registerUndoSnapshot(textView.attributedString(),
+                                     selectedRange: textView.selectedRange(),
+                                     for: textView)
+            }
+
+            switch mode {
+            case .typing:
+                undoCoalescePoint = affectedCharRange.location + replacementLength
+                undoCoalesceMode = .typing
+            case .deleting:
+                undoCoalescePoint = affectedCharRange.location
+                undoCoalesceMode = .deleting
+            case .none:
+                undoCoalesceMode = .none
+                undoCoalescePoint = affectedCharRange.location + replacementLength
+            }
+            undoCoalesceTime = now
+
+            if !pendingUserUndoRegistration {
+                textView.undoManager?.disableUndoRegistration()
+                pendingUserUndoRegistration = true
+            }
+        }
+
+        private func prepareProgrammaticUndo(in textView: NSTextView) {
+            undoCoalesceMode = .none
+            registerUndoSnapshot(textView.attributedString(),
+                                 selectedRange: textView.selectedRange(),
+                                 for: textView)
+            textView.undoManager?.disableUndoRegistration()
+        }
+
+        private func registerUndoSnapshot(_ snapshot: NSAttributedString, selectedRange: NSRange,
+                                          for textView: NSTextView) {
             guard let undoManager = textView.undoManager else { return }
             undoManager.registerUndo(withTarget: textView) { [weak self] target in
                 guard let self, let storage = target.textStorage else { return }
                 let current = target.attributedString()
-                self.registerUndoSnapshot(current, for: target)
+                let currentRange = target.selectedRange()
+                self.registerUndoSnapshot(current, selectedRange: currentRange, for: target)
+                self.undoCoalesceMode = .none
                 self.applyingMarkdown = true
+                let manager = target.undoManager
+                manager?.disableUndoRegistration()
                 storage.setAttributedString(snapshot)
-                self.applyingMarkdown = false
+                let length = storage.length
+                let location = min(max(selectedRange.location, 0), length)
+                let selectionLength = min(max(selectedRange.length, 0), length - location)
+                target.setSelectedRange(NSRange(location: location, length: selectionLength))
                 self.publishDocument(from: target)
                 self.applyVisualStyles(to: target)
                 target.didChangeText()
+                manager?.enableUndoRegistration()
+                self.applyingMarkdown = false
             }
         }
 
@@ -548,6 +743,13 @@ private final class MarkdownTextView: NSTextView {
     var toggleBold: (() -> Void)?
     var requestLink: (() -> Void)?
     var toggleNotes: (() -> Void)?
+    private let editorUndoManager: UndoManager = {
+        let manager = UndoManager()
+        manager.levelsOfUndo = 100
+        return manager
+    }()
+
+    override var undoManager: UndoManager? { editorUndoManager }
 
     override func resetCursorRects() {
         super.resetCursorRects()
@@ -567,37 +769,49 @@ private final class MarkdownTextView: NSTextView {
         }
     }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleUndoRedoShortcut(event, allowCommand: false) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
+        if handleUndoRedoShortcut(event, allowCommand: true) { return }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if modifiers.contains(.command) || (modifiers.contains(.control) && event.keyCode == 6) {
-            if event.keyCode == 11 {
-                guard modifiers.contains(.command) else { return super.keyDown(with: event) }
+        if modifiers.contains(.command) {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "b":
                 toggleBold?()
                 return
-            }
-            if event.keyCode == 37 {
-                guard modifiers.contains(.command) else { return super.keyDown(with: event) }
+            case "l":
                 requestLink?()
                 return
-            }
-            if event.keyCode == 35 {
-                guard modifiers.contains(.command) else { return super.keyDown(with: event) }
+            case "p":
                 toggleNotes?()
                 return
-            }
-            if event.keyCode == 6 {
-                if modifiers.contains(.shift) {
-                    undoManager?.redo()
-                } else {
-                    undoManager?.undo()
-                }
-                return
-            }
-            if event.keyCode == 16 {
-                undoManager?.redo()
-                return
+            default:
+                break
             }
         }
         super.keyDown(with: event)
+    }
+
+    private func handleUndoRedoShortcut(_ event: NSEvent, allowCommand: Bool) -> Bool {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let usesUndoModifier = modifiers.contains(.control) || (allowCommand && modifiers.contains(.command))
+        guard usesUndoModifier, !modifiers.contains(.option) else { return false }
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "z":
+            if modifiers.contains(.shift) {
+                if editorUndoManager.canRedo { editorUndoManager.redo() }
+            } else if editorUndoManager.canUndo {
+                editorUndoManager.undo()
+            }
+            return true
+        case "y" where !modifiers.contains(.shift):
+            if editorUndoManager.canRedo { editorUndoManager.redo() }
+            return true
+        default:
+            return false
+        }
     }
 }
