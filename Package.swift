@@ -44,7 +44,8 @@ let package = Package(
                 .unsafeFlags(["-std=c++23"])
             ],
             linkerSettings: [
-                .linkedFramework("CoreFoundation")
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("Security")
             ]
         ),
         .executableTarget(

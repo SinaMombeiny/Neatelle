@@ -1,4 +1,5 @@
 #include "NeatelleCore.hpp"
+#include "Crypto.hpp"
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -8,12 +9,15 @@
 #include <condition_variable>
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -39,6 +43,7 @@ struct WritingPreferences {
 
 Document document;
 std::string currentNoteIdentifier;
+long long currentNoteModifiedAt = 0;
 std::set<std::string> pinnedNoteIdentifiers;
 WritingPreferences preferences;
 std::mutex documentMutex;
@@ -50,6 +55,24 @@ bool preferencesDirty = false;
 bool saveScheduled = false;
 bool stopAutosave = false;
 std::chrono::steady_clock::time_point saveDeadline{};
+std::optional<NeatelleCrypto::Key> masterKey;
+std::atomic<NeatelleCore::LogCallback> logCallback{nullptr};
+
+constexpr int kLogDebug = 0;
+constexpr int kLogInfo = 1;
+constexpr int kLogWarn = 2;
+constexpr int kLogError = 3;
+
+void coreLog(int level, const char *category, const std::string &message) {
+    if (auto callback = logCallback.load(std::memory_order_acquire)) {
+        callback(level, category, message.c_str());
+    }
+}
+
+long long currentEpochSeconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 constexpr auto autosaveDelay = std::chrono::milliseconds(1500);
 
@@ -235,11 +258,31 @@ std::filesystem::path preferencesFile() {
 }
 
 std::string readFile(const std::filesystem::path &path) {
-    std::ifstream stream(path);
+    std::ifstream stream(path, std::ios::binary);
     if (!stream) {
         return {};
     }
     return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+}
+
+std::string readDecrypted(const std::filesystem::path &path) {
+    const std::string raw = readFile(path);
+    if (raw.empty()) {
+        return {};
+    }
+    if (NeatelleCrypto::isEncryptedEnvelope(raw)) {
+        if (!masterKey) {
+            coreLog(kLogError, "Crypto", "Missing master key while reading " + path.filename().string());
+            return {};
+        }
+        auto decrypted = NeatelleCrypto::decrypt(raw, *masterKey);
+        if (!decrypted) {
+            coreLog(kLogError, "Crypto", "Decryption failed for " + path.filename().string());
+            return {};
+        }
+        return *decrypted;
+    }
+    return raw;
 }
 
 bool loadLegacyPreference() {
@@ -330,12 +373,12 @@ std::vector<NoteSummary> noteSummariesLocked() {
         for (const auto &entry : std::filesystem::directory_iterator(notesDirectory(), error)) {
             if (error || !entry.is_regular_file() || entry.path().extension() != ".json") continue;
             const std::string identifier = entry.path().stem().string();
-            const std::string contents = identifier == currentNoteIdentifier && documentDirty
-                ? std::string{} : readFile(entry.path());
-            const Document note = identifier == currentNoteIdentifier && documentDirty
-                ? document : parseDocument(contents);
+            const bool isCurrentDirty = (identifier == currentNoteIdentifier && documentDirty);
+            const std::string contents = isCurrentDirty ? std::string{} : readDecrypted(entry.path());
+            const Document note = isCurrentDirty ? document : parseDocument(contents);
+            const long long modified = isCurrentDirty ? currentNoteModifiedAt : modifiedAt(contents);
             summaries.push_back({identifier, noteDisplayTitle(note), notePreview(note.body),
-                                 modifiedAt(contents), identifier == currentNoteIdentifier,
+                                 modified, identifier == currentNoteIdentifier,
                                  pinnedNoteIdentifiers.contains(identifier)});
         }
     }
@@ -344,7 +387,7 @@ std::vector<NoteSummary> noteSummariesLocked() {
             return summary.active;
         })) {
         summaries.push_back({currentNoteIdentifier, noteDisplayTitle(document),
-                             notePreview(document.body), 0, true,
+                             notePreview(document.body), currentNoteModifiedAt, true,
                              pinnedNoteIdentifiers.contains(currentNoteIdentifier)});
     }
     std::sort(summaries.begin(), summaries.end(), [](const NoteSummary &left, const NoteSummary &right) {
@@ -355,9 +398,11 @@ std::vector<NoteSummary> noteSummariesLocked() {
     return summaries;
 }
 
+bool writeEncryptedAtomically(const std::filesystem::path &destination, const std::string &plaintext);
+
 void loadPinnedNotesLocked() {
     pinnedNoteIdentifiers.clear();
-    std::istringstream lines(readFile(pinnedNotesFile()));
+    std::istringstream lines(readDecrypted(pinnedNotesFile()));
     std::string identifier;
     while (std::getline(lines, identifier)) {
         if (!identifier.empty() && identifier.find_first_not_of(
@@ -370,7 +415,7 @@ void loadPinnedNotesLocked() {
 bool savePinnedNotesLocked() {
     std::string contents;
     for (const auto &identifier : pinnedNoteIdentifiers) contents += identifier + '\n';
-    return writeAtomically(pinnedNotesFile(), contents);
+    return writeEncryptedAtomically(pinnedNotesFile(), contents);
 }
 
 void loadPreferencesLocked() {
@@ -398,6 +443,7 @@ bool writeAtomically(const std::filesystem::path &destination, const std::string
     std::error_code error;
     std::filesystem::create_directories(storageDirectory(), error);
     if (error) {
+        coreLog(kLogError, "CoreStorage", "create_directories failed: " + error.message());
         return false;
     }
 
@@ -407,30 +453,56 @@ bool writeAtomically(const std::filesystem::path &destination, const std::string
     if (stream) {
         stream << contents;
         stream.flush();
-        if (!stream) return false;
+        if (!stream) {
+            coreLog(kLogError, "CoreStorage", "Failed writing temp file: " + temporary.string());
+            return false;
+        }
         stream.close();
         if (std::rename(temporary.c_str(), destination.c_str()) != 0) {
+            const int err = errno;
             std::filesystem::remove(temporary, error);
+            coreLog(kLogError, "CoreStorage", "rename failed for " + destination.filename().string() + ": " + std::strerror(err));
             return false;
         }
         return true;
     }
+    coreLog(kLogError, "CoreStorage", "Failed opening temp file: " + temporary.string());
     return false;
+}
+
+bool writeEncryptedAtomically(const std::filesystem::path &destination, const std::string &plaintext) {
+    if (!masterKey) {
+        coreLog(kLogError, "Crypto", "Missing master key; refusing to write unencrypted " + destination.filename().string());
+        return false;
+    }
+    auto envelope = NeatelleCrypto::encrypt(plaintext, *masterKey);
+    if (!envelope) {
+        coreLog(kLogError, "Crypto", "Encryption failed for " + destination.filename().string());
+        return false;
+    }
+    return writeAtomically(destination, *envelope);
+}
+
+void migratePlaintextFileLocked(const std::filesystem::path &path) {
+    if (!masterKey) return;
+    const std::string raw = readFile(path);
+    if (raw.empty() || NeatelleCrypto::isEncryptedEnvelope(raw)) return;
+    writeEncryptedAtomically(path, raw);
 }
 
 bool saveDocumentLocked() {
     if (!documentDirty) return true;
-    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
+    const long long seconds = currentNoteModifiedAt > 0 ? currentNoteModifiedAt : currentEpochSeconds();
+    currentNoteModifiedAt = seconds;
     const std::string json = "{\"title\":\"" + jsonEscape(document.title) +
         "\",\"body\":\"" + jsonEscape(document.body) +
         "\",\"modifiedAt\":" + std::to_string(seconds) + '}';
     if (currentNoteIdentifier.empty()) return false;
     std::error_code error;
     std::filesystem::create_directories(notesDirectory(), error);
-    if (error || !writeAtomically(noteFile(currentNoteIdentifier), json)) return false;
-    if (!writeAtomically(storageFile(), json)) return false;
-    if (!writeAtomically(activeNoteFile(), currentNoteIdentifier)) return false;
+    if (error || !writeEncryptedAtomically(noteFile(currentNoteIdentifier), json)) return false;
+    if (!writeEncryptedAtomically(storageFile(), json)) return false;
+    if (!writeEncryptedAtomically(activeNoteFile(), currentNoteIdentifier)) return false;
     documentDirty = false;
     return true;
 }
@@ -476,6 +548,7 @@ void autosaveWorker() {
 
         saveScheduled = false;
         if (!saveDirtyLocked()) {
+            coreLog(kLogWarn, "CoreAutosave", "Autosave failed; retrying in 1.5s");
             saveScheduled = true;
             saveDeadline = std::chrono::steady_clock::now() + autosaveDelay;
         }
@@ -503,6 +576,10 @@ void scheduleSaveLocked() {
 
 namespace NeatelleCore {
 
+void setLogCallback(LogCallback callback) {
+    logCallback.store(callback, std::memory_order_release);
+}
+
 void initialize() {
     std::lock_guard<std::mutex> lock(documentMutex);
     if (initialized) {
@@ -513,6 +590,10 @@ void initialize() {
     documentDirty = false;
     preferencesDirty = false;
     saveScheduled = false;
+    masterKey = NeatelleCrypto::loadOrCreateMasterKey();
+    if (!masterKey) {
+        coreLog(kLogError, "Crypto", "Failed to load or create Keychain encryption key");
+    }
     loadPinnedNotesLocked();
     initialized = true;
     stopAutosave = false;
@@ -530,33 +611,46 @@ void initialize() {
         }
     }
 
-    currentNoteIdentifier = readFile(activeNoteFile());
+    currentNoteIdentifier = readDecrypted(activeNoteFile());
     if (!currentNoteIdentifier.empty() && !std::filesystem::exists(noteFile(currentNoteIdentifier))) {
         currentNoteIdentifier.clear();
     }
     if (!currentNoteIdentifier.empty()) {
-        document = parseDocument(readFile(noteFile(currentNoteIdentifier)));
+        const std::string contents = readDecrypted(noteFile(currentNoteIdentifier));
+        document = parseDocument(contents);
+        currentNoteModifiedAt = modifiedAt(contents);
     } else if (!notePaths.empty()) {
         const auto selected = std::max_element(notePaths.begin(), notePaths.end(), [](const auto &left, const auto &right) {
-            return modifiedAt(readFile(left)) < modifiedAt(readFile(right));
+            return modifiedAt(readDecrypted(left)) < modifiedAt(readDecrypted(right));
         });
         currentNoteIdentifier = selected->stem().string();
-        document = parseDocument(readFile(*selected));
-        writeAtomically(activeNoteFile(), currentNoteIdentifier);
+        const std::string contents = readDecrypted(*selected);
+        document = parseDocument(contents);
+        currentNoteModifiedAt = modifiedAt(contents);
+        writeEncryptedAtomically(activeNoteFile(), currentNoteIdentifier);
     } else {
-        std::string stored = readFile(storageFile());
-        if (stored.empty()) stored = readFile(legacyStorageFile());
+        std::string stored = readDecrypted(storageFile());
+        if (stored.empty()) stored = readDecrypted(legacyStorageFile());
         if (!stored.empty()) {
             document = parseDocument(stored);
+            currentNoteModifiedAt = modifiedAt(stored);
         } else if (!loadLegacyPreference()) {
             document = Document{};
         }
+        if (currentNoteModifiedAt <= 0) currentNoteModifiedAt = currentEpochSeconds();
         currentNoteIdentifier = makeNoteIdentifier();
         documentDirty = true;
         scheduleSaveLocked();
         saveDocumentLocked();
     }
+    migratePlaintextFileLocked(pinnedNotesFile());
+    migratePlaintextFileLocked(activeNoteFile());
+    migratePlaintextFileLocked(storageFile());
+    for (const auto &notePath : notePaths) {
+        migratePlaintextFileLocked(notePath);
+    }
     loadPreferencesLocked();
+    coreLog(kLogInfo, "Core", "Initialized (notes=" + std::to_string(notePaths.size()) + ", active=" + currentNoteIdentifier + ", encrypted=" + std::string(masterKey ? "true" : "false") + ")");
 }
 
 const char *title() {
@@ -604,16 +698,19 @@ const char *createNote() {
     thread_local std::string snapshot;
     std::lock_guard<std::mutex> lock(documentMutex);
     if (!saveDirtyLocked()) {
+        coreLog(kLogError, "Core", "createNote aborted: failed to save active note");
         snapshot.clear();
         return snapshot.c_str();
     }
     currentNoteIdentifier = makeNoteIdentifier();
     document = Document{};
+    currentNoteModifiedAt = currentEpochSeconds();
     documentDirty = true;
-    writeAtomically(activeNoteFile(), currentNoteIdentifier);
+    writeEncryptedAtomically(activeNoteFile(), currentNoteIdentifier);
     scheduleSaveLocked();
     saveDocumentLocked();
     snapshot = currentNoteIdentifier;
+    coreLog(kLogInfo, "Core", "Created note " + currentNoteIdentifier);
     return snapshot.c_str();
 }
 
@@ -625,14 +722,21 @@ bool selectNote(const char *identifier) {
     }
     std::lock_guard<std::mutex> lock(documentMutex);
     if (selected == currentNoteIdentifier) return true;
-    if (!saveDirtyLocked()) return false;
-    const std::string contents = readFile(noteFile(selected));
-    if (contents.empty()) return false;
+    if (!saveDirtyLocked()) {
+        coreLog(kLogError, "Core", "selectNote(" + selected + ") aborted: failed to save dirty state");
+        return false;
+    }
+    const std::string contents = readDecrypted(noteFile(selected));
+    if (contents.empty()) {
+        coreLog(kLogWarn, "Core", "selectNote(" + selected + ") failed: note file missing or empty");
+        return false;
+    }
     document = parseDocument(contents);
     currentNoteIdentifier = selected;
+    currentNoteModifiedAt = modifiedAt(contents);
     documentDirty = false;
-    writeAtomically(activeNoteFile(), currentNoteIdentifier);
-    writeAtomically(storageFile(), contents);
+    writeEncryptedAtomically(activeNoteFile(), currentNoteIdentifier);
+    writeEncryptedAtomically(storageFile(), contents);
     return true;
 }
 
@@ -692,19 +796,21 @@ bool deleteNote(const char *identifier) {
         }
         if (!remaining.empty()) {
             const auto next = std::max_element(remaining.begin(), remaining.end(), [](const auto &left, const auto &right) {
-                return modifiedAt(readFile(left)) < modifiedAt(readFile(right));
+                return modifiedAt(readDecrypted(left)) < modifiedAt(readDecrypted(right));
             });
             currentNoteIdentifier = next->stem().string();
-            const std::string contents = readFile(*next);
+            const std::string contents = readDecrypted(*next);
             document = parseDocument(contents);
+            currentNoteModifiedAt = modifiedAt(contents);
             documentDirty = false;
-            writeAtomically(activeNoteFile(), currentNoteIdentifier);
-            writeAtomically(storageFile(), contents);
+            writeEncryptedAtomically(activeNoteFile(), currentNoteIdentifier);
+            writeEncryptedAtomically(storageFile(), contents);
         } else {
             currentNoteIdentifier = makeNoteIdentifier();
             document = Document{};
+            currentNoteModifiedAt = currentEpochSeconds();
             documentDirty = true;
-            writeAtomically(activeNoteFile(), currentNoteIdentifier);
+            writeEncryptedAtomically(activeNoteFile(), currentNoteIdentifier);
             scheduleSaveLocked();
             saveDocumentLocked();
         }
@@ -717,6 +823,7 @@ void setTitle(const char *value) {
     const std::string updated = value == nullptr ? "" : value;
     if (document.title == updated) return;
     document.title = updated;
+    currentNoteModifiedAt = currentEpochSeconds();
     documentDirty = true;
     scheduleSaveLocked();
 }
@@ -726,6 +833,7 @@ void setBody(const char *value) {
     const std::string updated = value == nullptr ? "" : value;
     if (document.body == updated) return;
     document.body = updated;
+    currentNoteModifiedAt = currentEpochSeconds();
     documentDirty = true;
     scheduleSaveLocked();
 }
@@ -742,6 +850,7 @@ void shutdown() {
         if (!autosaveThread.joinable()) {
             saveDirtyLocked();
             initialized = false;
+            coreLog(kLogInfo, "Core", "Shutdown complete");
             return;
         }
         stopAutosave = true;
@@ -750,6 +859,7 @@ void shutdown() {
     autosaveThread.join();
     std::lock_guard<std::mutex> lock(documentMutex);
     initialized = false;
+    coreLog(kLogInfo, "Core", "Shutdown complete");
 }
 
 const char *fontFamily() {

@@ -3,26 +3,120 @@ import AppKit
 import Foundation
 import NeatelleCore
 
-@main
-struct NeatelleApp: App {
-    @State private var preferences: WritingPreferences
-    @State private var showsNotes = false
+@MainActor
+final class AppUndoController: ObservableObject {
+    let undoManager: UndoManager = {
+        let manager = UndoManager()
+        manager.levelsOfUndo = 80
+        return manager
+    }()
+
+    @Published private(set) var canUndo = false
+    @Published private(set) var canRedo = false
+    @Published private(set) var undoActionName = ""
+    @Published private(set) var redoActionName = ""
+
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+
+    private var isSyncing = false
 
     init() {
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            .NSUndoManagerDidUndoChange,
+            .NSUndoManagerDidRedoChange,
+            .NSUndoManagerDidCloseUndoGroup
+        ]
+        for name in names {
+            let token = center.addObserver(forName: name, object: undoManager, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.sync()
+                }
+            }
+            observers.append(token)
+        }
+        sync()
+    }
+
+    deinit {
+        for token in observers {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    var undoTitle: String {
+        undoActionName.isEmpty ? "Undo" : "Undo \(undoActionName)"
+    }
+
+    var redoTitle: String {
+        redoActionName.isEmpty ? "Redo" : "Redo \(redoActionName)"
+    }
+
+    func sync() {
+        guard !isSyncing else { return }
+        isSyncing = true
+        defer { isSyncing = false }
+
+        NeatelleLogger.trackRate("AppUndoController.sync", category: "Undo")
+        let nextCanUndo = undoManager.canUndo
+        let nextCanRedo = undoManager.canRedo
+        let nextUndoName = undoManager.undoActionName
+        let nextRedoName = undoManager.redoActionName
+        if canUndo != nextCanUndo { canUndo = nextCanUndo }
+        if canRedo != nextCanRedo { canRedo = nextCanRedo }
+        if undoActionName != nextUndoName { undoActionName = nextUndoName }
+        if redoActionName != nextRedoName { redoActionName = nextRedoName }
+    }
+
+    func undo() {
+        guard undoManager.canUndo else { return }
+        undoManager.undo()
+        sync()
+    }
+
+    func redo() {
+        guard undoManager.canRedo else { return }
+        undoManager.redo()
+        sync()
+    }
+}
+
+@main
+struct NeatelleApp: App {
+    @Environment(\.openWindow) private var openWindow
+    @State private var preferences: WritingPreferences
+    @State private var showsNotes = false
+    @StateObject private var undoController = AppUndoController()
+    @StateObject private var commandRelay = EditorCommandRelay()
+
+    init() {
+        UserDefaults.standard.register(defaults: [
+            "NSAutoFillHeuristicControllerEnabled": false
+        ])
+        NeatelleCore.setLogCallback(neatelleCoreLog)
         NeatelleCore.setUpdateMessageCallback(neatelleUpdateMessage)
         _ = NeatelleCore.runInstallerIfNeeded()
         NeatelleCore.initialize()
         _preferences = State(initialValue: WritingPreferences.load())
+        Task { @MainActor in
+            NeatelleLogger.shared.startMonitoring()
+        }
     }
 
     var body: some Scene {
         WindowGroup {
-            ContentView(preferences: $preferences, showsNotes: $showsNotes)
-                .preferredColorScheme(preferences.colorScheme)
-                .background(TahoeWindowChrome())
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                    NeatelleCore.shutdown()
-                }
+            ContentView(
+                preferences: $preferences,
+                showsNotes: $showsNotes,
+                undoController: undoController,
+                commandRelay: commandRelay
+            )
+            .preferredColorScheme(preferences.colorScheme)
+            .background(TahoeWindowChrome())
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                NeatelleCore.shutdown()
+                NeatelleLogger.flushSync()
+            }
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
@@ -31,29 +125,95 @@ struct NeatelleApp: App {
                     NeatelleCore.checkForUpdates()
                 }
             }
-            // Keep SwiftUI's standard Undo/Redo commands. They target the focused
-            // responder's UndoManager, which is the editor's own manager, so menu
-            // enablement and Cmd-Z/Cmd-Shift-Z stay in sync with the actual stack.
+            CommandGroup(replacing: .undoRedo) {
+                Button(undoController.undoTitle) {
+                    undoController.undo()
+                }
+                .keyboardShortcut("z", modifiers: .command)
+
+                Button(undoController.redoTitle) {
+                    undoController.redo()
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+            }
             CommandGroup(replacing: .printItem) {}
             CommandGroup(after: .textEditing) {
                 Button("Make Text Bigger") {
-                    preferences.fontSize = min(48, preferences.fontSize + 1)
-                    preferences.persist()
+                    adjustFontSize(by: 1, actionName: "Make Text Bigger")
                 }
                 .keyboardShortcut("+", modifiers: .command)
 
                 Button("Make Text Smaller") {
-                    preferences.fontSize = max(9, preferences.fontSize - 1)
-                    preferences.persist()
+                    adjustFontSize(by: -1, actionName: "Make Text Smaller")
                 }
                 .keyboardShortcut("-", modifiers: .command)
             }
+            CommandMenu("Format") {
+                Button("Bold") { commandRelay.toggleBold() }
+                    .keyboardShortcut("b", modifiers: .command)
+                Button("Italic") { commandRelay.toggleItalic() }
+                    .keyboardShortcut("i", modifiers: .command)
+                Button("Underline") { commandRelay.toggleUnderline() }
+                    .keyboardShortcut("u", modifiers: .command)
+                Button("Strikethrough") { commandRelay.toggleStrike() }
+                    .keyboardShortcut("x", modifiers: [.command, .shift])
+                Button("Monostyled") { commandRelay.toggleInlineCode() }
+                    .keyboardShortcut("e", modifiers: .command)
+                Divider()
+                Button("Add Link...") { commandRelay.requestLink() }
+                    .keyboardShortcut("k", modifiers: .command)
+                Divider()
+                Button("Title (Heading 1)") { commandRelay.setHeading(1) }
+                    .keyboardShortcut("1", modifiers: .command)
+                Button("Heading (Heading 2)") { commandRelay.setHeading(2) }
+                    .keyboardShortcut("2", modifiers: .command)
+                Button("Subheading (Heading 3)") { commandRelay.setHeading(3) }
+                    .keyboardShortcut("3", modifiers: .command)
+                Button("Body") { commandRelay.setHeading(0) }
+                    .keyboardShortcut("0", modifiers: .command)
+                Divider()
+                Button("Bulleted List") { commandRelay.toggleBulletList() }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
+                Button("Numbered List") { commandRelay.toggleNumberedList() }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
+            }
+            CommandGroup(after: .windowList) {
+                Button("Diagnostic Logs") {
+                    openWindow(id: "logs")
+                }
+                .keyboardShortcut("l", modifiers: [.command, .option])
+            }
+        }
+
+        Window("Neatelle Logs", id: "logs") {
+            NeatelleLogsView()
+                .preferredColorScheme(.dark)
         }
 
         Settings {
-            WritingPreferencesView(preferences: $preferences)
+            WritingPreferencesView(preferences: $preferences, undoManager: undoController.undoManager)
                 .preferredColorScheme(preferences.colorScheme)
         }
+    }
+
+    private func adjustFontSize(by delta: Double, actionName: String) {
+        let previous = preferences.fontSize
+        let updated = min(48, max(9, previous + delta))
+        guard updated != previous else { return }
+        setFontSizeWithUndo(from: previous, to: updated, actionName: actionName)
+    }
+
+    private func setFontSizeWithUndo(from previous: Double, to updated: Double, actionName: String) {
+        let manager = undoController.undoManager
+        manager.setActionName(actionName)
+        manager.registerUndo(withTarget: manager) { _ in
+            MainActor.assumeIsolated {
+                setFontSizeWithUndo(from: updated, to: previous, actionName: actionName)
+            }
+        }
+        preferences.fontSize = updated
+        preferences.persist()
+        undoController.sync()
     }
 }
 
@@ -65,7 +225,9 @@ private struct TahoeWindowChrome: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        Self.apply(to: nsView.window)
+        if let window = nsView.window, window.toolbar?.identifier != "Neatelle.MainToolbar" {
+            Self.apply(to: window)
+        }
     }
 
     private static func apply(to window: NSWindow?) {
@@ -95,16 +257,14 @@ struct ContentView: View {
     @State private var activeNote = ""
     @State private var pendingLibraryRefresh: Task<Void, Never>?
     @State private var linkRequest: LinkRequest?
-    @State private var linkInsertion: LinkInsertion?
     @Binding var preferences: WritingPreferences
     @Binding var showsNotes: Bool
+    @ObservedObject var undoController: AppUndoController
+    @ObservedObject var commandRelay: EditorCommandRelay
 
     var body: some View {
         GeometryReader { geometry in
             let sidebarWidth = min(310.0, geometry.size.width * 0.36)
-            let occupiedSidebarWidth = showsNotes ? sidebarWidth + 1.0 : 0.0
-            let availableEditorWidth = max(0.0, geometry.size.width - occupiedSidebarWidth - 96.0)
-            let editorWidth = min(availableEditorWidth, CGFloat(preferences.editorMaxWidth))
 
             HStack(spacing: 0) {
                 if showsNotes {
@@ -127,12 +287,14 @@ struct ContentView: View {
 
                 EditorTextView(
                     text: $documentText,
+                    noteId: activeNote,
                     preferences: preferences,
                     linkRequest: $linkRequest,
-                    linkInsertion: $linkInsertion,
+                    undoManager: undoController.undoManager,
+                    commandRelay: commandRelay,
+                    onSelectNote: selectNote,
                     toggleNotes: { showsNotes.toggle() }
                 )
-                .frame(maxWidth: editorWidth, maxHeight: .infinity)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.top, 48)
             }
@@ -194,12 +356,62 @@ struct ContentView: View {
     }
 
     private func createNote() {
+        let previousActive = activeNote
         guard let identifier = NeatelleCore.createNote() else { return }
         let createdIdentifier = String(cString: identifier)
         guard !createdIdentifier.isEmpty else { return }
         activeNote = createdIdentifier
         documentText = ""
         refreshNotes()
+        registerCreateNoteUndo(createdId: createdIdentifier, previousActiveId: previousActive)
+    }
+
+    private func registerCreateNoteUndo(createdId: String, previousActiveId: String) {
+        let manager = undoController.undoManager
+        manager.setActionName("New Note")
+        manager.registerUndo(withTarget: manager) { _ in
+            MainActor.assumeIsolated {
+                let bodySnapshot = (createdId == activeNote ? documentText : readBody(for: createdId)) ?? ""
+                let wasPinned = notes.first(where: { $0.id == createdId })?.pinned ?? false
+                guard NeatelleCore.deleteNote(createdId) else { return }
+                if !previousActiveId.isEmpty {
+                    _ = NeatelleCore.selectNote(previousActiveId)
+                }
+                loadCurrentNote()
+                registerRestoreNoteUndo(body: bodySnapshot, pinned: wasPinned, previousActiveId: previousActiveId)
+            }
+        }
+    }
+
+    private func registerRestoreNoteUndo(body: String, pinned: Bool, previousActiveId: String) {
+        let manager = undoController.undoManager
+        manager.setActionName("Delete Note")
+        manager.registerUndo(withTarget: manager) { _ in
+            MainActor.assumeIsolated {
+                guard let identifier = NeatelleCore.createNote() else { return }
+                let restoredId = String(cString: identifier)
+                guard !restoredId.isEmpty else { return }
+                NeatelleCore.setBody(body)
+                if pinned {
+                    _ = NeatelleCore.setNotePinned(restoredId, true)
+                }
+                activeNote = restoredId
+                documentText = body
+                refreshNotes()
+                registerCreateNoteUndo(createdId: restoredId, previousActiveId: previousActiveId)
+            }
+        }
+    }
+
+    private func readBody(for identifier: String) -> String? {
+        let previous = activeNote
+        guard identifier != previous else { return documentText }
+        guard NeatelleCore.selectNote(identifier) else { return nil }
+        let captured = NeatelleCore.body().map(String.init(cString:))
+        if !previous.isEmpty {
+            _ = NeatelleCore.selectNote(previous)
+        }
+        return captured
     }
 
     private func selectNote(_ identifier: String) {
@@ -214,15 +426,26 @@ struct ContentView: View {
     private func toggleNotePin(_ identifier: String, pinned: Bool) {
         guard NeatelleCore.setNotePinned(identifier, pinned) else { return }
         refreshNotes()
+        let manager = undoController.undoManager
+        manager.setActionName(pinned ? "Pin Note" : "Unpin Note")
+        manager.registerUndo(withTarget: manager) { _ in
+            MainActor.assumeIsolated {
+                toggleNotePin(identifier, pinned: !pinned)
+            }
+        }
     }
 
     private func deleteNote(_ identifier: String) {
+        let previousActive = activeNote
+        let wasPinned = notes.first(where: { $0.id == identifier })?.pinned ?? false
+        let savedBody = (identifier == activeNote ? documentText : readBody(for: identifier)) ?? ""
         guard NeatelleCore.deleteNote(identifier) else { return }
         loadCurrentNote()
+        registerRestoreNoteUndo(body: savedBody, pinned: wasPinned, previousActiveId: previousActive == identifier ? "" : previousActive)
     }
 
     private func insertLink(_ destination: String, for request: LinkRequest) {
-        linkInsertion = LinkInsertion(
+        let insertion = LinkInsertion(
             location: request.location,
             length: request.length,
             selectedText: request.selectedText,
@@ -230,10 +453,11 @@ struct ContentView: View {
             removeLink: false
         )
         linkRequest = nil
+        commandRelay.applyLink(insertion)
     }
 
     private func removeLink(for request: LinkRequest) {
-        linkInsertion = LinkInsertion(
+        let insertion = LinkInsertion(
             location: request.location,
             length: request.length,
             selectedText: request.selectedText,
@@ -241,6 +465,7 @@ struct ContentView: View {
             removeLink: true
         )
         linkRequest = nil
+        commandRelay.applyLink(insertion)
     }
 }
 
@@ -251,6 +476,7 @@ private struct LinkInsertionSheet: View {
     let onRemove: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var destination: String
+    @FocusState private var isDestinationFocused: Bool
 
     init(initialText: String, initialDestination: String,
          onInsert: @escaping (String) -> Void, onRemove: @escaping () -> Void) {
@@ -269,7 +495,10 @@ private struct LinkInsertionSheet: View {
                 .foregroundStyle(.secondary)
             TextField("https://example.com", text: $destination)
                 .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+                .focused($isDestinationFocused)
                 .onSubmit(insert)
+                .onAppear { isDestinationFocused = true }
             HStack {
                 Spacer()
                 if !initialDestination.isEmpty {
@@ -296,6 +525,19 @@ private struct LinkInsertionSheet: View {
         onInsert(value)
         dismiss()
     }
+}
+
+@_cdecl("NeatelleCoreLog")
+private func neatelleCoreLog(_ level: Int32, _ category: UnsafePointer<CChar>?, _ message: UnsafePointer<CChar>?) {
+    let mappedLevel: NeatelleLogLevel = switch level {
+    case 0: .debug
+    case 2: .warning
+    case 3: .error
+    default: .info
+    }
+    let cat = category.map(String.init(cString:)) ?? "Core"
+    let msg = message.map(String.init(cString:)) ?? ""
+    NeatelleLogger.log(mappedLevel, category: cat, msg)
 }
 
 @_cdecl("NeatelleUpdateMessage")

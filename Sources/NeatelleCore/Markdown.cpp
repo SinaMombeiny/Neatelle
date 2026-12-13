@@ -67,8 +67,8 @@ std::string jsonEscape(std::string_view value) {
     result.reserve(value.size() + 8);
     for (unsigned char c : value) {
         switch (c) {
-        case '"': result += "\""; break;
-        case '\\': result += "\\"; break;
+        case '"': result += "\\\""; break;
+        case '\\': result += "\\\\"; break;
         case '\n': result += "\\n"; break;
         case '\r': result += "\\r"; break;
         case '\t': result += "\\t"; break;
@@ -114,24 +114,87 @@ void appendPlain(ParsedMarkdown &result, std::string_view value) {
     result.text.append(value);
 }
 
-void parseInline(std::string_view input, ParsedMarkdown &result) {
+void parseInlineLine(std::string_view input, ParsedMarkdown &result) {
     std::size_t cursor = 0;
     while (cursor < input.size()) {
         const auto bold = input.find("**", cursor);
+        const auto strike = input.find("~~", cursor);
+        const auto underline = input.find("<u>", cursor);
+        const auto code = input.find('`', cursor);
         const auto link = input.find('[', cursor);
-        std::size_t next = std::min(bold == std::string_view::npos ? input.size() : bold,
-                                    link == std::string_view::npos ? input.size() : link);
+        const auto italic = input.find('*', cursor);
+
+        std::size_t next = input.size();
+        for (const auto pos : {bold, strike, underline, code, link, italic}) {
+            if (pos != std::string_view::npos && pos < next) next = pos;
+        }
         if (next > cursor) appendPlain(result, input.substr(cursor, next - cursor));
         if (next == input.size()) break;
 
+        if (next == bold && bold + 2 < input.size() && input[bold + 2] == '*') {
+            const auto close = input.find("***", bold + 3);
+            if (close != std::string_view::npos && close > bold + 3) {
+                const auto value = input.substr(bold + 3, close - bold - 3);
+                const auto start = utf16Length(result.text);
+                parseInlineLine(value, result);
+                const auto len = utf16Length(result.text) - start;
+                appendSpan(result.spans, start, len, "bold");
+                appendSpan(result.spans, start, len, "italic");
+                cursor = close + 3;
+                continue;
+            }
+        }
+
         if (next == bold) {
-            const auto close = input.find("**", bold + 2);
+            auto close = input.find("**", bold + 2);
+            if (close != std::string_view::npos && close + 2 < input.size() && input[close + 2] == '*') {
+                ++close;
+            }
             if (close != std::string_view::npos && close > bold + 2) {
                 const auto value = input.substr(bold + 2, close - bold - 2);
                 const auto start = utf16Length(result.text);
-                appendPlain(result, value);
-                appendSpan(result.spans, start, utf16Length(value), "bold");
+                parseInlineLine(value, result);
+                const auto len = utf16Length(result.text) - start;
+                appendSpan(result.spans, start, len, "bold");
                 cursor = close + 2;
+                continue;
+            }
+        }
+
+        if (next == strike) {
+            const auto close = input.find("~~", strike + 2);
+            if (close != std::string_view::npos && close > strike + 2) {
+                const auto value = input.substr(strike + 2, close - strike - 2);
+                const auto start = utf16Length(result.text);
+                parseInlineLine(value, result);
+                const auto len = utf16Length(result.text) - start;
+                appendSpan(result.spans, start, len, "strike");
+                cursor = close + 2;
+                continue;
+            }
+        }
+
+        if (next == underline) {
+            const auto close = input.find("</u>", underline + 3);
+            if (close != std::string_view::npos && close > underline + 3) {
+                const auto value = input.substr(underline + 3, close - underline - 3);
+                const auto start = utf16Length(result.text);
+                parseInlineLine(value, result);
+                const auto len = utf16Length(result.text) - start;
+                appendSpan(result.spans, start, len, "underline");
+                cursor = close + 4;
+                continue;
+            }
+        }
+
+        if (next == code && (next + 2 >= input.size() || input.substr(next, 3) != "```")) {
+            const auto close = input.find('`', code + 1);
+            if (close != std::string_view::npos && close > code + 1) {
+                const auto value = input.substr(code + 1, close - code - 1);
+                const auto start = utf16Length(result.text);
+                appendPlain(result, value);
+                appendSpan(result.spans, start, utf16Length(value), "inlineCode");
+                cursor = close + 1;
                 continue;
             }
         }
@@ -143,15 +206,57 @@ void parseInline(std::string_view input, ParsedMarkdown &result) {
                 const auto label = input.substr(link + 1, closeLabel - link - 1);
                 const auto destination = input.substr(closeLabel + 2, closeURL - closeLabel - 2);
                 const auto start = utf16Length(result.text);
-                appendPlain(result, label);
-                appendSpan(result.spans, start, utf16Length(label), "link", std::string(destination));
+                parseInlineLine(label, result);
+                const auto len = utf16Length(result.text) - start;
+                appendSpan(result.spans, start, len, "link", std::string(destination));
                 cursor = closeURL + 1;
+                continue;
+            }
+        }
+
+        if (next == italic && (italic + 1 >= input.size() || input[italic + 1] != '*')) {
+            const auto close = input.find('*', italic + 1);
+            if (close != std::string_view::npos && close > italic + 1 &&
+                (close + 1 >= input.size() || input[close + 1] != '*')) {
+                const auto value = input.substr(italic + 1, close - italic - 1);
+                const auto start = utf16Length(result.text);
+                parseInlineLine(value, result);
+                const auto len = utf16Length(result.text) - start;
+                appendSpan(result.spans, start, len, "italic");
+                cursor = close + 1;
                 continue;
             }
         }
 
         appendPlain(result, input.substr(next, 1));
         cursor = next + 1;
+    }
+}
+
+void parseInline(std::string_view input, ParsedMarkdown &result) {
+    std::size_t lineStart = 0;
+    while (lineStart < input.size()) {
+        const auto nl = input.find('\n', lineStart);
+        const auto lineEnd = nl == std::string_view::npos ? input.size() : nl;
+        std::string_view line = input.substr(lineStart, lineEnd - lineStart);
+
+        std::string blockKind;
+        std::size_t prefixLen = 0;
+        if (line.starts_with("### ")) { blockKind = "h3"; prefixLen = 4; }
+        else if (line.starts_with("## ")) { blockKind = "h2"; prefixLen = 3; }
+        else if (line.starts_with("# ")) { blockKind = "h1"; prefixLen = 2; }
+
+        const auto spanStart = utf16Length(result.text);
+        if (!blockKind.empty() && line.size() > prefixLen) {
+            parseInlineLine(line.substr(prefixLen), result);
+            const auto spanLen = utf16Length(result.text) - spanStart;
+            if (spanLen > 0) appendSpan(result.spans, spanStart, spanLen, blockKind);
+        } else {
+            parseInlineLine(line, result);
+        }
+
+        if (nl != std::string_view::npos) appendPlain(result, "\n");
+        lineStart = lineEnd + 1;
     }
 }
 
@@ -297,15 +402,21 @@ std::string normalizeURL(std::string_view value) {
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) value.remove_prefix(1);
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.remove_suffix(1);
     if (value.empty()) return {};
-    const auto colon = value.find(':');
-    const auto slash = value.find('/');
-    const auto question = value.find('?');
-    const auto hash = value.find('#');
-    const auto delimiter = std::min({slash == std::string_view::npos ? value.size() : slash,
-                                     question == std::string_view::npos ? value.size() : question,
-                                     hash == std::string_view::npos ? value.size() : hash});
-    if (colon != std::string_view::npos && colon < delimiter) return std::string(value);
-    return "https://" + std::string(value);
+    std::string encoded;
+    encoded.reserve(value.size());
+    for (unsigned char c : value) {
+        if (c == ' ') encoded += "%20";
+        else encoded += static_cast<char>(c);
+    }
+    const auto colon = encoded.find(':');
+    const auto slash = encoded.find('/');
+    const auto question = encoded.find('?');
+    const auto hash = encoded.find('#');
+    const auto delimiter = std::min({slash == std::string_view::npos ? encoded.size() : slash,
+                                     question == std::string_view::npos ? encoded.size() : question,
+                                     hash == std::string_view::npos ? encoded.size() : hash});
+    if (colon != std::string_view::npos && colon < delimiter) return encoded;
+    return "https://" + encoded;
 }
 
 void replaceSpan(std::vector<Span> &spans, std::int64_t start, std::int64_t length,
@@ -362,42 +473,100 @@ const char *markdownSerialize(const char *plainText, const char *spansJSONValue)
     const auto textLength = utf16Length(plain);
     std::int64_t cursor = 0;
     result.clear();
+
+    auto isHeadingKind = [](const std::string &k) {
+        return k == "h1" || k == "h2" || k == "h3";
+    };
+
     while (cursor < textLength) {
-        const Span *active = nullptr;
         for (const auto &span : spans) {
-            if (span.start <= cursor && cursor < span.start + span.length) {
-                if (!active || span.kind == "code" || (span.kind == "link" && active->kind != "code")) active = &span;
+            if (isHeadingKind(span.kind) && span.start == cursor) {
+                if (span.kind == "h1") result += "# ";
+                else if (span.kind == "h2") result += "## ";
+                else if (span.kind == "h3") result += "### ";
+                break;
             }
         }
-        if (active) {
+
+        const Span *codeBlock = nullptr;
+        for (const auto &span : spans) {
+            if (span.kind == "code" && span.start <= cursor && cursor < span.start + span.length) {
+                codeBlock = &span;
+                break;
+            }
+        }
+        if (codeBlock) {
             const auto begin = byteOffset(plain, cursor);
-            const auto endIndex = std::min(textLength, active->start + active->length);
+            const auto endIndex = std::min(textLength, codeBlock->start + codeBlock->length);
             const auto end = byteOffset(plain, endIndex);
             const std::string value(plain.substr(begin, end - begin));
-            if (active->kind == "code") {
-                result += "```" + (active->value == "text" ? "" : active->value) + "\n" + value;
-                if (value.empty() || value.back() != '\n') result += '\n';
-                result += "```";
-            } else if (active->kind == "link") result += "[" + value + "](" + active->value + ")";
-            else if (active->kind == "bold") result += "**" + value + "**";
-            else result += value;
+            result += "```" + (codeBlock->value == "text" ? "" : codeBlock->value) + "\n" + value;
+            if (value.empty() || value.back() != '\n') result += '\n';
+            result += "```";
             cursor = endIndex;
             continue;
         }
+
         std::int64_t next = textLength;
-        for (const auto &span : spans) if (span.start > cursor) next = std::min(next, span.start);
+        for (const auto &span : spans) {
+            if (isHeadingKind(span.kind)) continue;
+            if (span.start > cursor) next = std::min(next, span.start);
+            if (span.start <= cursor && cursor < span.start + span.length) {
+                next = std::min(next, span.start + span.length);
+            }
+        }
+        next = std::min(next, textLength);
+
+        const Span *linkSpan = nullptr;
+        bool hasBold = false, hasItalic = false, hasStrike = false, hasUnderline = false, hasInlineCode = false;
+        for (const auto &span : spans) {
+            if (isHeadingKind(span.kind) || span.kind == "code") continue;
+            if (span.start <= cursor && next <= span.start + span.length) {
+                if (span.kind == "link") linkSpan = &span;
+                else if (span.kind == "bold") hasBold = true;
+                else if (span.kind == "italic") hasItalic = true;
+                else if (span.kind == "strike") hasStrike = true;
+                else if (span.kind == "underline") hasUnderline = true;
+                else if (span.kind == "inlineCode") hasInlineCode = true;
+            }
+        }
+
         const auto begin = byteOffset(plain, cursor);
         const auto end = byteOffset(plain, next);
-        result.append(plain.substr(begin, end - begin));
+        std::string segment(plain.substr(begin, end - begin));
+        if (hasInlineCode) segment = "`" + segment + "`";
+        if (hasUnderline) segment = "<u>" + segment + "</u>";
+        if (hasStrike) segment = "~~" + segment + "~~";
+        if (hasItalic) segment = "*" + segment + "*";
+        if (hasBold) segment = "**" + segment + "**";
+        if (linkSpan) segment = "[" + segment + "](" + linkSpan->value + ")";
+        result += segment;
         cursor = next;
     }
     return result.c_str();
 }
 
 const char *markdownToggleBold(const char *spansJSONValue, std::int64_t location, std::int64_t length) {
+    return markdownToggleSpan(spansJSONValue, location, length, "bold");
+}
+
+const char *markdownToggleSpan(const char *spansJSONValue, std::int64_t location, std::int64_t length,
+                               const char *kindValue) {
     thread_local std::string result;
     auto spans = parseSpans(spansJSONValue ? spansJSONValue : "[]");
-    if (location >= 0 && length > 0) replaceSpan(spans, location, length, "bold", "", true);
+    const std::string_view kind = kindValue ? kindValue : "";
+    if (location >= 0 && length > 0 && !kind.empty()) {
+        if (kind == "h1" || kind == "h2" || kind == "h3") {
+            for (const auto *other : {"h1", "h2", "h3"}) {
+                if (kind != other) {
+                    std::erase_if(spans, [&](const Span &s) {
+                        return s.kind == other && !(s.start + s.length <= location || s.start >= location + length);
+                    });
+                }
+            }
+        }
+        replaceSpan(spans, location, length, kind, "", true);
+    }
     result = spansJSON(spans);
     return result.c_str();
 }
@@ -426,7 +595,10 @@ const char *markdownInsertLink(const char *plainText, const char *spansJSONValue
         const auto offset = byteOffset(text, location);
         text.insert(offset, label);
         const auto insertedLength = utf16Length(label);
-        for (auto &span : spans) if (span.start >= location) span.start += insertedLength;
+        for (auto &span : spans) {
+            if (span.start >= location) span.start += insertedLength;
+            else if (span.start + span.length > location) span.length += insertedLength;
+        }
         length = insertedLength;
     }
     replaceSpan(spans, location, length, "link", normalizeURL(destinationValue ? destinationValue : ""), false);

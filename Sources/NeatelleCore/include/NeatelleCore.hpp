@@ -37,6 +37,8 @@ void resetWritingPreferences();
 const char *markdownParseJSON(const char *markdown);
 const char *markdownSerialize(const char *plainText, const char *spansJSON);
 const char *markdownToggleBold(const char *spansJSON, std::int64_t location, std::int64_t length);
+const char *markdownToggleSpan(const char *spansJSON, std::int64_t location, std::int64_t length,
+                               const char *kind);
 const char *markdownSetLink(const char *spansJSON, std::int64_t location, std::int64_t length,
                             const char *destination);
 const char *markdownInsertLink(const char *plainText, const char *spansJSON,
@@ -50,6 +52,8 @@ const char *markdownNormalizeURL(const char *value);
 const char *markdownSyntaxSpansJSON(const char *code, const char *language);
 using UpdateMessageCallback = void (*)(const char *, const char *);
 void setUpdateMessageCallback(UpdateMessageCallback callback);
+using LogCallback = void (*)(int, const char *, const char *);
+void setLogCallback(LogCallback callback);
 void checkForUpdates();
 bool runInstallerIfNeeded();
 bool runInstallerIfNeeded(int argc, char **argv);

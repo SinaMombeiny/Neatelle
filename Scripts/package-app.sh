@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CONFIGURATION="${1:-debug}"
+CONFIGURATION="${1:-release}"
 
 stamp_macos_sdk_version() {
     local binary="$1"
@@ -67,7 +67,18 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-/usr/bin/codesign --force --sign - "$STAGING_PATH"
+SIGN_IDENTITY="${NEATELLE_SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+    if security find-identity -v -p codesigning 2>/dev/null | grep -q '"Neatelle Dev"'; then
+        SIGN_IDENTITY="Neatelle Dev"
+    elif security find-identity -v -p codesigning 2>/dev/null | grep -q 'Apple Development'; then
+        SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development/{print $2; exit}')"
+    else
+        SIGN_IDENTITY="-"
+    fi
+fi
+
+/usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$STAGING_PATH"
 rm -rf "$APP_PATH"
 mv "$STAGING_PATH" "$APP_PATH"
 if [[ "${CI:-}" == "true" ]]; then

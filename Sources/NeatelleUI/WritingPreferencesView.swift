@@ -47,6 +47,9 @@ struct WritingPreferences: Equatable {
 
 struct WritingPreferencesView: View {
     @Binding var preferences: WritingPreferences
+    var undoManager: UndoManager? = nil
+    @State private var lastRecordedPreferences: WritingPreferences?
+    @State private var isApplyingUndo = false
 
     private var fontFamilies: [String] {
         let available = NSFontManager.shared.availableFontFamilies.sorted()
@@ -93,16 +96,55 @@ struct WritingPreferencesView: View {
             HStack {
                 Spacer()
                 Button("Restore Defaults") {
+                    let previous = preferences
                     NeatelleCore.resetWritingPreferences()
-                    preferences = .load()
+                    let defaults = WritingPreferences.load()
+                    applyPreferencesWithUndo(from: previous, to: defaults, actionName: "Restore Defaults")
                 }
             }
         }
         .formStyle(.grouped)
         .padding(20)
         .frame(width: 460)
+        .onAppear {
+            lastRecordedPreferences = preferences
+        }
         .onChange(of: preferences) { newValue in
             newValue.persist()
+            guard !isApplyingUndo else {
+                lastRecordedPreferences = newValue
+                return
+            }
+            if let previous = lastRecordedPreferences, previous != newValue {
+                registerPreferencesUndo(from: previous, to: newValue, actionName: "Preferences")
+            }
+            lastRecordedPreferences = newValue
+        }
+    }
+
+    private func applyPreferencesWithUndo(from previous: WritingPreferences,
+                                          to updated: WritingPreferences,
+                                          actionName: String) {
+        guard previous != updated else { return }
+        registerPreferencesUndo(from: previous, to: updated, actionName: actionName)
+        isApplyingUndo = true
+        preferences = updated
+        updated.persist()
+        lastRecordedPreferences = updated
+        Task { @MainActor in
+            isApplyingUndo = false
+        }
+    }
+
+    private func registerPreferencesUndo(from previous: WritingPreferences,
+                                         to current: WritingPreferences,
+                                         actionName: String) {
+        guard let undoManager else { return }
+        undoManager.setActionName(actionName)
+        undoManager.registerUndo(withTarget: undoManager) { _ in
+            MainActor.assumeIsolated {
+                applyPreferencesWithUndo(from: current, to: previous, actionName: actionName)
+            }
         }
     }
 }
