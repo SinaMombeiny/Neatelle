@@ -112,12 +112,31 @@ struct NeatelleApp: App {
                 commandRelay: commandRelay
             )
             .preferredColorScheme(preferences.colorScheme)
-            .background(TahoeWindowChrome())
+            .onAppear {
+                applyAppAppearance(preferences.appearance)
+            }
+            .onChange(of: preferences.appearance) { newValue in
+                applyAppAppearance(newValue)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+                NeatelleCore.save()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+                NeatelleCore.save()
+            }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willPowerOffNotification)) { _ in
+                NeatelleCore.save()
+                NeatelleLogger.flushSync()
+            }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidResignActiveNotification)) { _ in
+                NeatelleCore.save()
+            }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                 NeatelleCore.shutdown()
                 NeatelleLogger.flushSync()
             }
         }
+        .defaultSize(width: 1120, height: 740)
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(after: .systemServices) {
@@ -187,12 +206,18 @@ struct NeatelleApp: App {
 
         Window("Neatelle Logs", id: "logs") {
             NeatelleLogsView()
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(preferences.colorScheme)
         }
 
         Settings {
             WritingPreferencesView(preferences: $preferences, undoManager: undoController.undoManager)
                 .preferredColorScheme(preferences.colorScheme)
+                .onAppear {
+                    applyAppAppearance(preferences.appearance)
+                }
+                .onChange(of: preferences.appearance) { newValue in
+                    applyAppAppearance(newValue)
+                }
         }
     }
 
@@ -215,52 +240,80 @@ struct NeatelleApp: App {
         preferences.persist()
         undoController.sync()
     }
+
+    @MainActor
+    private func applyAppAppearance(_ appearance: String) {
+        switch appearance {
+        case "light":
+            NSApp.appearance = NSAppearance(named: .aqua)
+        case "dark":
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+        default:
+            NSApp.appearance = nil
+        }
+    }
 }
 
 private struct TahoeWindowChrome: NSViewRepresentable {
+    let isFullScreen: Bool
+
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
-        DispatchQueue.main.async { Self.apply(to: view.window) }
+        DispatchQueue.main.async { Self.apply(to: view.window, isFullScreen: isFullScreen) }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        if let window = nsView.window, window.toolbar?.identifier != "Neatelle.MainToolbar" {
-            Self.apply(to: window)
+        if let window = nsView.window {
+            let needsToolbar = !isFullScreen && window.toolbar == nil
+            let needsNoToolbar = isFullScreen && window.toolbar != nil
+            if needsToolbar || needsNoToolbar || !window.styleMask.contains(.fullSizeContentView) {
+                Self.apply(to: window, isFullScreen: isFullScreen)
+            }
         }
     }
 
-    private static func apply(to window: NSWindow?) {
+    private static func apply(to window: NSWindow?, isFullScreen: Bool) {
         guard let window else { return }
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
-        window.backgroundColor = .black
+        if isFullScreen {
+            window.toolbar = nil
+        } else {
+            let toolbar = window.toolbar ?? NSToolbar(identifier: "NeatelleToolbar")
+            toolbar.showsBaselineSeparator = false
+            window.toolbar = toolbar
+            window.toolbarStyle = .unified
+        }
+        window.backgroundColor = NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .black : .white
+        }
         window.isOpaque = true
         window.isMovableByWindowBackground = true
         window.styleMask.insert(.fullSizeContentView)
-        window.toolbarStyle = .unified
-        if window.toolbar == nil {
-            let toolbar = NSToolbar(identifier: "Neatelle.MainToolbar")
-            toolbar.showsBaselineSeparator = false
-            toolbar.displayMode = .iconOnly
-            toolbar.allowsUserCustomization = false
-            window.toolbar = toolbar
+        let frameKey = "NeatelleMainWindow"
+        if UserDefaults.standard.string(forKey: "NSWindow Frame \(frameKey)") == nil {
+            window.setContentSize(NSSize(width: 1120, height: 740))
+            window.center()
         }
-        window.toolbar?.isVisible = true
+        window.setFrameAutosaveName(frameKey)
     }
 }
 
 struct ContentView: View {
     @State private var documentText = ""
     @State private var notes: [NoteSummary] = []
+    @State private var deletedNotes: [DeletedNoteSummary] = []
     @State private var activeNote = ""
     @State private var pendingLibraryRefresh: Task<Void, Never>?
     @State private var linkRequest: LinkRequest?
+    @State private var isFullScreen = false
     @Binding var preferences: WritingPreferences
     @Binding var showsNotes: Bool
     @ObservedObject var undoController: AppUndoController
     @ObservedObject var commandRelay: EditorCommandRelay
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         GeometryReader { geometry in
@@ -270,17 +323,22 @@ struct ContentView: View {
                 if showsNotes {
                     NotesPanel(
                         notes: notes,
+                        deletedNotes: deletedNotes,
                         activeNote: activeNote,
+                        isFullScreen: isFullScreen,
                         onCreate: createNote,
                         onSelect: selectNote,
                         onTogglePin: toggleNotePin,
-                        onDelete: deleteNote
+                        onRename: renameNote,
+                        onDelete: deleteNote,
+                        onRestore: restoreNote,
+                        onPermanentDelete: permanentlyDeleteNote
                     )
                     .frame(width: sidebarWidth)
                     .transition(.move(edge: .leading).combined(with: .opacity))
 
                     Rectangle()
-                        .fill(Color.white.opacity(0.08))
+                        .fill(Color.primary.opacity(0.08))
                         .frame(width: 1)
                         .transition(.opacity)
                 }
@@ -289,6 +347,7 @@ struct ContentView: View {
                     text: $documentText,
                     noteId: activeNote,
                     preferences: preferences,
+                    isDark: colorScheme == .dark,
                     linkRequest: $linkRequest,
                     undoManager: undoController.undoManager,
                     commandRelay: commandRelay,
@@ -296,15 +355,27 @@ struct ContentView: View {
                     toggleNotes: { showsNotes.toggle() }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.top, 48)
+                .padding(.top, isFullScreen ? 76 : 104)
             }
-            .background(Color.black)
+            .ignoresSafeArea(.container, edges: .top)
+            .background(colorScheme == .dark ? Color.black : Color.white)
             .animation(.spring(response: 0.38, dampingFraction: 0.88), value: showsNotes)
         }
-        .background(Color.black)
+        .background(TahoeWindowChrome(isFullScreen: isFullScreen))
+        .background(colorScheme == .dark ? Color.black : Color.white)
         .frame(minWidth: 700, minHeight: 480)
         .onAppear {
+            isFullScreen = NSApp.keyWindow?.styleMask.contains(.fullScreen) == true
             loadCurrentNote()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
+            isFullScreen = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
+            isFullScreen = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
+            isFullScreen = false
         }
         .onChange(of: documentText) { newValue in
             NeatelleCore.setBody(newValue)
@@ -324,7 +395,6 @@ struct ContentView: View {
                 onInsert: { destination in insertLink(destination, for: request) },
                 onRemove: { removeLink(for: request) }
             )
-            .preferredColorScheme(.dark)
         }
     }
 
@@ -339,11 +409,20 @@ struct ContentView: View {
     }
 
     private func refreshNotes() {
-        guard let encoded = NeatelleCore.notesJSON() else { return }
-        let json = String(cString: encoded)
-        guard let data = json.data(using: .utf8),
-              let loaded = try? JSONDecoder().decode([NoteSummary].self, from: data) else { return }
-        notes = loaded
+        if let encoded = NeatelleCore.notesJSON() {
+            let json = String(cString: encoded)
+            if let data = json.data(using: .utf8),
+               let loaded = try? JSONDecoder().decode([NoteSummary].self, from: data) {
+                notes = loaded
+            }
+        }
+        if let encodedTrash = NeatelleCore.deletedNotesJSON() {
+            let json = String(cString: encodedTrash)
+            if let data = json.data(using: .utf8),
+               let loadedTrash = try? JSONDecoder().decode([DeletedNoteSummary].self, from: data) {
+                deletedNotes = loadedTrash
+            }
+        }
     }
 
     private func scheduleNotesRefresh() {
@@ -435,13 +514,37 @@ struct ContentView: View {
         }
     }
 
+    private func renameNote(_ identifier: String, _ newTitle: String) {
+        guard NeatelleCore.renameNote(identifier, newTitle) else { return }
+        if identifier == activeNote, let body = NeatelleCore.body() {
+            documentText = String(cString: body)
+        }
+        refreshNotes()
+    }
+
     private func deleteNote(_ identifier: String) {
-        let previousActive = activeNote
         let wasPinned = notes.first(where: { $0.id == identifier })?.pinned ?? false
-        let savedBody = (identifier == activeNote ? documentText : readBody(for: identifier)) ?? ""
         guard NeatelleCore.deleteNote(identifier) else { return }
         loadCurrentNote()
-        registerRestoreNoteUndo(body: savedBody, pinned: wasPinned, previousActiveId: previousActive == identifier ? "" : previousActive)
+        let manager = undoController.undoManager
+        manager.setActionName("Delete Note")
+        manager.registerUndo(withTarget: manager) { _ in
+            MainActor.assumeIsolated {
+                guard NeatelleCore.restoreNote(identifier) else { return }
+                if wasPinned { _ = NeatelleCore.setNotePinned(identifier, true) }
+                loadCurrentNote()
+            }
+        }
+    }
+
+    private func restoreNote(_ identifier: String) {
+        guard NeatelleCore.restoreNote(identifier) else { return }
+        loadCurrentNote()
+    }
+
+    private func permanentlyDeleteNote(_ identifier: String) {
+        guard NeatelleCore.permanentlyDeleteNote(identifier) else { return }
+        refreshNotes()
     }
 
     private func insertLink(_ destination: String, for request: LinkRequest) {
@@ -475,6 +578,7 @@ private struct LinkInsertionSheet: View {
     let onInsert: (String) -> Void
     let onRemove: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var destination: String
     @FocusState private var isDestinationFocused: Bool
 
@@ -516,7 +620,7 @@ private struct LinkInsertionSheet: View {
         }
         .padding(22)
         .frame(width: initialDestination.isEmpty ? 420 : 500)
-        .background(Color.black)
+        .background(colorScheme == .dark ? Color.black : Color.white)
     }
 
     private func insert() {

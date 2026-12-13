@@ -1,6 +1,5 @@
 import AppKit
 import NeatelleCore
-import SwiftUI
 
 struct CodeLanguage: Identifiable, Hashable {
     let id: String
@@ -181,13 +180,13 @@ final class CodeBlockAttachmentCell: NSTextAttachmentCell {
 }
 
 @MainActor
-final class CodeBlockContainerView: NSView, NSTextViewDelegate {
+final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegate {
     private weak var attachment: CodeBlockAttachment?
 
     private let headerHeight: CGFloat = 36
     private let gutterWidth: CGFloat = 38
     private let bodyTopPadding: CGFloat = 6
-    private let bodyBottomPadding: CGFloat = 10
+    private let bodyBottomPadding: CGFloat = 8
 
     private let headerView = NSView()
     private let collapseButton = NSButton()
@@ -203,10 +202,12 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
     let codeTextView = CodeBlockTextView()
 
     private var isCodeFocused = false
+    private var isMouseInside = false
     private var isUpdatingText = false
     private var lastReportedHeight: CGFloat = 0
     private var copyResetTask: Task<Void, Never>?
     private var languagePopover: NSPopover?
+    private var hoverTrackingArea: NSTrackingArea?
 
     private static var vsCodeFont: NSFont {
         NSFont(name: "Menlo", size: 13.5) ?? NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
@@ -225,24 +226,56 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
 
     override var isFlipped: Bool { true }
 
+    private var isDarkAppearance: Bool {
+        effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyThemeColors()
+    }
+
+    private func applyThemeColors() {
+        let dark = isDarkAppearance
+        layer?.backgroundColor = dark
+            ? NSColor(calibratedRed: 0.055, green: 0.055, blue: 0.065, alpha: 1).cgColor
+            : NSColor(calibratedRed: 0.945, green: 0.948, blue: 0.960, alpha: 1).cgColor
+        divider1.layer?.backgroundColor = dark
+            ? NSColor(calibratedWhite: 1, alpha: 0.14).cgColor
+            : NSColor(calibratedWhite: 0, alpha: 0.12).cgColor
+        divider2.layer?.backgroundColor = dark
+            ? NSColor(calibratedWhite: 1, alpha: 0.14).cgColor
+            : NSColor(calibratedWhite: 0, alpha: 0.12).cgColor
+        codeTextView.textColor = dark
+            ? NSColor(calibratedWhite: 0.86, alpha: 1)
+            : NSColor(calibratedWhite: 0.14, alpha: 1)
+        codeTextView.insertionPointColor = dark
+            ? NSColor(calibratedWhite: 0.90, alpha: 1)
+            : NSColor(calibratedWhite: 0.14, alpha: 1)
+        updateBorder()
+        updateHeaderControls()
+        applySyntaxHighlighting()
+        gutterView.needsDisplay = true
+    }
+
     private func setupUI() {
         wantsLayer = true
         layer?.cornerRadius = 10
         layer?.masksToBounds = true
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.115, alpha: 1).cgColor
-        updateBorder()
-
         setupHeader()
         setupBody()
+        applyThemeColors()
     }
 
     private func setupHeader() {
         headerView.wantsLayer = true
+        headerView.alphaValue = 0
         addSubview(headerView)
 
         collapseButton.isBordered = false
         collapseButton.bezelStyle = .inline
         collapseButton.imagePosition = .imageLeading
+        collapseButton.lineBreakMode = .byClipping
         collapseButton.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         collapseButton.contentTintColor = NSColor(calibratedWhite: 0.58, alpha: 1)
         collapseButton.target = self
@@ -252,6 +285,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
         languageButton.isBordered = false
         languageButton.bezelStyle = .inline
         languageButton.imagePosition = .imageTrailing
+        languageButton.lineBreakMode = .byClipping
         languageButton.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         languageButton.contentTintColor = NSColor(calibratedWhite: 0.90, alpha: 1)
         languageButton.target = self
@@ -265,6 +299,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
         wrapButton.isBordered = false
         wrapButton.bezelStyle = .inline
         wrapButton.imagePosition = .imageLeading
+        wrapButton.lineBreakMode = .byClipping
         wrapButton.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         wrapButton.image = NSImage(systemSymbolName: "arrow.uturn.left", accessibilityDescription: "Wrap lines")?
             .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
@@ -279,6 +314,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
         copyButton.isBordered = false
         copyButton.bezelStyle = .inline
         copyButton.imagePosition = .imageLeading
+        copyButton.lineBreakMode = .byClipping
         copyButton.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         copyButton.target = self
         copyButton.action = #selector(copyCode)
@@ -291,6 +327,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
         gutterView.codeTextView = codeTextView
         gutterView.codeFont = Self.vsCodeFont
         gutterView.topInset = bodyTopPadding
+        gutterView.alphaValue = 0
         bodyContainer.addSubview(gutterView)
 
         codeScrollView.drawsBackground = false
@@ -352,31 +389,37 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
     private func updateHeaderControls() {
         guard let attachment else { return }
 
+        let dark = isDarkAppearance
+        let mutedColor = dark ? NSColor(calibratedWhite: 0.58, alpha: 1) : NSColor(calibratedWhite: 0.42, alpha: 1)
+        let primaryColor = dark ? NSColor(calibratedWhite: 0.90, alpha: 1) : NSColor(calibratedWhite: 0.16, alpha: 1)
+        let controlColor = dark ? NSColor(calibratedWhite: 0.62, alpha: 1) : NSColor(calibratedWhite: 0.38, alpha: 1)
+        let activeBlue = dark ? NSColor(calibratedRed: 0.36, green: 0.70, blue: 1, alpha: 1) : NSColor(calibratedRed: 0.10, green: 0.46, blue: 0.92, alpha: 1)
+
         let chevronName = attachment.isCollapsed ? "chevron.right" : "chevron.down"
         collapseButton.image = NSImage(systemSymbolName: chevronName, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 9.5, weight: .bold))
+        collapseButton.contentTintColor = mutedColor
         collapseButton.attributedTitle = NSAttributedString(
             string: " Code block",
             attributes: [
                 .font: NSFont.systemFont(ofSize: 13, weight: .medium),
-                .foregroundColor: NSColor(calibratedWhite: 0.58, alpha: 1)
+                .foregroundColor: mutedColor
             ]
         )
 
         let langName = CodeLanguage.displayName(for: attachment.language)
         languageButton.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+        languageButton.contentTintColor = primaryColor
         languageButton.attributedTitle = NSAttributedString(
             string: langName + " ",
             attributes: [
                 .font: NSFont.systemFont(ofSize: 13, weight: .medium),
-                .foregroundColor: NSColor(calibratedWhite: 0.90, alpha: 1)
+                .foregroundColor: primaryColor
             ]
         )
 
-        let wrapColor = attachment.wrapLines
-            ? NSColor(calibratedRed: 0.36, green: 0.70, blue: 1, alpha: 1)
-            : NSColor(calibratedWhite: 0.62, alpha: 1)
+        let wrapColor = attachment.wrapLines ? activeBlue : controlColor
         wrapButton.contentTintColor = wrapColor
         wrapButton.attributedTitle = NSAttributedString(
             string: " Wrap lines",
@@ -388,12 +431,15 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
 
         setCopyButtonCopied(false)
         bodyContainer.isHidden = attachment.isCollapsed
+        updateHeaderVisibility(animated: false)
+        needsLayout = true
     }
 
     private func setCopyButtonCopied(_ copied: Bool) {
-        let color = copied
-            ? NSColor(calibratedRed: 0.36, green: 0.82, blue: 0.56, alpha: 1)
-            : NSColor(calibratedWhite: 0.62, alpha: 1)
+        let dark = isDarkAppearance
+        let copiedGreen = dark ? NSColor(calibratedRed: 0.36, green: 0.82, blue: 0.56, alpha: 1) : NSColor(calibratedRed: 0.12, green: 0.58, blue: 0.32, alpha: 1)
+        let controlColor = dark ? NSColor(calibratedWhite: 0.62, alpha: 1) : NSColor(calibratedWhite: 0.38, alpha: 1)
+        let color = copied ? copiedGreen : controlColor
         copyButton.image = NSImage(systemSymbolName: copied ? "checkmark" : "doc.on.doc", accessibilityDescription: "Copy")?
             .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
         copyButton.contentTintColor = color
@@ -404,15 +450,16 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
                 .foregroundColor: color
             ]
         )
+        needsLayout = true
     }
 
     private func updateBorder() {
         if isCodeFocused {
             layer?.borderWidth = 1.5
-            layer?.borderColor = NSColor(calibratedRed: 0.16, green: 0.48, blue: 1.0, alpha: 1).cgColor
+            layer?.borderColor = NSColor(calibratedRed: 0.16, green: 0.48, blue: 1.0, alpha: 0.85).cgColor
         } else {
-            layer?.borderWidth = 1.0
-            layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.12).cgColor
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
         }
     }
 
@@ -448,7 +495,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
     private func measuredBodyHeight(forWidth width: CGFloat) -> CGFloat {
         guard let layoutManager = codeTextView.layoutManager,
               let textContainer = codeTextView.textContainer else {
-            return 44
+            return 38
         }
         if attachment?.wrapLines == true {
             let textWidth = max(120, width - gutterWidth - 8)
@@ -461,7 +508,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
         let lineCount = max(1, codeTextView.string.split(separator: "\n", omittingEmptySubsequences: false).count)
         let minLineHeight = ceil(Self.vsCodeFont.ascender - Self.vsCodeFont.descender + Self.vsCodeFont.leading + 4)
         let textHeight = max(usedHeight, CGFloat(lineCount) * minLineHeight)
-        return max(44, ceil(textHeight + bodyTopPadding + bodyBottomPadding))
+        return max(38, ceil(textHeight + bodyTopPadding + bodyBottomPadding))
     }
 
     override func layout() {
@@ -474,50 +521,54 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
         let leftPadding: CGFloat = 12
         let rightPadding: CGFloat = 12
 
-        collapseButton.sizeToFit()
+        let collapseSize = collapseButton.fittingSize
+        let collapseWidth = ceil(collapseSize.width) + 6
         collapseButton.frame = NSRect(
             x: leftPadding,
-            y: (headerHeight - collapseButton.frame.height) / 2,
-            width: collapseButton.frame.width + 4,
-            height: collapseButton.frame.height
+            y: (headerHeight - collapseSize.height) / 2,
+            width: collapseWidth,
+            height: collapseSize.height
         )
 
-        copyButton.sizeToFit()
-        wrapButton.sizeToFit()
-        languageButton.sizeToFit()
+        let copySize = copyButton.fittingSize
+        let copyWidth = ceil(copySize.width) + 6
+        let wrapSize = wrapButton.fittingSize
+        let wrapWidth = ceil(wrapSize.width) + 6
+        let langSize = languageButton.fittingSize
+        let langWidth = ceil(langSize.width) + 10
 
-        var cursorX = width - rightPadding - copyButton.frame.width
+        var cursorX = width - rightPadding - copyWidth
         copyButton.frame = NSRect(
             x: cursorX,
-            y: (headerHeight - copyButton.frame.height) / 2,
-            width: copyButton.frame.width,
-            height: copyButton.frame.height
+            y: (headerHeight - copySize.height) / 2,
+            width: copyWidth,
+            height: copySize.height
         )
 
         cursorX -= 10
         divider2.frame = NSRect(x: cursorX, y: (headerHeight - 14) / 2, width: 1, height: 14)
 
-        cursorX -= (10 + wrapButton.frame.width)
+        cursorX -= (10 + wrapWidth)
         wrapButton.frame = NSRect(
             x: cursorX,
-            y: (headerHeight - wrapButton.frame.height) / 2,
-            width: wrapButton.frame.width,
-            height: wrapButton.frame.height
+            y: (headerHeight - wrapSize.height) / 2,
+            width: wrapWidth,
+            height: wrapSize.height
         )
 
         cursorX -= 10
         divider1.frame = NSRect(x: cursorX, y: (headerHeight - 14) / 2, width: 1, height: 14)
 
-        cursorX -= (10 + languageButton.frame.width)
+        cursorX -= (10 + langWidth)
         languageButton.frame = NSRect(
             x: cursorX,
-            y: (headerHeight - languageButton.frame.height) / 2,
-            width: languageButton.frame.width,
-            height: languageButton.frame.height
+            y: (headerHeight - langSize.height) / 2,
+            width: langWidth,
+            height: langSize.height
         )
 
         guard attachment?.isCollapsed != true else { return }
-        let bodyHeight = max(44, bounds.height - headerHeight)
+        let bodyHeight = max(38, bounds.height - headerHeight)
         bodyContainer.frame = NSRect(x: 0, y: headerHeight, width: width, height: bodyHeight)
         gutterView.frame = NSRect(x: 0, y: 0, width: gutterWidth, height: bodyHeight)
         codeScrollView.frame = NSRect(x: gutterWidth, y: 0, width: max(100, width - gutterWidth - 8), height: bodyHeight)
@@ -531,6 +582,98 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
         }
         codeTextView.frame.size.height = max(bodyHeight, codeTextView.frame.height)
         gutterView.needsDisplay = true
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let window {
+            let localPoint = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            isMouseInside = bounds.contains(localPoint)
+        } else {
+            isMouseInside = false
+        }
+        updateHeaderVisibility(animated: false)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isMouseInside = true
+        updateHeaderVisibility(animated: true)
+        applyCursor(for: event.locationInWindow)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        applyCursor(for: event.locationInWindow)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isMouseInside = false
+        updateHeaderVisibility(animated: true)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        applyCursor(for: event.locationInWindow)
+    }
+
+    private func applyCursor(for windowPoint: NSPoint) {
+        let localPoint = convert(windowPoint, from: nil)
+        if collapseButton.frame.contains(localPoint)
+            || languageButton.frame.contains(localPoint)
+            || wrapButton.frame.contains(localPoint)
+            || copyButton.frame.contains(localPoint) {
+            NSCursor.pointingHand.set()
+        } else if headerView.frame.contains(localPoint)
+            || (attachment?.isCollapsed != true && gutterView.convert(gutterView.bounds, to: self).contains(localPoint)) {
+            NSCursor.arrow.set()
+        }
+    }
+
+    private func updateHeaderVisibility(animated: Bool) {
+        let shouldShow = isMouseInside || (attachment?.isCollapsed == true) || (languagePopover?.isShown == true)
+        let targetAlpha: CGFloat = shouldShow ? 1.0 : 0.0
+        if animated {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.14
+                headerView.animator().alphaValue = targetAlpha
+                gutterView.animator().alphaValue = targetAlpha
+            }
+        } else {
+            headerView.alphaValue = targetAlpha
+            gutterView.alphaValue = targetAlpha
+        }
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if attachment?.isCollapsed != true {
+            let gutterRect = gutterView.convert(gutterView.bounds, to: self)
+            if !gutterRect.isEmpty {
+                addCursorRect(gutterRect, cursor: .arrow)
+            }
+        }
+        addCursorRect(headerView.frame, cursor: .arrow)
+        addCursorRect(collapseButton.frame, cursor: .pointingHand)
+        addCursorRect(languageButton.frame, cursor: .pointingHand)
+        addCursorRect(wrapButton.frame, cursor: .pointingHand)
+        addCursorRect(copyButton.frame, cursor: .pointingHand)
     }
 
     func focusEditor() {
@@ -564,8 +707,11 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
 
     private func applySyntaxHighlighting() {
         guard let storage = codeTextView.textStorage else { return }
+        let dark = isDarkAppearance
         let entire = NSRange(location: 0, length: storage.length)
-        let baseColor = NSColor(calibratedWhite: 0.86, alpha: 1)
+        let baseColor = dark
+            ? NSColor(calibratedWhite: 0.86, alpha: 1)
+            : NSColor(calibratedWhite: 0.14, alpha: 1)
         let font = Self.vsCodeFont
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 3
@@ -583,12 +729,18 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
            let jsonPtr = NeatelleCore.markdownSyntaxSpansJSON(storage.string, language),
            let data = String(cString: jsonPtr).data(using: .utf8),
            let spans = try? JSONDecoder().decode([SyntaxSpan].self, from: data) {
-            let palette: [String: NSColor] = [
+            let palette: [String: NSColor] = dark ? [
                 "keyword": NSColor(calibratedRed: 0.78, green: 0.58, blue: 1, alpha: 1),
                 "builtin": NSColor(calibratedRed: 0.50, green: 0.76, blue: 1, alpha: 1),
                 "string": NSColor(calibratedRed: 0.88, green: 0.68, blue: 0.48, alpha: 1),
                 "comment": NSColor(calibratedWhite: 0.48, alpha: 1),
                 "number": NSColor(calibratedRed: 0.72, green: 0.82, blue: 0.56, alpha: 1)
+            ] : [
+                "keyword": NSColor(calibratedRed: 0.56, green: 0.22, blue: 0.78, alpha: 1),
+                "builtin": NSColor(calibratedRed: 0.08, green: 0.42, blue: 0.82, alpha: 1),
+                "string": NSColor(calibratedRed: 0.72, green: 0.34, blue: 0.12, alpha: 1),
+                "comment": NSColor(calibratedWhite: 0.46, alpha: 1),
+                "number": NSColor(calibratedRed: 0.14, green: 0.52, blue: 0.26, alpha: 1)
             ]
             for span in spans {
                 guard let color = palette[span.kind] else { continue }
@@ -652,8 +804,9 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
         }
         let popover = NSPopover()
         popover.behavior = .transient
-        popover.appearance = NSAppearance(named: .darkAqua)
-        let picker = LanguagePickerPopoverView(selectedLanguageId: attachment.language) { [weak self, weak popover] chosen in
+        popover.delegate = self
+        popover.appearance = isDarkAppearance ? NSAppearance(named: .darkAqua) : NSAppearance(named: .aqua)
+        let pickerVC = LanguagePickerViewController(selectedLanguageId: attachment.language) { [weak self, weak popover] chosen in
             guard let self, let attachment = self.attachment else { return }
             attachment.language = chosen.id
             self.updateHeaderControls()
@@ -662,11 +815,15 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate {
             popover?.close()
             self.window?.makeFirstResponder(self.codeTextView)
         }
-        let hosting = NSHostingController(rootView: picker)
-        hosting.preferredContentSize = NSSize(width: 240, height: 320)
-        popover.contentViewController = hosting
+        popover.contentViewController = pickerVC
         popover.show(relativeTo: languageButton.bounds, of: languageButton, preferredEdge: .maxY)
         languagePopover = popover
+        updateHeaderVisibility(animated: false)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        languagePopover = nil
+        updateHeaderVisibility(animated: true)
     }
 }
 
@@ -796,82 +953,131 @@ final class CodeLineNumberGutterView: NSView {
     }
 }
 
-private struct LanguagePickerPopoverView: View {
-    let selectedLanguageId: String
-    let onSelect: (CodeLanguage) -> Void
+@MainActor
+private final class LanguagePickerViewController: NSViewController, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    private let selectedLanguageId: String
+    private let onSelect: (CodeLanguage) -> Void
+    private var filteredLanguages: [CodeLanguage] = CodeLanguage.all
 
-    @State private var query = ""
-    @State private var hoveredId: String?
-    @FocusState private var searchFocused: Bool
+    private let searchField = NSSearchField()
+    private let scrollView = NSScrollView()
+    private let tableView = NSTableView()
 
-    private var filteredLanguages: [CodeLanguage] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return CodeLanguage.all }
-        return CodeLanguage.all.filter {
-            $0.name.lowercased().contains(trimmed) || $0.id.lowercased().contains(trimmed)
+    init(selectedLanguageId: String, onSelect: @escaping (CodeLanguage) -> Void) {
+        self.selectedLanguageId = selectedLanguageId
+        self.onSelect = onSelect
+        super.init(nibName: nil, bundle: nil)
+        self.preferredContentSize = NSSize(width: 230, height: 310)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 230, height: 310))
+        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        root.wantsLayer = true
+        root.layer?.backgroundColor = isDark
+            ? NSColor(calibratedRed: 0.08, green: 0.08, blue: 0.09, alpha: 1).cgColor
+            : NSColor(calibratedWhite: 0.97, alpha: 1).cgColor
+
+        searchField.placeholderString = "Search"
+        searchField.font = NSFont.systemFont(ofSize: 13)
+        searchField.focusRingType = .none
+        searchField.delegate = self
+        searchField.frame = NSRect(x: 10, y: 270, width: 210, height: 28)
+        searchField.autoresizingMask = [.width, .minYMargin]
+        root.addSubview(searchField)
+
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("lang"))
+        column.width = 210
+        tableView.addTableColumn(column)
+        tableView.headerView = nil
+        tableView.backgroundColor = .clear
+        tableView.selectionHighlightStyle = .regular
+        tableView.rowHeight = 28
+        tableView.intercellSpacing = NSSize(width: 0, height: 2)
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.target = self
+        tableView.action = #selector(rowClicked)
+
+        scrollView.frame = NSRect(x: 6, y: 8, width: 218, height: 254)
+        scrollView.autoresizingMask = [.width, .height]
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.documentView = tableView
+        root.addSubview(scrollView)
+
+        self.view = root
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        view.window?.makeFirstResponder(searchField)
+        if let idx = filteredLanguages.firstIndex(where: { $0.id == selectedLanguageId }) {
+            tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+            tableView.scrollRowToVisible(idx)
         }
     }
 
-    var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 13))
-                    .foregroundStyle(Color.white.opacity(0.45))
-                TextField("Search", text: $query)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(.white)
-                    .focused($searchFocused)
+    func controlTextDidChange(_ obj: Notification) {
+        let trimmed = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty {
+            filteredLanguages = CodeLanguage.all
+        } else {
+            filteredLanguages = CodeLanguage.all.filter {
+                $0.name.lowercased().contains(trimmed) || $0.id.lowercased().contains(trimmed)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .stroke(Color.white.opacity(0.24), lineWidth: 1)
-                    .background(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(Color.white.opacity(0.05))
-                    )
-            )
-            .padding(.horizontal, 10)
-            .padding(.top, 10)
+        }
+        tableView.reloadData()
+    }
 
-            ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(filteredLanguages) { lang in
-                        let isSelected = lang.id == selectedLanguageId
-                        let isHovered = lang.id == hoveredId
-                        Button {
-                            onSelect(lang)
-                        } label: {
-                            HStack {
-                                Text(lang.name)
-                                    .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
-                                    .foregroundStyle(Color.white.opacity(isSelected || isHovered ? 0.96 : 0.85))
-                                Spacer()
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(isSelected || isHovered ? Color.white.opacity(0.12) : Color.clear)
-                            )
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .onHover { hovering in
-                            hoveredId = hovering ? lang.id : (hoveredId == lang.id ? nil : hoveredId)
-                        }
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 8)
-            }
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        filteredLanguages.count
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let lang = filteredLanguages[row]
+        let cellId = NSUserInterfaceItemIdentifier("LangCell")
+        let cell: NSTableCellView
+        let field: NSTextField
+        if let reused = tableView.makeView(withIdentifier: cellId, owner: self) as? NSTableCellView,
+           let existingField = reused.textField {
+            cell = reused
+            field = existingField
+        } else {
+            cell = NSTableCellView()
+            cell.identifier = cellId
+            field = NSTextField(labelWithString: "")
+            field.translatesAutoresizingMaskIntoConstraints = false
+            field.lineBreakMode = .byTruncatingTail
+            cell.addSubview(field)
+            cell.textField = field
+            NSLayoutConstraint.activate([
+                field.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 10),
+                field.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -10),
+                field.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+            ])
         }
-        .background(Color(nsColor: NSColor(calibratedWhite: 0.14, alpha: 1)))
-        .onAppear {
-            searchFocused = true
+        let isSelected = lang.id == selectedLanguageId
+        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        field.stringValue = lang.name
+        if isDark {
+            field.textColor = isSelected ? .white : NSColor(calibratedWhite: 0.86, alpha: 1)
+        } else {
+            field.textColor = isSelected ? NSColor(calibratedWhite: 0.08, alpha: 1) : NSColor(calibratedWhite: 0.20, alpha: 1)
         }
+        field.font = NSFont.systemFont(ofSize: 13, weight: isSelected ? .semibold : .regular)
+        return cell
+    }
+
+    @objc private func rowClicked() {
+        let row = tableView.clickedRow
+        guard row >= 0, row < filteredLanguages.count else { return }
+        onSelect(filteredLanguages[row])
     }
 }

@@ -3,6 +3,8 @@
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include <chrono>
@@ -74,7 +76,8 @@ long long currentEpochSeconds() {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-constexpr auto autosaveDelay = std::chrono::milliseconds(1500);
+constexpr auto autosaveDelay = std::chrono::milliseconds(800);
+constexpr long long kTrashRetentionSeconds = 30LL * 24 * 60 * 60;
 
 std::string jsonEscape(const std::string &value) {
     std::string escaped;
@@ -241,6 +244,14 @@ std::filesystem::path noteFile(const std::string &identifier) {
     return notesDirectory() / (identifier + ".json");
 }
 
+std::filesystem::path trashDirectory() {
+    return storageDirectory() / "RecentlyDeleted";
+}
+
+std::filesystem::path trashedNoteFile(const std::string &identifier) {
+    return trashDirectory() / (identifier + ".json");
+}
+
 std::filesystem::path activeNoteFile() {
     return storageDirectory() / "ActiveNote.txt";
 }
@@ -331,6 +342,55 @@ long long modifiedAt(const std::string &json) {
     return static_cast<long long>(jsonNumberValue(json, "modifiedAt", 0));
 }
 
+long long deletedAt(const std::string &json) {
+    return static_cast<long long>(jsonNumberValue(json, "deletedAt", 0));
+}
+
+std::string stripMarkdownForTitle(std::string line) {
+    // Strip leading heading markers (#, ##, ###, etc.)
+    size_t pos = 0;
+    while (pos < line.size() && line[pos] == '#') ++pos;
+    if (pos > 0 && pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+        line.erase(0, pos + 1);
+    }
+
+    // Convert [label](url) -> label
+    size_t searchPos = 0;
+    while (true) {
+        size_t openBracket = line.find('[', searchPos);
+        if (openBracket == std::string::npos) break;
+        size_t closeBracket = line.find(']', openBracket + 1);
+        if (closeBracket == std::string::npos) break;
+        if (closeBracket + 1 < line.size() && line[closeBracket + 1] == '(') {
+            size_t closeParen = line.find(')', closeBracket + 2);
+            if (closeParen != std::string::npos) {
+                std::string label = line.substr(openBracket + 1, closeBracket - openBracket - 1);
+                line.replace(openBracket, closeParen - openBracket + 1, label);
+                searchPos = openBracket + label.size();
+                continue;
+            }
+        }
+        searchPos = closeBracket + 1;
+    }
+
+    // Strip inline formatting markers: **, __, ~~, `
+    const char *tokens[] = {"**", "__", "~~", "`"};
+    for (const char *token : tokens) {
+        const std::string needle(token);
+        size_t found = 0;
+        while ((found = line.find(needle, found)) != std::string::npos) {
+            line.erase(found, needle.size());
+        }
+    }
+
+    const size_t first = line.find_first_not_of(" \t");
+    if (first == std::string::npos) return {};
+    line.erase(0, first);
+    const size_t last = line.find_last_not_of(" \t");
+    line.resize(last + 1);
+    return line;
+}
+
 std::string noteDisplayTitle(const Document &note) {
     const size_t newline = note.body.find_first_of("\r\n");
     std::string firstLine = note.body.substr(0, newline);
@@ -339,10 +399,16 @@ std::string noteDisplayTitle(const Document &note) {
         firstLine.erase(0, first);
         const size_t last = firstLine.find_last_not_of(" \t");
         firstLine.resize(last + 1);
-        if (firstLine.size() > 120) firstLine.resize(120);
-        return firstLine;
+        std::string cleaned = stripMarkdownForTitle(firstLine);
+        if (!cleaned.empty()) {
+            if (cleaned.size() > 120) cleaned.resize(120);
+            return cleaned;
+        }
     }
-    if (!note.title.empty() && note.title != "Untitled") return note.title;
+    if (!note.title.empty() && note.title != "Untitled") {
+        std::string cleaned = stripMarkdownForTitle(note.title);
+        if (!cleaned.empty()) return cleaned;
+    }
     return "New Note";
 }
 
@@ -441,7 +507,7 @@ void loadPreferencesLocked() {
 
 bool writeAtomically(const std::filesystem::path &destination, const std::string &contents) {
     std::error_code error;
-    std::filesystem::create_directories(storageDirectory(), error);
+    std::filesystem::create_directories(destination.parent_path(), error);
     if (error) {
         coreLog(kLogError, "CoreStorage", "create_directories failed: " + error.message());
         return false;
@@ -449,25 +515,69 @@ bool writeAtomically(const std::filesystem::path &destination, const std::string
 
     auto temporary = destination;
     temporary += ".tmp";
-    std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-    if (stream) {
-        stream << contents;
-        stream.flush();
-        if (!stream) {
-            coreLog(kLogError, "CoreStorage", "Failed writing temp file: " + temporary.string());
-            return false;
-        }
-        stream.close();
-        if (std::rename(temporary.c_str(), destination.c_str()) != 0) {
-            const int err = errno;
-            std::filesystem::remove(temporary, error);
-            coreLog(kLogError, "CoreStorage", "rename failed for " + destination.filename().string() + ": " + std::strerror(err));
-            return false;
-        }
-        return true;
+#if defined(__APPLE__)
+    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        coreLog(kLogError, "CoreStorage", "Failed opening temp file: " + temporary.string());
+        return false;
     }
-    coreLog(kLogError, "CoreStorage", "Failed opening temp file: " + temporary.string());
-    return false;
+    size_t written = 0;
+    while (written < contents.size()) {
+        const ssize_t count = ::write(fd, contents.data() + written, contents.size() - written);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            const int err = errno;
+            ::close(fd);
+            std::filesystem::remove(temporary, error);
+            coreLog(kLogError, "CoreStorage", "write failed for " + destination.filename().string() + ": " + std::strerror(err));
+            return false;
+        }
+        written += static_cast<size_t>(count);
+    }
+    if (::fcntl(fd, F_FULLFSYNC) != 0) {
+        ::fsync(fd);
+    }
+    ::close(fd);
+#else
+    std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+    if (!stream) {
+        coreLog(kLogError, "CoreStorage", "Failed opening temp file: " + temporary.string());
+        return false;
+    }
+    stream << contents;
+    stream.flush();
+    if (!stream) {
+        coreLog(kLogError, "CoreStorage", "Failed writing temp file: " + temporary.string());
+        return false;
+    }
+    stream.close();
+#endif
+    if (std::rename(temporary.c_str(), destination.c_str()) != 0) {
+        const int err = errno;
+        std::filesystem::remove(temporary, error);
+        coreLog(kLogError, "CoreStorage", "rename failed for " + destination.filename().string() + ": " + std::strerror(err));
+        return false;
+    }
+    return true;
+}
+
+void purgeExpiredTrashLocked() {
+    std::error_code error;
+    if (!std::filesystem::exists(trashDirectory(), error)) return;
+    const long long now = currentEpochSeconds();
+    std::vector<std::filesystem::path> expired;
+    for (const auto &entry : std::filesystem::directory_iterator(trashDirectory(), error)) {
+        if (error) break;
+        if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
+        const std::string contents = readDecrypted(entry.path());
+        const long long deleted = deletedAt(contents);
+        if (deleted > 0 && (now - deleted) >= kTrashRetentionSeconds) {
+            expired.push_back(entry.path());
+        }
+    }
+    for (const auto &path : expired) {
+        std::filesystem::remove(path, error);
+    }
 }
 
 bool writeEncryptedAtomically(const std::filesystem::path &destination, const std::string &plaintext) {
@@ -649,6 +759,7 @@ void initialize() {
     for (const auto &notePath : notePaths) {
         migratePlaintextFileLocked(notePath);
     }
+    purgeExpiredTrashLocked();
     loadPreferencesLocked();
     coreLog(kLogInfo, "Core", "Initialized (notes=" + std::to_string(notePaths.size()) + ", active=" + currentNoteIdentifier + ", encrypted=" + std::string(masterKey ? "true" : "false") + ")");
 }
@@ -760,6 +871,56 @@ bool setNotePinned(const char *identifier, bool pinned) {
     return true;
 }
 
+bool renameNote(const char *identifier, const char *newTitle) {
+    if (identifier == nullptr || *identifier == '\0' || newTitle == nullptr) return false;
+    const std::string selected(identifier);
+    if (selected.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != std::string::npos) {
+        return false;
+    }
+    std::string trimmed(newTitle);
+    const size_t first = trimmed.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return false;
+    trimmed.erase(0, first);
+    const size_t last = trimmed.find_last_not_of(" \t\r\n");
+    trimmed.resize(last + 1);
+    if (trimmed.size() > 120) trimmed.resize(120);
+
+    std::lock_guard<std::mutex> lock(documentMutex);
+    auto replaceFirstLine = [&](Document &doc) {
+        doc.title = trimmed;
+        const size_t firstNonSpace = doc.body.find_first_not_of(" \t\r\n");
+        if (firstNonSpace == std::string::npos) {
+            doc.body = trimmed;
+        } else {
+            const size_t lineStart = doc.body.find_last_of("\r\n", firstNonSpace);
+            const size_t start = (lineStart == std::string::npos) ? 0 : (lineStart + 1);
+            const size_t lineEnd = doc.body.find_first_of("\r\n", firstNonSpace);
+            if (lineEnd == std::string::npos) {
+                doc.body.replace(start, doc.body.size() - start, trimmed);
+            } else {
+                doc.body.replace(start, lineEnd - start, trimmed);
+            }
+        }
+    };
+
+    if (selected == currentNoteIdentifier) {
+        replaceFirstLine(document);
+        currentNoteModifiedAt = currentEpochSeconds();
+        documentDirty = true;
+        return saveDocumentLocked();
+    }
+
+    const std::string contents = readDecrypted(noteFile(selected));
+    if (contents.empty()) return false;
+    Document target = parseDocument(contents);
+    replaceFirstLine(target);
+    const long long seconds = currentEpochSeconds();
+    const std::string updatedJson = "{\"title\":\"" + jsonEscape(target.title) +
+        "\",\"body\":\"" + jsonEscape(target.body) +
+        "\",\"modifiedAt\":" + std::to_string(seconds) + '}';
+    return writeEncryptedAtomically(noteFile(selected), updatedJson);
+}
+
 bool deleteNote(const char *identifier) {
     if (identifier == nullptr || *identifier == '\0') return false;
     const std::string selected(identifier);
@@ -771,17 +932,27 @@ bool deleteNote(const char *identifier) {
     const auto deletedPath = noteFile(selected);
     if (!std::filesystem::exists(deletedPath)) return false;
 
-    const bool wasPinned = pinnedNoteIdentifiers.erase(selected) > 0;
-    if (wasPinned && !savePinnedNotesLocked()) {
-        pinnedNoteIdentifiers.insert(selected);
+    const std::string contents = readDecrypted(deletedPath);
+    const Document note = parseDocument(contents);
+    const long long modified = modifiedAt(contents);
+    const long long deleted = currentEpochSeconds();
+    const std::string trashedJson = "{\"title\":\"" + jsonEscape(note.title) +
+        "\",\"body\":\"" + jsonEscape(note.body) +
+        "\",\"modifiedAt\":" + std::to_string(modified) +
+        ",\"deletedAt\":" + std::to_string(deleted) + '}';
+
+    std::error_code error;
+    std::filesystem::create_directories(trashDirectory(), error);
+    if (error || !writeEncryptedAtomically(trashedNoteFile(selected), trashedJson)) {
         return false;
     }
-    std::error_code error;
+
+    const bool wasPinned = pinnedNoteIdentifiers.erase(selected) > 0;
+    if (wasPinned) savePinnedNotesLocked();
+
     if (!std::filesystem::remove(deletedPath, error) || error) {
-        if (wasPinned) {
-            pinnedNoteIdentifiers.insert(selected);
-            savePinnedNotesLocked();
-        }
+        std::filesystem::remove(trashedNoteFile(selected), error);
+        if (wasPinned) { pinnedNoteIdentifiers.insert(selected); savePinnedNotesLocked(); }
         return false;
     }
 
@@ -799,12 +970,12 @@ bool deleteNote(const char *identifier) {
                 return modifiedAt(readDecrypted(left)) < modifiedAt(readDecrypted(right));
             });
             currentNoteIdentifier = next->stem().string();
-            const std::string contents = readDecrypted(*next);
-            document = parseDocument(contents);
-            currentNoteModifiedAt = modifiedAt(contents);
+            const std::string nextContents = readDecrypted(*next);
+            document = parseDocument(nextContents);
+            currentNoteModifiedAt = modifiedAt(nextContents);
             documentDirty = false;
             writeEncryptedAtomically(activeNoteFile(), currentNoteIdentifier);
-            writeEncryptedAtomically(storageFile(), contents);
+            writeEncryptedAtomically(storageFile(), nextContents);
         } else {
             currentNoteIdentifier = makeNoteIdentifier();
             document = Document{};
@@ -816,6 +987,93 @@ bool deleteNote(const char *identifier) {
         }
     }
     return true;
+}
+
+const char *deletedNotesJSON() {
+    thread_local std::string snapshot;
+    std::lock_guard<std::mutex> lock(documentMutex);
+    purgeExpiredTrashLocked();
+
+    struct TrashedSummary {
+        std::string identifier;
+        std::string title;
+        std::string preview;
+        long long modified;
+        long long deleted;
+    };
+    std::vector<TrashedSummary> items;
+    std::error_code error;
+    if (std::filesystem::exists(trashDirectory(), error)) {
+        for (const auto &entry : std::filesystem::directory_iterator(trashDirectory(), error)) {
+            if (error || !entry.is_regular_file() || entry.path().extension() != ".json") continue;
+            const std::string identifier = entry.path().stem().string();
+            const std::string contents = readDecrypted(entry.path());
+            if (contents.empty()) continue;
+            const Document note = parseDocument(contents);
+            items.push_back({identifier, noteDisplayTitle(note), notePreview(note.body),
+                             modifiedAt(contents), deletedAt(contents)});
+        }
+    }
+    std::sort(items.begin(), items.end(), [](const TrashedSummary &left, const TrashedSummary &right) {
+        return left.deleted > right.deleted;
+    });
+
+    snapshot = "[";
+    bool first = true;
+    for (const auto &item : items) {
+        if (!first) snapshot += ',';
+        first = false;
+        snapshot += "{\"id\":\"" + jsonEscape(item.identifier) +
+            "\",\"title\":\"" + jsonEscape(item.title) +
+            "\",\"preview\":\"" + jsonEscape(item.preview) +
+            "\",\"modifiedAt\":" + std::to_string(item.modified) +
+            ",\"deletedAt\":" + std::to_string(item.deleted) + '}';
+    }
+    snapshot += ']';
+    return snapshot.c_str();
+}
+
+bool restoreNote(const char *identifier) {
+    if (identifier == nullptr || *identifier == '\0') return false;
+    const std::string selected(identifier);
+    if (selected.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != std::string::npos) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(documentMutex);
+    if (!saveDirtyLocked()) return false;
+    const auto trashedPath = trashedNoteFile(selected);
+    if (!std::filesystem::exists(trashedPath)) return false;
+    const std::string contents = readDecrypted(trashedPath);
+    if (contents.empty()) return false;
+    const Document note = parseDocument(contents);
+    const long long modified = modifiedAt(contents) > 0 ? modifiedAt(contents) : currentEpochSeconds();
+    const std::string restoredJson = "{\"title\":\"" + jsonEscape(note.title) +
+        "\",\"body\":\"" + jsonEscape(note.body) +
+        "\",\"modifiedAt\":" + std::to_string(modified) + '}';
+    std::error_code error;
+    std::filesystem::create_directories(notesDirectory(), error);
+    if (error || !writeEncryptedAtomically(noteFile(selected), restoredJson)) return false;
+    std::filesystem::remove(trashedPath, error);
+    document = note;
+    currentNoteIdentifier = selected;
+    currentNoteModifiedAt = modified;
+    documentDirty = false;
+    writeEncryptedAtomically(activeNoteFile(), currentNoteIdentifier);
+    writeEncryptedAtomically(storageFile(), restoredJson);
+    return true;
+}
+
+bool permanentlyDeleteNote(const char *identifier) {
+    if (identifier == nullptr || *identifier == '\0') return false;
+    const std::string selected(identifier);
+    if (selected.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != std::string::npos) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(documentMutex);
+    std::error_code error;
+    const auto trashedPath = trashedNoteFile(selected);
+    if (!std::filesystem::exists(trashedPath)) return false;
+    return std::filesystem::remove(trashedPath, error) && !error;
 }
 
 void setTitle(const char *value) {

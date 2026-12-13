@@ -262,6 +262,7 @@ final class EditorScrollView: NSScrollView {
         if abs(textView.textContainerInset.width - horizontalInset) > 0.5 {
             NeatelleLogger.log(.debug, category: "Layout", "Updated textContainerInset width=\(horizontalInset) for scrollWidth=\(width)")
             textView.textContainerInset = NSSize(width: horizontalInset, height: 0)
+            (textView as? MarkdownTextView)?.syncCodeBlockViews()
         }
     }
 }
@@ -270,6 +271,7 @@ struct EditorTextView: NSViewRepresentable {
     @Binding var text: String
     let noteId: String
     let preferences: WritingPreferences
+    let isDark: Bool
     @Binding var linkRequest: LinkRequest?
     let undoManager: UndoManager
     let commandRelay: EditorCommandRelay
@@ -286,7 +288,8 @@ struct EditorTextView: NSViewRepresentable {
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
         scrollView.borderType = .noBorder
-        scrollView.backgroundColor = .black
+        scrollView.appearance = isDark ? NSAppearance(named: .darkAqua) : NSAppearance(named: .aqua)
+        scrollView.backgroundColor = isDark ? .black : .white
 
         let textView = MarkdownTextView(frame: .zero)
         textView.sharedUndoManager = undoManager
@@ -362,9 +365,14 @@ struct EditorTextView: NSViewRepresentable {
         textView.sharedUndoManager = undoManager
         scrollView.editorMaxWidth = CGFloat(preferences.editorMaxWidth)
 
+        let targetAppearance = isDark ? NSAppearance(named: .darkAqua) : NSAppearance(named: .aqua)
+        if scrollView.appearance != targetAppearance {
+            scrollView.appearance = targetAppearance
+        }
+
         if context.coordinator.currentNoteId != noteId || context.coordinator.lastSerializedMarkdown != text {
             context.coordinator.loadMarkdown(text, into: textView, noteId: noteId)
-        } else if context.coordinator.lastPreferences != preferences {
+        } else if context.coordinator.lastPreferences != preferences || context.coordinator.lastIsDark != isDark {
             context.coordinator.applyVisualStyles(to: textView)
         }
     }
@@ -375,6 +383,7 @@ struct EditorTextView: NSViewRepresentable {
         var currentNoteId: String = ""
         var lastSerializedMarkdown: String?
         var lastPreferences: WritingPreferences?
+        var lastIsDark: Bool?
         private var applyingMarkdown = false
         private var pendingUserUndoRegistration = false
         private var pendingLinkSpansAfterEdit: [CoreMarkdownSpan]?
@@ -766,7 +775,7 @@ struct EditorTextView: NSViewRepresentable {
                 case "strike":
                     next[.strikethroughStyle] = !current ? NSUnderlineStyle.single.rawValue : nil
                 case "inlineCode":
-                    next[.backgroundColor] = !current ? NSColor(calibratedWhite: 0.16, alpha: 1) : nil
+                    next[.backgroundColor] = !current ? inlineCodeBackgroundColor() : nil
                 default: break
                 }
                 let fontSize = CGFloat(parent.preferences.fontSize)
@@ -1026,12 +1035,40 @@ struct EditorTextView: NSViewRepresentable {
             pastedLinkSpans = links
         }
 
+        private var isDarkAppearance: Bool {
+            parent.isDark
+        }
+
+        private func editorBackgroundColor() -> NSColor {
+            isDarkAppearance ? .black : .white
+        }
+
+        private func editorInkColor() -> NSColor {
+            isDarkAppearance
+                ? NSColor(calibratedWhite: 0.82, alpha: 1)
+                : NSColor(calibratedWhite: 0.14, alpha: 1)
+        }
+
+        private func inlineCodeBackgroundColor() -> NSColor {
+            isDarkAppearance
+                ? NSColor(calibratedWhite: 0.16, alpha: 1)
+                : NSColor(calibratedWhite: 0.92, alpha: 1)
+        }
+
+        private func linkColor() -> NSColor {
+            isDarkAppearance
+                ? NSColor(calibratedRed: 0.36, green: 0.70, blue: 1, alpha: 1)
+                : NSColor(calibratedRed: 0.08, green: 0.44, blue: 0.88, alpha: 1)
+        }
+
         func applyVisualStyles(to textView: NSTextView) {
             NeatelleLogger.trackRate("Coordinator.applyVisualStyles", category: "Editor")
             let fontSize = CGFloat(parent.preferences.fontSize)
             let baseFont = NSFont(name: parent.preferences.fontFamily, size: fontSize)
                 ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-            let ink = NSColor(calibratedWhite: 0.82, alpha: 1)
+            let ink = editorInkColor()
+            let background = editorBackgroundColor()
+            let link = linkColor()
             let paragraphStyle = NSMutableParagraphStyle()
             paragraphStyle.lineSpacing = CGFloat(parent.preferences.lineSpacing)
             paragraphStyle.paragraphSpacing = CGFloat(parent.preferences.paragraphSpacing)
@@ -1042,6 +1079,9 @@ struct EditorTextView: NSViewRepresentable {
             default: paragraphStyle.alignment = .left
             }
 
+            textView.backgroundColor = background
+            textView.enclosingScrollView?.backgroundColor = background
+            textView.insertionPointColor = ink
             textView.font = baseFont
             textView.textColor = ink
             textView.defaultParagraphStyle = paragraphStyle
@@ -1051,11 +1091,12 @@ struct EditorTextView: NSViewRepresentable {
                 .paragraphStyle: paragraphStyle
             ]
             textView.linkTextAttributes = [
-                .foregroundColor: NSColor(calibratedRed: 0.36, green: 0.70, blue: 1, alpha: 1),
+                .foregroundColor: link,
                 .underlineStyle: NSUnderlineStyle.single.rawValue,
                 .cursor: NSCursor.pointingHand
             ]
             lastPreferences = parent.preferences
+            lastIsDark = parent.isDark
 
             guard let storage = textView.textStorage, storage.length > 0 else {
                 textView.typingAttributes = pendingTypingAttributes ?? nextTypingAttributes
@@ -1079,6 +1120,15 @@ struct EditorTextView: NSViewRepresentable {
                                        defaults: &nextTypingAttributes)
             }
             textView.undoManager?.enableUndoRegistration()
+            if let markdownTextView = textView as? MarkdownTextView {
+                if let container = markdownTextView.textContainer {
+                    markdownTextView.layoutManager?.ensureLayout(for: container)
+                }
+                markdownTextView.syncCodeBlockViews()
+                DispatchQueue.main.async { [weak markdownTextView] in
+                    markdownTextView?.syncCodeBlockViews()
+                }
+            }
             textView.window?.invalidateCursorRects(for: textView)
         }
 
@@ -1126,7 +1176,7 @@ struct EditorTextView: NSViewRepresentable {
             if italic { defaults[.neatelleItalic] = true }
             if underline { defaults[.neatelleUnderline] = true; defaults[.underlineStyle] = NSUnderlineStyle.single.rawValue }
             if strike { defaults[.neatelleStrike] = true; defaults[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-            if inlineCode { defaults[.neatelleInlineCode] = true; defaults[.backgroundColor] = NSColor(calibratedWhite: 0.16, alpha: 1) }
+            if inlineCode { defaults[.neatelleInlineCode] = true; defaults[.backgroundColor] = inlineCodeBackgroundColor() }
             if heading > 0 { defaults[.neatelleHeading] = heading }
 
             defaults[.font] = fontFor(baseFont: baseFont, baseFontSize: CGFloat(parent.preferences.fontSize),
@@ -1168,7 +1218,7 @@ struct EditorTextView: NSViewRepresentable {
                                                 heading: heading, bold: bold, italic: italic, inlineCode: inlineCode)
                 }
                 if inlineCode {
-                    runUpdates[.backgroundColor] = NSColor(calibratedWhite: 0.16, alpha: 1)
+                    runUpdates[.backgroundColor] = inlineCodeBackgroundColor()
                 }
                 if underline {
                     runUpdates[.underlineStyle] = NSUnderlineStyle.single.rawValue
@@ -1177,7 +1227,7 @@ struct EditorTextView: NSViewRepresentable {
                     runUpdates[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
                 }
                 if hasLink {
-                    runUpdates[.foregroundColor] = NSColor(calibratedRed: 0.36, green: 0.70, blue: 1, alpha: 1)
+                    runUpdates[.foregroundColor] = linkColor()
                     runUpdates[.underlineStyle] = NSUnderlineStyle.single.rawValue
                 }
                 if !runUpdates.isEmpty {
@@ -1418,6 +1468,33 @@ final class MarkdownTextView: NSTextView {
                 containerView.needsLayout = true
             }
         }
+    }
+
+    override func drawInsertionPoint(in rect: NSRect, color: NSColor, turnedOn flag: Bool) {
+        if rect.height > 32 {
+            return
+        }
+        super.drawInsertionPoint(in: rect, color: color, turnedOn: flag)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        let localPoint = convert(event.locationInWindow, from: nil)
+        for subview in subviews where subview is CodeBlockContainerView {
+            if subview.frame.contains(localPoint) {
+                return
+            }
+        }
+        super.cursorUpdate(with: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let localPoint = convert(event.locationInWindow, from: nil)
+        for subview in subviews where subview is CodeBlockContainerView {
+            if subview.frame.contains(localPoint) {
+                return
+            }
+        }
+        super.mouseMoved(with: event)
     }
 
     override func resetCursorRects() {
