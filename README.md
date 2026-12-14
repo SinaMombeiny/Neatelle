@@ -9,9 +9,12 @@ A native macOS notes app built with SwiftUI and a C++23 application core.
 - Swift and SwiftUI contain presentation code only: views, layout, typography,
   window styling, and forwarding text changes.
 - `NeatelleCore` owns document state, text processing, JSON serialization,
-  legacy preference migration, automatic saving, and file persistence.
+  legacy preference migration, debounced automatic saving, writing preferences,
+  and file persistence.
 - Notes are saved to `~/Library/Application Support/Neatelle/Document.json`.
-  The previous `SNote` data folder and `SNote.notes` UserDefaults entry are migrated on first launch.
+  On first launch, documents from the previous `SNote` data folder or the
+  `SNote.notes` UserDefaults entry are migrated. Writing preferences are saved
+  separately in the same application support folder.
 
 ## Run as a standalone macOS app
 
@@ -58,7 +61,8 @@ The updater downloads the app archive and verifies its Ed25519 signature before
 installing it. It is implemented with the macOS SDK and does not bundle Sparkle.
 
 To publish signed update archives, add a GitHub Actions repository secret named
-`NEATELLE_UPDATE_PRIVATE_KEY` (or the existing `SNOTE_UPDATE_PRIVATE_KEY`) containing the PEM private key matching the public
+`NEATELLE_UPDATE_PRIVATE_KEY` (or the existing `SNOTE_UPDATE_PRIVATE_KEY`)
+containing the PEM private key matching the public
 key embedded in `Sources/NeatelleCore/NeatelleUpdater.cpp`. Keep that private key
 out of the repository. If the secret is missing, the release workflow publishes
 the installer but skips the auto-update archive and signature.
@@ -66,7 +70,9 @@ the installer but skips the auto-update archive and signature.
 The updater can replace Neatelle without administrator access only when its
 current app folder is writable. For this, install the app at
 `~/Applications/Neatelle.app`; an app installed in `/Applications` may require
-administrator authorization. Releases include a signed compatibility archive so an existing SNote installation can update across the rename. Later Neatelle releases use the Neatelle app and archive names.
+administrator authorization. The app preserves its existing bundle identifier
+(`com.sinamombeiny.snote`). Releases publish Neatelle and legacy SNote archive
+names with the same signature so already-installed versions continue to update.
 
 ## macOS download
 

@@ -44,7 +44,7 @@ namespace NeatelleCore {
 namespace {
 
 constexpr char kRepository[] = "SinaMombeiny/Neatelle";
-constexpr char kBundleIdentifier[] = "com.sinamombeiny.snote";
+constexpr char kBundleIdentifier[] = "com.sinamombeiny.neatelle";
 constexpr char kPublicKeyBase64[] = "6V1bMwRYCZynKPPksgPvF7xuejCxC9bSTqiZR4RVzYY=";
 
 std::mutex updaterMutex;
