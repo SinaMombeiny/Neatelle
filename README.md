@@ -1,95 +1,85 @@
 # Neatelle
-<img width="971" height="639" alt="713777249-4d0833d8-4703-490b-a8b0-d93ae0afca11" src="https://github.com/user-attachments/assets/55e571f7-b6c3-479e-b419-cb919cf18571" />
+<img width="2440" height="1536" alt="Neatelle" src="https://github.com/user-attachments/assets/08548ce6-f207-473f-9ee4-6ceffd2a6824" />
 
 
-A native macOS notes app built with SwiftUI and a C++23 application core.
+
+A fast, minimal native notes app for macOS built with **SwiftUI** and a **C++23** core.
+
+I built the core engine (`NeatelleCore`) in C++ to keep memory usage low and performance native on macOS, and so I can compile the same core natively for **Windows** and **Linux** in the future.
+
+## Features
+
+- **Distraction-free editor:** Live Markdown formatting for headings, lists, links, inline monostyled text, and syntax-highlighted code blocks.
+- **Notes & trash management:** Pin important notes, rename or switch notes from the sidebar, and recover deleted notes from Recently Deleted (kept for 30 days).
+- **Custom typography:** Comes with **STIX Two Text** bundled in the app, plus settings for font family, size, line spacing, paragraph spacing, editor width, text alignment, and System / Light / Dark appearance.
+- **Automatic updates:** Checks GitHub Releases silently on launch (or anytime via **Neatelle → Check for Updates...**) and installs updates from `Neatelle-<version>-MacOS.pkg`.
+- **Built-in diagnostics:** Inspect live memory usage, thread count, and core storage stats in **Window → Diagnostic Logs** (`⌥⌘L`).
+
+## Install on macOS
+
+Requires **macOS 13.0 or later** on **Apple silicon** (`arm64`).
+
+1. Download `Neatelle-<version>-MacOS.pkg` from [GitHub Releases](../../releases).
+2. Double-click the `.pkg` to install `Neatelle.app` into `/Applications`.
+
+### First launch
+
+If the release isn't signed with an Apple Developer ID yet, macOS may block it on first open:
+
+1. Try opening **Neatelle** once and dismiss the warning.
+2. Open **System Settings → Privacy & Security**.
+3. Scroll to **Security**, click **Open Anyway** next to Neatelle, and confirm.
+
+## Keyboard Shortcuts
+
+### Formatting
+
+| Shortcut | Action |
+| --- | --- |
+| `⌘ B` | Bold |
+| `⌘ I` | Italic |
+| `⌘ U` | Underline |
+| `⇧ ⌘ X` | Strikethrough |
+| `⌘ E` | Monostyled (inline code) |
+| `⌘ K` | Add or edit link |
+| `⌘ 1` | Title (Heading 1) |
+| `⌘ 2` | Heading (Heading 2) |
+| `⌘ 3` | Subheading (Heading 3) |
+| `⌘ 0` | Body text |
+| `⇧ ⌘ L` | Bulleted list |
+| `⇧ ⌘ O` | Numbered list |
+| `/code` | Insert code block |
+| `⌘ Return` | Exit code block |
+
+### Editor & App
+
+| Shortcut | Action |
+| --- | --- |
+| `⌘ P` | Show or hide Notes sidebar |
+| `⌘ +` / `⌘ -` | Make text bigger / smaller |
+| `⌘ Z` / `⇧ ⌘ Z` | Undo / Redo |
+| `⌘ ,` | Open Settings |
+| `⌥ ⌘ L` | Open Diagnostic Logs |
 
 ## Architecture
 
-- Swift and SwiftUI contain presentation code only: views, layout, typography,
-  window styling, and forwarding text changes.
-- `NeatelleCore` owns document state, text processing, JSON serialization,
-  legacy preference migration, debounced automatic saving, writing preferences,
-  and file persistence.
-- Notes are saved to `~/Library/Application Support/Neatelle/Document.json`.
-  On first launch, documents from the previous `SNote` data folder or the
-  `SNote.notes` UserDefaults entry are migrated. Writing preferences are saved
-  separately in the same application support folder.
+- **`Sources/NeatelleCore` (C++):** Owns note storage, Markdown parsing and serialization, writing preferences, debounced autosave, diagnostics, and the GitHub release updater.
+- **`Sources/NeatelleUI` (SwiftUI / AppKit):** Handles the macOS window chrome, sidebar, text view, code blocks, settings, and log inspector.
+- **Data location:** Notes and preferences are stored locally in `~/Library/Application Support/Neatelle/`.
 
-## Run as a standalone macOS app
+## Building from Source
 
-Install Xcode 27 with Swift 6.4 on macOS. You do not need to open the Xcode app.
-
-From the project root, run this in the integrated terminal:
+Requires macOS with Swift 6 / Xcode toolchain.
 
 ```sh
+# Build and open a local development app bundle
 Scripts/package-app.sh
-```
 
-The script builds the SwiftPM executable, wraps it as `dist/Neatelle.app`, signs
-it with an ad-hoc local signature, and opens it through macOS Launch Services.
-The app runs independently from the terminal. You can also open
-`dist/Neatelle.app` directly from Finder.
-
-To create and open a release build from the integrated terminal:
-
-```sh
+# Build a release app bundle at dist/Neatelle.app
 Scripts/package-app.sh release
 ```
 
-The generated app is at `dist/Neatelle.app`. You can open it from Finder or drag
-it to Applications. The Neatelle glass logo is included as the macOS app icon. Local ad-hoc signing is for development; distributing the app to other
-people requires the Developer ID signing and notarization process described
-below.
+## Feedback & Bugs
 
-## Automatic macOS builds
-
-Every push to `main` also builds Neatelle as a macOS ZIP archive. The build does
-not create a GitHub Release or require a version tag.
-
-To download the latest build, open the repository's **Actions** tab, select the
-latest successful **Build macOS app** run, and download the
-`Neatelle-macOS-app` artifact. Extract the downloaded artifact, then extract
-`Neatelle-macOS.zip` and move `Neatelle.app` to Applications. Artifacts are kept
-for 14 days. This is a build for manual installation; it does not replace the
-app already installed on your Mac.
-
-## Updating Neatelle
-
-Choose **Neatelle → Check for Updates...** from the macOS menu to check GitHub Releases.
-The updater downloads the app archive and verifies its Ed25519 signature before
-installing it. It is implemented with the macOS SDK and does not bundle Sparkle.
-
-To publish signed update archives, add a GitHub Actions repository secret named
-`NEATELLE_UPDATE_PRIVATE_KEY` (or the existing `SNOTE_UPDATE_PRIVATE_KEY`)
-containing the PEM private key matching the public
-key embedded in `Sources/NeatelleCore/NeatelleUpdater.cpp`. Keep that private key
-out of the repository. If the secret is missing, the release workflow publishes
-the installer but skips the auto-update archive and signature.
-
-The updater can replace Neatelle without administrator access only when its
-current app folder is writable. For this, install the app at
-`~/Applications/Neatelle.app`; an app installed in `/Applications` may require
-administrator authorization. The app preserves its existing bundle identifier
-(`com.sinamombeiny.snote`). Releases publish Neatelle and legacy SNote archive
-names with the same signature so already-installed versions continue to update.
-
-## macOS download
-
-Download `Neatelle-macOS.pkg` or `Neatelle-macOS.zip` from
-[GitHub Releases](https://github.com/SinaMombeiny/Neatelle/releases).
-
-Open the DMG and drag `Neatelle.app` to the Applications folder.
-If macOS says Apple could not verify the app, remove the downloaded app
-quarantine flag, then open it:
-
-```sh
-xattr -cr /Applications/Neatelle.app
-open /Applications/Neatelle.app
-```
-
-For a warning-free download, this repository supports Apple Developer
-ID signing and notarization. Configure these GitHub Actions secrets:
-`BUILD_CERTIFICATE_BASE64`, `P12_PASSWORD`, `KEYCHAIN_PASSWORD`,
-`NOTARIZATION_APPLE_ID`, `NOTARIZATION_PASSWORD`, and
-`NOTARIZATION_TEAM_ID`.
+- Report issues on [GitHub Issues](../../issues)
+- Share ideas on [GitHub Discussions](../../discussions)
