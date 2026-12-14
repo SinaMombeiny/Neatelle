@@ -25,7 +25,9 @@ jobs:
     timeout-minutes: 30
     permissions:
       actions: read
+      attestations: write
       contents: write
+      id-token: write
 
     steps:
       - name: Check out source
@@ -168,10 +170,10 @@ jobs:
           APP_DIR="dist/Neatelle.app"
           CONTENTS="$APP_DIR/Contents"
           BUNDLE_ID="com.sinamombeiny.neatelle"
-          PKG_PATH="dist/Neatelle-macOS.pkg"
+          PKG_PATH="dist/Neatelle-${VERSION}-MacOS.pkg"
           SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
 
-          rm -rf "$APP_DIR" "$PKG_PATH"
+          rm -rf "$APP_DIR" dist/*.pkg
           mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources/Fonts" dist
           cp "$NEATELLE_BINARY" "$CONTENTS/MacOS/Neatelle"
           xcrun vtool -set-build-version macos 13.0 "$SDK_VERSION" -replace \
@@ -309,12 +311,18 @@ jobs:
           fi
 
           test -s "$PKG_PATH"
+          echo "PKG_PATH=$PKG_PATH" >> "$GITHUB_ENV"
+
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ env.PKG_PATH }}
 
       - name: Upload build artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Neatelle-macOS-arm64
-          path: dist/Neatelle-macOS.pkg
+          path: ${{ env.PKG_PATH }}
           if-no-files-found: error
           retention-days: 14
 
@@ -322,13 +330,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs.tag }}
+          PKG_PATH: ${{ env.PKG_PATH }}
         shell: bash
         run: |
           set -euo pipefail
-          PKG_PATH="dist/Neatelle-macOS.pkg"
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            for old_asset in Neatelle-macOS.zip Neatelle-macOS.zip.sig; do
+            for old_asset in Neatelle-macOS.pkg Neatelle-macOS.zip Neatelle-macOS.zip.sig; do
               if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
                 --jq ".assets[].name" | grep -Fxq "$old_asset"; then
                 gh release delete-asset "$TAG" "$old_asset" \

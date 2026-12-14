@@ -2,12 +2,16 @@
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
+#include <crt_externs.h>
 #endif
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -23,6 +27,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -32,6 +37,8 @@ namespace NeatelleCore {
 namespace {
 
 constexpr char kRepository[] = "SinaMombeiny/Neatelle";
+constexpr char kBundleIdentifier[] = "com.sinamombeiny.neatelle";
+constexpr char kUpdatePackageName[] = "Neatelle-macOS.pkg";
 
 std::mutex updaterMutex;
 bool updaterRunning = false;
@@ -122,6 +129,11 @@ bool isNewer(const std::string &candidate, const std::string &current) {
     return false;
 }
 
+std::string normalizedVersion(std::string value) {
+    if (!value.empty() && value.front() == 'v') value.erase(value.begin());
+    return value;
+}
+
 std::optional<std::string> jsonStringField(
     const std::string &json, const std::string &key) {
     const std::string needle = "\"" + key + "\"";
@@ -160,9 +172,45 @@ std::optional<std::string> jsonStringField(
     return std::nullopt;
 }
 
+std::vector<std::string> jsonObjectsInArray(
+    const std::string &json, const std::string &key) {
+    const size_t keyPosition = json.find("\"" + key + "\"");
+    if (keyPosition == std::string::npos) return {};
+    const size_t arrayStart = json.find('[', keyPosition);
+    if (arrayStart == std::string::npos) return {};
+
+    std::vector<std::string> objects;
+    bool inString = false;
+    bool escaped = false;
+    int objectDepth = 0;
+    size_t objectStart = std::string::npos;
+    for (size_t i = arrayStart + 1; i < json.size(); ++i) {
+        const char character = json[i];
+        if (inString) {
+            if (escaped) escaped = false;
+            else if (character == '\\') escaped = true;
+            else if (character == '"') inString = false;
+            continue;
+        }
+        if (character == '"') {
+            inString = true;
+        } else if (character == '{') {
+            if (objectDepth++ == 0) objectStart = i;
+        } else if (character == '}' && objectDepth > 0) {
+            if (--objectDepth == 0 && objectStart != std::string::npos) {
+                objects.push_back(json.substr(objectStart, i - objectStart + 1));
+                objectStart = std::string::npos;
+            }
+        } else if (character == ']' && objectDepth == 0) {
+            break;
+        }
+    }
+    return objects;
+}
+
 struct ReleaseInfo {
     std::string tag;
-    std::string pageURL;
+    std::string packageURL;
 };
 
 std::optional<ReleaseInfo> latestRelease(const std::filesystem::path &staging) {
@@ -170,6 +218,7 @@ std::optional<ReleaseInfo> latestRelease(const std::filesystem::path &staging) {
     const std::string apiURL =
         std::string("https://api.github.com/repos/") + kRepository + "/releases/latest";
     if (!runCommand({"/usr/bin/curl", "--fail", "--location", "--silent", "--show-error",
+                     "--proto", "=https", "--tlsv1.2",
                      "--connect-timeout", "20", "--max-time", "60", "--header",
                      "Accept: application/vnd.github+json", "--header",
                      "User-Agent: Neatelle updater", "--output", jsonPath.string(), apiURL})) {
@@ -181,39 +230,62 @@ std::optional<ReleaseInfo> latestRelease(const std::filesystem::path &staging) {
     const auto tag = jsonStringField(*json, "tag_name");
     if (!tag || tag->empty()) return std::nullopt;
 
-    std::string pageURL = jsonStringField(*json, "html_url").value_or("");
+    std::string packageURL;
     const std::string expectedPrefix = std::string("https://github.com/") + kRepository + "/";
-    if (pageURL.rfind(expectedPrefix, 0) != 0) {
-        pageURL = expectedPrefix + "releases/latest";
+    const std::string preferredName = "Neatelle-" + normalizedVersion(*tag) + "-MacOS.pkg";
+    for (const auto &asset : jsonObjectsInArray(*json, "assets")) {
+        const auto name = jsonStringField(asset, "name");
+        const auto url = jsonStringField(asset, "browser_download_url");
+        if (!name || !url || url->rfind(expectedPrefix, 0) != 0) continue;
+        if (*name == preferredName) {
+            packageURL = *url;
+            break;
+        }
+        if (packageURL.empty() && (*name == kUpdatePackageName ||
+            (name->rfind("Neatelle-", 0) == 0 && name->size() > 4 &&
+             name->compare(name->size() - 4, 4, ".pkg") == 0))) {
+            packageURL = *url;
+        }
     }
-    return ReleaseInfo{*tag, pageURL};
+    return ReleaseInfo{*tag, packageURL};
 }
 
-std::string currentVersion() {
+std::filesystem::path currentAppPath() {
 #if defined(__APPLE__)
     CFURLRef url = CFBundleCopyBundleURL(CFBundleGetMainBundle());
     if (url == nullptr) return {};
     UInt8 path[PATH_MAX]{};
     const bool ok = CFURLGetFileSystemRepresentation(url, true, path, sizeof(path));
     CFRelease(url);
-    if (!ok) return {};
+    return ok ? std::filesystem::path(reinterpret_cast<char *>(path)) : std::filesystem::path{};
+#else
+    return {};
+#endif
+}
 
-    CFURLRef bundleURL = CFURLCreateFromFileSystemRepresentation(
-        kCFAllocatorDefault, path,
-        static_cast<CFIndex>(std::strlen(reinterpret_cast<char *>(path))), true);
-    if (bundleURL == nullptr) return {};
-    CFBundleRef bundle = CFBundleCreate(kCFAllocatorDefault, bundleURL);
-    CFRelease(bundleURL);
+std::string bundleString(const std::filesystem::path &app, const char *key) {
+#if defined(__APPLE__)
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+        kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(app.c_str()),
+        static_cast<CFIndex>(app.native().size()), true);
+    if (url == nullptr) return {};
+    CFBundleRef bundle = CFBundleCreate(kCFAllocatorDefault, url);
+    CFRelease(url);
     if (bundle == nullptr) return {};
-
     CFPtr<CFStringRef> keyString(CFStringCreateWithCString(
-        kCFAllocatorDefault, "CFBundleShortVersionString", kCFStringEncodingUTF8));
+        kCFAllocatorDefault, key, kCFStringEncodingUTF8));
     const std::string value = cfStringValue(CFBundleGetInfoDictionary(bundle), keyString.get());
     CFRelease(bundle);
     return value;
 #else
+    (void)app;
+    (void)key;
     return {};
 #endif
+}
+
+std::string currentVersion() {
+    return bundleString(currentAppPath(), "CFBundleShortVersionString");
 }
 
 void showMessage(const std::string &title, const std::string &message) {
@@ -233,12 +305,127 @@ std::filesystem::path makeStagingDirectory(const std::string &prefix) {
     return created ? std::filesystem::path(created) : std::filesystem::path{};
 }
 
-void openReleasePage(const std::string &url) {
+bool extractPackage(const std::filesystem::path &packagePath,
+                    const std::filesystem::path &destination) {
 #if defined(__APPLE__)
-    (void)runCommand({"/usr/bin/open", url});
+    return runCommand({"/usr/sbin/pkgutil", "--expand-full",
+                       packagePath.string(), destination.string()});
 #else
-    (void)url;
+    (void)packagePath;
+    (void)destination;
+    return false;
 #endif
+}
+
+std::filesystem::path extractedAppPath(const std::filesystem::path &expanded) {
+    return expanded / "Payload" / "Neatelle.app";
+}
+
+bool prepareReplacement(const std::filesystem::path &source,
+                        const std::filesystem::path &replacement) {
+#if defined(__APPLE__)
+    return runCommand({"/usr/bin/ditto", source.string(), replacement.string()});
+#else
+    (void)source;
+    (void)replacement;
+    return false;
+#endif
+}
+
+void clearQuarantine(const std::filesystem::path &path) {
+#if defined(__APPLE__)
+    (void)runCommand({"/usr/bin/xattr", "-dr", "com.apple.quarantine", path.string()});
+#else
+    (void)path;
+#endif
+}
+
+bool launchInstalledApp(const std::filesystem::path &path) {
+#if defined(__APPLE__)
+    return runCommand({"/usr/bin/open", path.string()});
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+std::string executablePath() {
+#if defined(__APPLE__)
+    CFURLRef url = CFBundleCopyExecutableURL(CFBundleGetMainBundle());
+    if (!url) return {};
+    UInt8 path[PATH_MAX]{};
+    const bool ok = CFURLGetFileSystemRepresentation(url, true, path, sizeof(path));
+    CFRelease(url);
+    return ok ? reinterpret_cast<char *>(path) : std::string{};
+#else
+    return {};
+#endif
+}
+
+void launchInstaller(const std::filesystem::path &packagePath,
+                     const std::filesystem::path &destination) {
+    const std::string executable = executablePath();
+    if (executable.empty()) throw std::runtime_error("Could not locate Neatelle's executable.");
+    const std::string pid = std::to_string(getpid());
+    std::vector<std::string> arguments{
+        executable, "--neatelle-install-update", packagePath.string(), destination.string(), pid
+    };
+    std::vector<char *> argv;
+    for (auto &argument : arguments) argv.push_back(argument.data());
+    argv.push_back(nullptr);
+    pid_t child = 0;
+    const int status = posix_spawn(&child, executable.c_str(), nullptr, nullptr, argv.data(), environ);
+    if (status != 0) throw std::runtime_error("Could not start the update installer.");
+}
+
+void installUpdatePackage(const std::filesystem::path &packagePath,
+                          const std::filesystem::path &destination,
+                          pid_t oldPID) {
+    const auto staging = makeStagingDirectory("Neatelle-install");
+    if (staging.empty()) throw std::runtime_error("Could not create a temporary update folder.");
+    const auto expanded = staging / "expanded";
+    const auto replacement = destination.parent_path() /
+        (".Neatelle-update-" + std::to_string(getpid()) + ".app");
+    const auto backup = destination.parent_path() /
+        (".Neatelle-previous-" + std::to_string(getpid()) + ".app");
+
+    if (!extractPackage(packagePath, expanded)) {
+        throw std::runtime_error("Could not unpack the Neatelle update.");
+    }
+
+    const auto extracted = extractedAppPath(expanded);
+    const std::string newVersion = bundleString(extracted, "CFBundleShortVersionString");
+    const std::string oldVersion = bundleString(destination, "CFBundleShortVersionString");
+    if (bundleString(extracted, "CFBundleIdentifier") != kBundleIdentifier ||
+        bundleString(destination, "CFBundleIdentifier") != kBundleIdentifier ||
+        newVersion.empty() || !isNewer(newVersion, oldVersion)) {
+        throw std::runtime_error("The downloaded package is not a newer Neatelle application.");
+    }
+
+    while (kill(oldPID, 0) == 0 || errno == EPERM) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    clearQuarantine(extracted);
+    if (!prepareReplacement(extracted, replacement)) {
+        throw std::runtime_error("Could not prepare the updated Neatelle application.");
+    }
+
+    std::filesystem::rename(destination, backup);
+    try {
+        std::filesystem::rename(replacement, destination);
+    } catch (...) {
+        std::filesystem::rename(backup, destination);
+        throw;
+    }
+
+    std::error_code error;
+    std::filesystem::remove_all(backup, error);
+    std::filesystem::remove_all(staging, error);
+    std::filesystem::remove_all(packagePath.parent_path(), error);
+
+    if (!launchInstalledApp(destination)) {
+        throw std::runtime_error("Neatelle was updated, but macOS could not reopen it.");
+    }
 }
 
 void checkForUpdatesWorker() {
@@ -250,22 +437,64 @@ void checkForUpdatesWorker() {
 
         const std::string installed = currentVersion();
         if (installed.empty()) throw std::runtime_error("Could not read Neatelle's installed version.");
-
         if (!isNewer(release->tag, installed)) {
             showMessage("Update Neatelle", "Neatelle is already up to date.");
-        } else {
-            openReleasePage(release->pageURL);
+            std::error_code error;
+            std::filesystem::remove_all(staging, error);
+            std::lock_guard lock(updaterMutex);
+            updaterRunning = false;
+            return;
+        }
+
+        if (release->packageURL.empty()) {
+            throw std::runtime_error("The latest Neatelle release does not include Neatelle-macOS.pkg.");
+        }
+
+        const auto packagePath = staging / kUpdatePackageName;
+        if (!runCommand({"/usr/bin/curl", "--fail", "--location", "--silent", "--show-error",
+                         "--proto", "=https", "--tlsv1.2",
+                         "--connect-timeout", "20", "--max-time", "300",
+                         "--output", packagePath.string(), release->packageURL})) {
+            throw std::runtime_error("Could not download the Neatelle update.");
+        }
+
+        const auto expanded = staging / "expanded";
+        if (!extractPackage(packagePath, expanded)) {
+            throw std::runtime_error("Could not unpack the Neatelle update.");
+        }
+
+        const auto extracted = extractedAppPath(expanded);
+        const std::string newVersion = bundleString(extracted, "CFBundleShortVersionString");
+        if (bundleString(extracted, "CFBundleIdentifier") != kBundleIdentifier ||
+            newVersion.empty() || !isNewer(newVersion, installed) ||
+            normalizedVersion(release->tag) != normalizedVersion(newVersion)) {
+            throw std::runtime_error("The downloaded package is not the expected newer Neatelle app.");
+        }
+
+        const auto destination = currentAppPath();
+        if (destination.empty() || access(destination.parent_path().c_str(), W_OK) != 0) {
+            clearQuarantine(packagePath);
+            (void)runCommand({"/usr/bin/open", packagePath.string()});
             showMessage(
                 "Update Neatelle",
-                "Neatelle " + release->tag + " is available. Opened the release page on GitHub.");
+                "Neatelle " + release->tag + " was downloaded. Complete the installer to finish updating.");
+            std::lock_guard lock(updaterMutex);
+            updaterRunning = false;
+            return;
         }
+
+        std::filesystem::remove_all(expanded);
+        launchInstaller(packagePath, destination);
+        if (kill(getpid(), SIGTERM) != 0) {
+            throw std::runtime_error("Could not quit Neatelle to finish installing the update.");
+        }
+        return;
     } catch (const std::exception &error) {
         showMessage("Update Neatelle", error.what());
-    }
-
-    if (!staging.empty()) {
-        std::error_code error;
-        std::filesystem::remove_all(staging, error);
+        if (!staging.empty()) {
+            std::error_code errorCode;
+            std::filesystem::remove_all(staging, errorCode);
+        }
     }
     std::lock_guard lock(updaterMutex);
     updaterRunning = false;
@@ -284,6 +513,33 @@ void checkForUpdates() {
         updaterRunning = true;
     }
     std::thread(checkForUpdatesWorker).detach();
+}
+
+bool runInstallerIfNeeded(int argc, char **arguments) {
+#if defined(__APPLE__) && (argc == 0 || arguments == nullptr)
+    int *processArgc = _NSGetArgc();
+    char ***processArgv = _NSGetArgv();
+    if (processArgc == nullptr || processArgv == nullptr) return false;
+    argc = *processArgc;
+    arguments = *processArgv;
+#endif
+    if (argc != 5 || arguments == nullptr ||
+        std::strcmp(arguments[1], "--neatelle-install-update") != 0) return false;
+
+    const long oldPID = std::strtol(arguments[4], nullptr, 10);
+    if (oldPID <= 0) std::exit(EXIT_FAILURE);
+    try {
+        installUpdatePackage(arguments[2], arguments[3], static_cast<pid_t>(oldPID));
+        std::exit(EXIT_SUCCESS);
+    } catch (const std::exception &error) {
+        showMessage("Update Neatelle", error.what());
+        std::exit(EXIT_FAILURE);
+    }
+    return false;
+}
+
+bool runInstallerIfNeeded() {
+    return runInstallerIfNeeded(0, nullptr);
 }
 
 } // namespace NeatelleCore

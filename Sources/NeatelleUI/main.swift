@@ -98,6 +98,7 @@ struct NeatelleApp: App {
         Self.registerBundledFonts()
         NeatelleCore.setLogCallback(neatelleCoreLog)
         NeatelleCore.setUpdateMessageCallback(neatelleUpdateMessage)
+        _ = NeatelleCore.runInstallerIfNeeded()
         NeatelleCore.initialize()
         Self.removeCustomICloudFolderIconIfNeeded()
         _preferences = State(initialValue: WritingPreferences.load())
