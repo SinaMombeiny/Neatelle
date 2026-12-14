@@ -60,9 +60,12 @@ const char *markdownSyntaxSpansJSON(const char *code, const char *language);
 const char *diagnosticsJSON();
 using UpdateMessageCallback = void (*)(const char *, const char *);
 void setUpdateMessageCallback(UpdateMessageCallback callback);
+using UpdatePromptCallback = bool (*)(const char *, const char *);
+void setUpdatePromptCallback(UpdatePromptCallback callback);
 using LogCallback = void (*)(int, const char *, const char *);
 void setLogCallback(LogCallback callback);
 void checkForUpdates();
+void checkForUpdatesOnLaunch();
 bool runInstallerIfNeeded();
 bool runInstallerIfNeeded(int argc, char **argv);
 

@@ -43,6 +43,7 @@ constexpr char kUpdatePackageName[] = "Neatelle-macOS.pkg";
 std::mutex updaterMutex;
 bool updaterRunning = false;
 std::atomic<UpdateMessageCallback> messageCallback{nullptr};
+std::atomic<UpdatePromptCallback> promptCallback{nullptr};
 
 #if defined(__APPLE__)
 struct CFReleaser {
@@ -296,6 +297,13 @@ void showMessage(const std::string &title, const std::string &message) {
     std::fprintf(stderr, "%s: %s\n", title.c_str(), message.c_str());
 }
 
+bool askUpdatePermission(const std::string &title, const std::string &message) {
+    if (const auto callback = promptCallback.load()) {
+        return callback(title.c_str(), message.c_str());
+    }
+    return false;
+}
+
 std::filesystem::path makeStagingDirectory(const std::string &prefix) {
     std::string pattern =
         (std::filesystem::temp_directory_path() / (prefix + "-XXXXXX")).string();
@@ -428,7 +436,7 @@ void installUpdatePackage(const std::filesystem::path &packagePath,
     }
 }
 
-void checkForUpdatesWorker() {
+void checkForUpdatesWorker(bool silent) {
     const auto staging = makeStagingDirectory("Neatelle-update");
     try {
         if (staging.empty()) throw std::runtime_error("Could not create a temporary update folder.");
@@ -438,7 +446,7 @@ void checkForUpdatesWorker() {
         const std::string installed = currentVersion();
         if (installed.empty()) throw std::runtime_error("Could not read Neatelle's installed version.");
         if (!isNewer(release->tag, installed)) {
-            showMessage("Update Neatelle", "Neatelle is already up to date.");
+            if (!silent) showMessage("Update Neatelle", "Neatelle is already up to date.");
             std::error_code error;
             std::filesystem::remove_all(staging, error);
             std::lock_guard lock(updaterMutex);
@@ -447,7 +455,17 @@ void checkForUpdatesWorker() {
         }
 
         if (release->packageURL.empty()) {
-            throw std::runtime_error("The latest Neatelle release does not include Neatelle-macOS.pkg.");
+            throw std::runtime_error("The latest Neatelle release does not include a macOS installer package.");
+        }
+
+        if (silent && !askUpdatePermission(
+                "Update Available",
+                "Neatelle " + release->tag + " is available. Would you like to update now?")) {
+            std::error_code error;
+            std::filesystem::remove_all(staging, error);
+            std::lock_guard lock(updaterMutex);
+            updaterRunning = false;
+            return;
         }
 
         const auto packagePath = staging / kUpdatePackageName;
@@ -490,7 +508,7 @@ void checkForUpdatesWorker() {
         }
         return;
     } catch (const std::exception &error) {
-        showMessage("Update Neatelle", error.what());
+        if (!silent) showMessage("Update Neatelle", error.what());
         if (!staging.empty()) {
             std::error_code errorCode;
             std::filesystem::remove_all(staging, errorCode);
@@ -506,13 +524,26 @@ void setUpdateMessageCallback(UpdateMessageCallback callback) {
     messageCallback.store(callback);
 }
 
+void setUpdatePromptCallback(UpdatePromptCallback callback) {
+    promptCallback.store(callback);
+}
+
 void checkForUpdates() {
     {
         std::lock_guard lock(updaterMutex);
         if (updaterRunning) return;
         updaterRunning = true;
     }
-    std::thread(checkForUpdatesWorker).detach();
+    std::thread(checkForUpdatesWorker, false).detach();
+}
+
+void checkForUpdatesOnLaunch() {
+    {
+        std::lock_guard lock(updaterMutex);
+        if (updaterRunning) return;
+        updaterRunning = true;
+    }
+    std::thread(checkForUpdatesWorker, true).detach();
 }
 
 bool runInstallerIfNeeded(int argc, char **arguments) {

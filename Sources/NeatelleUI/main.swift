@@ -98,8 +98,10 @@ struct NeatelleApp: App {
         Self.registerBundledFonts()
         NeatelleCore.setLogCallback(neatelleCoreLog)
         NeatelleCore.setUpdateMessageCallback(neatelleUpdateMessage)
+        NeatelleCore.setUpdatePromptCallback(neatelleUpdatePrompt)
         _ = NeatelleCore.runInstallerIfNeeded()
         NeatelleCore.initialize()
+        NeatelleCore.checkForUpdatesOnLaunch()
         Self.removeCustomICloudFolderIconIfNeeded()
         _preferences = State(initialValue: WritingPreferences.load())
         _noteFontSize = State(initialValue: NeatelleCore.noteFontSize())
@@ -1007,5 +1009,25 @@ private func neatelleUpdateMessage(_ title: UnsafePointer<CChar>?, _ message: Un
         DispatchQueue.main.sync {
             MainActor.assumeIsolated { presentAlert() }
         }
+    }
+}
+
+@_cdecl("NeatelleUpdatePrompt")
+private func neatelleUpdatePrompt(_ title: UnsafePointer<CChar>?, _ message: UnsafePointer<CChar>?) -> Bool {
+    let alertTitle = title.map(String.init(cString:)) ?? "Update Available"
+    let alertMessage = message.map(String.init(cString:)) ?? "A newer version of Neatelle is available."
+    let presentPrompt = { @MainActor () -> Bool in
+        let alert = NSAlert()
+        alert.messageText = alertTitle
+        alert.informativeText = alertMessage
+        alert.addButton(withTitle: "Update Now")
+        alert.addButton(withTitle: "Later")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+    if Thread.isMainThread {
+        return MainActor.assumeIsolated { presentPrompt() }
+    }
+    return DispatchQueue.main.sync {
+        MainActor.assumeIsolated { presentPrompt() }
     }
 }
