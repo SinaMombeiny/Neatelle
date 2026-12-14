@@ -63,8 +63,6 @@ void setUpdateMessageCallback(UpdateMessageCallback callback);
 using LogCallback = void (*)(int, const char *, const char *);
 void setLogCallback(LogCallback callback);
 void checkForUpdates();
-bool runInstallerIfNeeded();
-bool runInstallerIfNeeded(int argc, char **argv);
 
 }
 
