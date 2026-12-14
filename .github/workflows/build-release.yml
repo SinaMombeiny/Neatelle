@@ -160,7 +160,6 @@ jobs:
           NOTARIZATION_APPLE_ID: ${{ secrets.NOTARIZATION_APPLE_ID }}
           NOTARIZATION_PASSWORD: ${{ secrets.NOTARIZATION_PASSWORD }}
           NOTARIZATION_TEAM_ID: ${{ secrets.NOTARIZATION_TEAM_ID }}
-          NEATELLE_UPDATE_PRIVATE_KEY: ${{ secrets.NEATELLE_UPDATE_PRIVATE_KEY || secrets.SNOTE_UPDATE_PRIVATE_KEY }}
           VERSION: ${{ steps.release.outputs.version }}
         shell: bash
         run: |
@@ -309,32 +308,6 @@ jobs:
             echo "::warning::No signing secrets were provided. This PKG is unsigned and is not notarized; macOS may block installation until the user explicitly allows it."
           fi
 
-          ZIP_PATH="dist/Neatelle-macOS.zip"
-          SIGNATURE_PATH="dist/Neatelle-macOS.zip.sig"
-          SIGNATURE_BINARY="$RUNNER_TEMP/neatelle-update-signature.bin"
-          if [[ -n "${NEATELLE_UPDATE_PRIVATE_KEY:-}" ]]; then
-            PRIVATE_KEY_PATH="$RUNNER_TEMP/neatelle-update-private.pem"
-            printf '%s\n' "$NEATELLE_UPDATE_PRIVATE_KEY" > "$PRIVATE_KEY_PATH"
-            EXPECTED_PUBLIC_KEY="6V1bMwRYCZynKPPksgPvF7xuejCxC9bSTqiZR4RVzYY="
-            ACTUAL_PUBLIC_KEY="$(openssl pkey -in "$PRIVATE_KEY_PATH" -pubout -outform DER \
-              | tail -c 32 | base64 | tr -d '\n')"
-            if [[ "$ACTUAL_PUBLIC_KEY" != "$EXPECTED_PUBLIC_KEY" ]]; then
-              echo "::error::NEATELLE_UPDATE_PRIVATE_KEY does not match the public key embedded in Sources/NeatelleCore/NeatelleUpdater.cpp."
-              exit 1
-            fi
-
-            ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
-            openssl pkeyutl -sign -rawin -inkey "$PRIVATE_KEY_PATH" \
-              -in "$ZIP_PATH" -out "$SIGNATURE_BINARY"
-            base64 < "$SIGNATURE_BINARY" | tr -d '\n' > "$SIGNATURE_PATH"
-
-            rm -f "$PRIVATE_KEY_PATH" "$SIGNATURE_BINARY"
-            test -s "$ZIP_PATH"
-            test -s "$SIGNATURE_PATH"
-          else
-            echo "::warning::NEATELLE_UPDATE_PRIVATE_KEY is not configured; this release will not include signed auto-update assets."
-          fi
-
           test -s "$PKG_PATH"
 
       - name: Upload build artifact
@@ -353,20 +326,24 @@ jobs:
         run: |
           set -euo pipefail
           PKG_PATH="dist/Neatelle-macOS.pkg"
-          ASSETS=("$PKG_PATH")
-          if [[ -s "dist/Neatelle-macOS.zip" && -s "dist/Neatelle-macOS.zip.sig" ]]; then
-            ASSETS+=("dist/Neatelle-macOS.zip" "dist/Neatelle-macOS.zip.sig")
-          fi
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            for old_asset in Neatelle-macOS.zip Neatelle-macOS.zip.sig; do
+              if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+                --jq ".assets[].name" | grep -Fxq "$old_asset"; then
+                gh release delete-asset "$TAG" "$old_asset" \
+                  --repo "$GITHUB_REPOSITORY" \
+                  --yes
+              fi
+            done
             gh release upload "$TAG" \
               --repo "$GITHUB_REPOSITORY" \
               --clobber \
-              "${ASSETS[@]}"
+              "$PKG_PATH"
           else
             gh release create "$TAG" \
               --repo "$GITHUB_REPOSITORY" \
               --title "Neatelle $TAG" \
               --notes "Apple silicon (ARM64) Neatelle release." \
-              "${ASSETS[@]}"
+              "$PKG_PATH"
           fi
