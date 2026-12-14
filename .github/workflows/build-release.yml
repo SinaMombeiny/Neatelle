@@ -353,5 +353,9 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --title "Neatelle $TAG" \
               --notes "Apple silicon (ARM64) Neatelle release." \
+              --draft \
               "$PKG_PATH"
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft=false
           fi
