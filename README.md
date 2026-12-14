@@ -1,5 +1,6 @@
 # Neatelle
-<img width="2440" height="1536" alt="Neatelle" src="https://github.com/user-attachments/assets/08548ce6-f207-473f-9ee4-6ceffd2a6824" />
+<img width="2398" height="1508" alt="Neatelle" src="https://github.com/user-attachments/assets/c1a92064-76e3-4d42-bdc5-4bb01e3214e9" />
+
 
 
 
