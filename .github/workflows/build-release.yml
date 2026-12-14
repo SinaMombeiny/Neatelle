@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing release tag to rebuild in place (for example v1.1.6)
+        description: Existing release tag to rebuild in place (for example v0.3.0)
         required: false
         type: string
 
@@ -56,7 +56,7 @@ jobs:
               exit 1
             fi
           else
-            VERSION="1.0.${GITHUB_RUN_NUMBER}"
+            VERSION="0.3.${GITHUB_RUN_NUMBER}"
             TAG="v$VERSION"
           fi
 
@@ -168,12 +168,17 @@ jobs:
 
           APP_DIR="dist/Neatelle.app"
           CONTENTS="$APP_DIR/Contents"
-          BUNDLE_ID="com.sinamombeiny.snote"
+          BUNDLE_ID="com.sinamombeiny.neatelle"
           PKG_PATH="dist/Neatelle-macOS.pkg"
-          mkdir -p "$CONTENTS/MacOS" dist
+          SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+
+          rm -rf "$APP_DIR" "$PKG_PATH"
+          mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources/Fonts" dist
           cp "$NEATELLE_BINARY" "$CONTENTS/MacOS/Neatelle"
-          mkdir -p "$CONTENTS/Resources"
+          xcrun vtool -set-build-version macos 13.0 "$SDK_VERSION" -replace \
+            -output "$CONTENTS/MacOS/Neatelle" "$CONTENTS/MacOS/Neatelle"
           cp "Assets/Neatelle.icns" "$CONTENTS/Resources/Neatelle.icns"
+          cp "Assets/Fonts/"*.ttf "$CONTENTS/Resources/Fonts/"
 
           ARCHS="$(lipo -archs "$CONTENTS/MacOS/Neatelle")"
           if [[ "$ARCHS" != "arm64" ]]; then
@@ -186,12 +191,14 @@ jobs:
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
+              <key>ATSApplicationFontsPath</key>
+              <string>Fonts</string>
               <key>CFBundleName</key>
               <string>Neatelle</string>
               <key>CFBundleDisplayName</key>
               <string>Neatelle</string>
               <key>CFBundleIdentifier</key>
-              <string>com.sinamombeiny.snote</string>
+              <string>com.sinamombeiny.neatelle</string>
               <key>CFBundleIconFile</key>
               <string>Neatelle.icns</string>
               <key>CFBundleExecutable</key>
@@ -201,7 +208,7 @@ jobs:
               <key>CFBundleShortVersionString</key>
               <string>VERSION_PLACEHOLDER</string>
               <key>CFBundleVersion</key>
-              <string>VERSION_PLACEHOLDER</string>
+              <string>1</string>
               <key>LSMinimumSystemVersion</key>
               <string>13.0</string>
               <key>LSApplicationCategoryType</key>
@@ -213,7 +220,6 @@ jobs:
           PLIST
 
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$CONTENTS/Info.plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$CONTENTS/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$CONTENTS/Info.plist" >/dev/null
 
           SIGNING_CONFIGURED=false
@@ -325,8 +331,6 @@ jobs:
             rm -f "$PRIVATE_KEY_PATH" "$SIGNATURE_BINARY"
             test -s "$ZIP_PATH"
             test -s "$SIGNATURE_PATH"
-            test -s "$LEGACY_ZIP_PATH"
-            test -s "$LEGACY_SIGNATURE_PATH"
           else
             echo "::warning::NEATELLE_UPDATE_PRIVATE_KEY is not configured; this release will not include signed auto-update assets."
           fi
@@ -355,14 +359,6 @@ jobs:
           fi
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            for old_asset in Neatelle-macOS.dmg Neatelle-macOS.zip Neatelle-macOS.zip.sig SNote-macOS.dmg SNote-macOS.zip SNote-macOS.zip.sig; do
-              if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-                --jq ".assets[].name" | grep -Fxq "$old_asset"; then
-                gh release delete-asset "$TAG" "$old_asset" \
-                  --repo "$GITHUB_REPOSITORY" \
-                  --yes
-              fi
-            done
             gh release upload "$TAG" \
               --repo "$GITHUB_REPOSITORY" \
               --clobber \

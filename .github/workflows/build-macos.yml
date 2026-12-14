@@ -28,6 +28,7 @@ jobs:
           CI: "true"
         run: |
           set -euo pipefail
+          chmod +x Scripts/package-app.sh
           Scripts/package-app.sh release
           ditto -c -k --sequesterRsrc --keepParent \
             "dist/Neatelle.app" \
