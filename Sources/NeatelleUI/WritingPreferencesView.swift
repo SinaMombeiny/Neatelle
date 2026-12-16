@@ -1,4 +1,5 @@
 import AppKit
+import CxxStdlib
 import NeatelleCore
 import SwiftUI
 
@@ -15,24 +16,21 @@ struct WritingPreferences: Equatable {
         fontFamily: "STIX Two Text",
         fontSize: 24,
         lineSpacing: 6,
-        paragraphSpacing: 8,
+        paragraphSpacing: 3,
         editorMaxWidth: 760,
         textAlignment: "left",
         appearance: "system"
     )
 
     static func load() -> WritingPreferences {
-        let family = NeatelleCore.fontFamily().map(String.init(cString:)) ?? defaults.fontFamily
-        let alignment = NeatelleCore.textAlignment().map(String.init(cString:)) ?? defaults.textAlignment
-        let appearance = NeatelleCore.appearance().map(String.init(cString:)) ?? defaults.appearance
-        return WritingPreferences(
-            fontFamily: family,
+        WritingPreferences(
+            fontFamily: String(NeatelleCore.fontFamilyString()),
             fontSize: NeatelleCore.fontSize(),
             lineSpacing: NeatelleCore.lineSpacing(),
             paragraphSpacing: NeatelleCore.paragraphSpacing(),
             editorMaxWidth: NeatelleCore.editorMaxWidth(),
-            textAlignment: alignment,
-            appearance: appearance
+            textAlignment: String(NeatelleCore.textAlignmentString()),
+            appearance: String(NeatelleCore.appearanceString())
         )
     }
 
@@ -45,13 +43,13 @@ struct WritingPreferences: Equatable {
     }
 
     func persist() {
-        NeatelleCore.setFontFamily(fontFamily)
+        NeatelleCore.setFontFamily(std.string(fontFamily))
         NeatelleCore.setFontSize(fontSize)
         NeatelleCore.setLineSpacing(lineSpacing)
         NeatelleCore.setParagraphSpacing(paragraphSpacing)
         NeatelleCore.setEditorMaxWidth(editorMaxWidth)
-        NeatelleCore.setTextAlignment(textAlignment)
-        NeatelleCore.setAppearance(appearance)
+        NeatelleCore.setTextAlignment(std.string(textAlignment))
+        NeatelleCore.setAppearance(std.string(appearance))
     }
 }
 
@@ -209,7 +207,7 @@ struct WritingPreferencesView: View {
         .onAppear {
             lastRecordedPreferences = preferences
         }
-        .onChange(of: preferences) { newValue in
+        .onChange(of: preferences) { _, newValue in
             newValue.persist()
             guard !isApplyingUndo else {
                 lastRecordedPreferences = newValue

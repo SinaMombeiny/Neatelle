@@ -1,6 +1,8 @@
 import AppKit
+import CxxStdlib
 import Foundation
 import NeatelleCore
+import Observation
 import os
 
 enum NeatelleLogLevel: String, CaseIterable, Sendable {
@@ -18,7 +20,7 @@ struct NeatelleLogEntry: Identifiable, Sendable {
     let message: String
 }
 
-struct NeatelleProcessMetrics: Decodable, Sendable, Equatable {
+struct NeatelleProcessMetrics: Sendable, Equatable {
     var footprintMB: Double = 0
     var residentMB: Double = 0
     var appHeapMB: Double = 0
@@ -40,22 +42,38 @@ struct NeatelleProcessMetrics: Decodable, Sendable, Equatable {
 
     var memoryMB: Double { footprintMB }
 
-    private enum CodingKeys: String, CodingKey {
-        case footprintMB, residentMB, appHeapMB, internalMB, externalMB, compressedMB, reusableMB
-        case totalCPU, threadCount, hotThreadSummary
-        case notesCount, deletedNotesCount, pinnedCount
-        case activeNoteBytes, totalNotesBytes, trashBytes, autosavePending
+    init() {}
+
+    init(snapshot: NeatelleCore.DiagnosticsSnapshot) {
+        self.footprintMB = snapshot.footprintMB
+        self.residentMB = snapshot.residentMB
+        self.appHeapMB = snapshot.appHeapMB
+        self.internalMB = snapshot.internalMB
+        self.externalMB = snapshot.externalMB
+        self.compressedMB = snapshot.compressedMB
+        self.reusableMB = snapshot.reusableMB
+        self.totalCPU = snapshot.totalCPU
+        self.threadCount = Int(snapshot.threadCount)
+        self.hotThreadSummary = String(snapshot.hotThreadSummary)
+        self.notesCount = Int(snapshot.notesCount)
+        self.deletedNotesCount = Int(snapshot.deletedNotesCount)
+        self.pinnedCount = Int(snapshot.pinnedCount)
+        self.activeNoteBytes = Int(snapshot.activeNoteBytes)
+        self.totalNotesBytes = Int(snapshot.totalNotesBytes)
+        self.trashBytes = Int(snapshot.trashBytes)
+        self.autosavePending = snapshot.autosavePending
     }
 }
 
 @MainActor
-final class NeatelleLogger: ObservableObject {
+@Observable
+final class NeatelleLogger {
     static let shared = NeatelleLogger()
 
-    @Published private(set) var entries: [NeatelleLogEntry] = []
-    @Published private(set) var metrics = NeatelleProcessMetrics()
+    private(set) var entries: [NeatelleLogEntry] = []
+    private(set) var metrics = NeatelleProcessMetrics()
 
-    var logFileURL: URL { Self.logFileURL }
+    @ObservationIgnored var logFileURL: URL { Self.logFileURL }
 
     nonisolated static let logFileURL: URL = {
         let logsDir = FileManager.default.homeDirectoryForCurrentUser
@@ -65,8 +83,7 @@ final class NeatelleLogger: ObservableObject {
     }()
 
     private nonisolated static let osLogger = Logger(subsystem: "com.sinamombeiny.neatelle", category: "Neatelle")
-    private nonisolated static let diagnosticsDecoder = JSONDecoder()
-    private nonisolated static let maxInMemoryEntries = 200
+    private nonisolated static let maxInMemoryEntries = 120
     private nonisolated static let maxLogFileBytes: UInt64 = 128 * 1024
     private nonisolated static let trimmedLogFileBytes: Int = 64 * 1024
     private nonisolated static let fileQueue = DispatchQueue(label: "com.sinamombeiny.neatelle.logger.file", qos: .utility)
@@ -75,8 +92,10 @@ final class NeatelleLogger: ObservableObject {
     nonisolated(unsafe) private static var pendingEntries: [NeatelleLogEntry] = []
     nonisolated(unsafe) private static var flushScheduled = false
 
+    #if DEBUG
     private nonisolated static let rateLock = NSLock()
     nonisolated(unsafe) private static var rateCounters: [String: (count: Int, windowStart: CFAbsoluteTime, lastWarned: CFAbsoluteTime)] = [:]
+    #endif
     nonisolated(unsafe) private static var exceptionHandlerInstalled = false
 
     private nonisolated static let timestampFormatter: DateFormatter = {
@@ -85,8 +104,9 @@ final class NeatelleLogger: ObservableObject {
         return formatter
     }()
 
-    private var monitorTimer: Timer?
-    private var lastHighCPULogTime: CFAbsoluteTime = 0
+    @ObservationIgnored private var monitorTimer: Timer?
+    @ObservationIgnored private var lastHighCPULogTime: CFAbsoluteTime = 0
+    @ObservationIgnored private var lastLoggedFootprintMB: Double? = nil
 
     private init() {}
 
@@ -112,18 +132,34 @@ final class NeatelleLogger: ObservableObject {
     }
 
     func sampleProcessMetrics() {
-        var sampled = NeatelleProcessMetrics()
-        if let pointer = NeatelleCore.diagnosticsJSON(),
-           let data = String(cString: pointer).data(using: .utf8),
-           let decoded = try? Self.diagnosticsDecoder.decode(NeatelleProcessMetrics.self, from: data) {
-            sampled = decoded
-        }
+        var sampled = NeatelleProcessMetrics(snapshot: NeatelleCore.diagnostics())
         if let attrs = try? FileManager.default.attributesOfItem(atPath: Self.logFileURL.path),
            let size = attrs[.size] as? UInt64 {
             sampled.logFileBytes = size
         }
         if sampled != metrics {
             metrics = sampled
+        }
+        if let previousFootprint = lastLoggedFootprintMB {
+            let delta = sampled.footprintMB - previousFootprint
+            if abs(delta) >= 2.0 {
+                lastLoggedFootprintMB = sampled.footprintMB
+                let vmMB = max(0, sampled.internalMB - sampled.appHeapMB)
+                log(.info, category: "Memory",
+                    String(format: "Footprint %.1f MB (%+.1f MB) | Heap %.1f MB | SwiftUI/AppKit VM %.1f MB | Mapped %.1f MB",
+                           sampled.footprintMB, delta, sampled.appHeapMB, vmMB, sampled.externalMB))
+            } else {
+                let vmMB = max(0, sampled.internalMB - sampled.appHeapMB)
+                log(.debug, category: "Memory",
+                    String(format: "Poll: Footprint %.1f MB | Heap %.1f MB | VM %.1f MB | CPU %.1f%%",
+                           sampled.footprintMB, sampled.appHeapMB, vmMB, sampled.totalCPU))
+            }
+        } else {
+            lastLoggedFootprintMB = sampled.footprintMB
+            let vmMB = max(0, sampled.internalMB - sampled.appHeapMB)
+            log(.info, category: "Memory",
+                String(format: "Footprint %.1f MB | Heap %.1f MB | SwiftUI/AppKit VM %.1f MB | Mapped %.1f MB",
+                       sampled.footprintMB, sampled.appHeapMB, vmMB, sampled.externalMB))
         }
         if sampled.totalCPU >= 60.0 {
             let now = CFAbsoluteTimeGetCurrent()
@@ -162,7 +198,7 @@ final class NeatelleLogger: ObservableObject {
             Self.environmentSummary(),
             String(format: "CPU: %.1f%% | Threads: %d (%@)",
                    metrics.totalCPU, metrics.threadCount, metrics.hotThreadSummary),
-            String(format: "Memory: App Heap %.1f MB | Footprint %.1f MB | Resident %.1f MB | Anonymous VM %.1f MB | External/GPU %.1f MB | Compressed %.1f MB | Reusable %.1f MB",
+            String(format: "Memory: App Heap %.1f MB | Footprint %.1f MB | Resident %.1f MB | SwiftUI/AppKit VM %.1f MB | Mapped/Shared %.1f MB | Compressed %.1f MB | Reusable %.1f MB",
                    metrics.appHeapMB, metrics.footprintMB, metrics.residentMB, metrics.internalMB,
                    metrics.externalMB, metrics.compressedMB, metrics.reusableMB),
             "Storage: Notes \(metrics.notesCount) (\(metrics.totalNotesBytes) B) | Trash \(metrics.deletedNotesCount) (\(metrics.trashBytes) B) | Active \(metrics.activeNoteBytes) B | Pinned \(metrics.pinnedCount) | Log \(metrics.logFileBytes) B",
@@ -205,6 +241,7 @@ final class NeatelleLogger: ObservableObject {
     }
 
     nonisolated static func trackRate(_ key: String, category: String = "Performance", threshold: Int = 30) {
+        #if DEBUG
         let now = CFAbsoluteTimeGetCurrent()
         var hotCount: Int?
         rateLock.lock()
@@ -225,6 +262,7 @@ final class NeatelleLogger: ObservableObject {
         if let hotCount {
             log(.warning, category: category, "Hot loop detected: '\(key)' called \(hotCount)+ times in 1s")
         }
+        #endif
     }
 
     nonisolated static func flushSync() {

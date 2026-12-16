@@ -1,0 +1,24 @@
+{
+     "configurations": [
+          {
+               "type": "swift",
+               "request": "launch",
+               "args": [],
+               "cwd": "${workspaceFolder:Neatelle}",
+               "name": "Debug Neatelle",
+               "target": "Neatelle",
+               "configuration": "debug",
+               "preLaunchTask": "swift: Build Debug Neatelle"
+          },
+          {
+               "type": "swift",
+               "request": "launch",
+               "args": [],
+               "cwd": "${workspaceFolder:Neatelle}",
+               "name": "Release Neatelle",
+               "target": "Neatelle",
+               "configuration": "release",
+               "preLaunchTask": "swift: Build Release Neatelle"
+          }
+     ]
+}

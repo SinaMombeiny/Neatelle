@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 struct NeatelleLogsView: View {
-    @ObservedObject private var logger = NeatelleLogger.shared
+    private var logger = NeatelleLogger.shared
     @Environment(\.colorScheme) private var colorScheme
     @State private var searchText = ""
     @State private var selectedLevel: LevelFilter = .all
@@ -123,8 +123,8 @@ struct NeatelleLogsView: View {
                     .foregroundStyle(.secondary)
                 HStack(spacing: 14) {
                     inspectorStat("App Heap (malloc)", String(format: "%.1f MB", logger.metrics.appHeapMB))
-                    inspectorStat("Frameworks / VM", String(format: "%.1f MB", max(0, logger.metrics.internalMB - logger.metrics.appHeapMB)))
-                    inspectorStat("External (Shared/GPU)", String(format: "%.1f MB", logger.metrics.externalMB))
+                    inspectorStat("SwiftUI / AppKit VM", String(format: "%.1f MB", max(0, logger.metrics.internalMB - logger.metrics.appHeapMB)))
+                    inspectorStat("Mapped / Shared", String(format: "%.1f MB", logger.metrics.externalMB))
                     inspectorStat("Compressed", String(format: "%.1f MB", logger.metrics.compressedMB))
                     inspectorStat("Reusable", String(format: "%.1f MB", logger.metrics.reusableMB))
                 }
@@ -214,7 +214,7 @@ struct NeatelleLogsView: View {
                 }
                 .padding(12)
             }
-            .onChange(of: filteredEntries.last?.id) { lastID in
+            .onChange(of: filteredEntries.last?.id) { _, lastID in
                 if autoScroll, let lastID {
                     proxy.scrollTo(lastID, anchor: .bottom)
                 }

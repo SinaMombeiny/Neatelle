@@ -17,14 +17,14 @@ private let macOSSDKVersion: String = {
     process.waitUntilExit()
     let version = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    return version.isEmpty ? "13.0" : version
+    return version.isEmpty ? "14.0" : version
 }()
 
 private let macOSBuildVersionLinkerSettings: [LinkerSetting] = [
     .unsafeFlags([
         "-Xlinker", "-platform_version",
         "-Xlinker", "macos",
-        "-Xlinker", "13.0",
+        "-Xlinker", "14.0",
         "-Xlinker", macOSSDKVersion
     ])
 ]
@@ -32,7 +32,7 @@ private let macOSBuildVersionLinkerSettings: [LinkerSetting] = [
 let package = Package(
     name: "Neatelle",
     platforms: [
-        .macOS(.v13)
+        .macOS(.v14)
     ],
     targets: [
         .target(
@@ -42,9 +42,6 @@ let package = Package(
             cxxSettings: [
                 .headerSearchPath("include"),
                 .unsafeFlags(["-std=c++23"])
-            ],
-            linkerSettings: [
-                .linkedFramework("CoreFoundation")
             ]
         ),
         .executableTarget(

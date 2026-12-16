@@ -1,23 +1,26 @@
 import SwiftUI
 import AppKit
 import CoreText
+import CxxStdlib
 import Foundation
 import NeatelleCore
+import Observation
 
 @MainActor
-final class AppUndoController: ObservableObject {
+@Observable
+final class AppUndoController {
     let undoManager: UndoManager = {
         let manager = UndoManager()
-        manager.levelsOfUndo = 40
+        manager.levelsOfUndo = 20
         return manager
     }()
 
-    @Published private(set) var canUndo = false
-    @Published private(set) var canRedo = false
-    @Published private(set) var undoActionName = ""
-    @Published private(set) var redoActionName = ""
+    private(set) var canUndo = false
+    private(set) var canRedo = false
+    private(set) var undoActionName = ""
+    private(set) var redoActionName = ""
 
-    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+    @ObservationIgnored nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
     private var isSyncing = false
 
@@ -88,8 +91,8 @@ struct NeatelleApp: App {
     @State private var preferences: WritingPreferences
     @State private var noteFontSize: Double
     @State private var showsNotes = false
-    @StateObject private var undoController = AppUndoController()
-    @StateObject private var commandRelay = EditorCommandRelay()
+    @State private var undoController = AppUndoController()
+    @State private var commandRelay = EditorCommandRelay()
 
     init() {
         UserDefaults.standard.register(defaults: [
@@ -135,7 +138,7 @@ struct NeatelleApp: App {
             .onAppear {
                 applyAppAppearance(preferences.appearance)
             }
-            .onChange(of: preferences.appearance) { newValue in
+            .onChange(of: preferences.appearance) { _, newValue in
                 applyAppAppearance(newValue)
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
@@ -267,7 +270,7 @@ struct NeatelleApp: App {
                 .onAppear {
                     applyAppAppearance(preferences.appearance)
                 }
-                .onChange(of: preferences.appearance) { newValue in
+                .onChange(of: preferences.appearance) { _, newValue in
                     applyAppAppearance(newValue)
                 }
         }
@@ -375,34 +378,33 @@ private struct AboutNeatelleView: View {
         .frame(width: 310)
         .background {
             if #available(macOS 26.0, *) {
-                AboutGlassBackground()
+                Color.clear
+                    .glassEffect(.regular, in: .rect(cornerRadius: 16))
                     .ignoresSafeArea()
             } else {
-                Rectangle()
-                    .fill(.ultraThinMaterial)
+                (colorScheme == .dark ? Color(white: 0.10) : Color(white: 0.96))
                     .ignoresSafeArea()
             }
         }
     }
 }
 
-@available(macOS 26.0, *)
-private struct AboutGlassBackground: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSGlassEffectView {
-        let glass = NSGlassEffectView()
-        glass.cornerRadius = 16
-        return glass
-    }
-
-    func updateNSView(_ nsView: NSGlassEffectView, context: Context) {}
-}
-
 private struct TahoeWindowChrome: NSViewRepresentable {
     let isFullScreen: Bool
 
+    private static let frameDefaultsKey = "NeatelleMainWindowFrame"
+    private static let defaultSize = NSSize(width: 1120, height: 740)
+    private static let minSize = NSSize(width: 700, height: 480)
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
-        DispatchQueue.main.async { Self.apply(to: view.window, isFullScreen: isFullScreen) }
+        DispatchQueue.main.async {
+            Self.configure(window: view.window, isFullScreen: isFullScreen, coordinator: context.coordinator)
+        }
         return view
     }
 
@@ -410,13 +412,14 @@ private struct TahoeWindowChrome: NSViewRepresentable {
         if let window = nsView.window {
             let needsToolbar = !isFullScreen && window.toolbar == nil
             let needsNoToolbar = isFullScreen && window.toolbar != nil
-            if needsToolbar || needsNoToolbar || !window.styleMask.contains(.fullSizeContentView) {
-                Self.apply(to: window, isFullScreen: isFullScreen)
+            let needsRestore = context.coordinator.configuredWindowID != ObjectIdentifier(window)
+            if needsRestore || needsToolbar || needsNoToolbar || !window.styleMask.contains(.fullSizeContentView) {
+                Self.configure(window: window, isFullScreen: isFullScreen, coordinator: context.coordinator)
             }
         }
     }
 
-    private static func apply(to window: NSWindow?, isFullScreen: Bool) {
+    private static func configure(window: NSWindow?, isFullScreen: Bool, coordinator: Coordinator) {
         guard let window else { return }
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -435,12 +438,75 @@ private struct TahoeWindowChrome: NSViewRepresentable {
         window.isOpaque = true
         window.isMovableByWindowBackground = true
         window.styleMask.insert(.fullSizeContentView)
-        let frameKey = "NeatelleMainWindow"
-        if UserDefaults.standard.string(forKey: "NSWindow Frame \(frameKey)") == nil {
-            window.setContentSize(NSSize(width: 1120, height: 740))
-            window.center()
+        window.contentMinSize = minSize
+
+        let windowID = ObjectIdentifier(window)
+        if coordinator.configuredWindowID != windowID {
+            coordinator.configuredWindowID = windowID
+            coordinator.attach(to: window)
+            restoreFrame(for: window)
         }
-        window.setFrameAutosaveName(frameKey)
+    }
+
+    private static func restoreFrame(for window: NSWindow) {
+        guard !window.styleMask.contains(.fullScreen) else { return }
+        if let raw = UserDefaults.standard.string(forKey: frameDefaultsKey) {
+            var rect = NSRectFromString(raw)
+            if rect.width >= minSize.width, rect.height >= minSize.height {
+                if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+                    rect.size.width = min(rect.width, visible.width)
+                    rect.size.height = min(rect.height, visible.height)
+                    rect.origin.x = min(max(rect.origin.x, visible.minX), visible.maxX - rect.width)
+                    rect.origin.y = min(max(rect.origin.y, visible.minY), visible.maxY - rect.height)
+                }
+                window.setFrame(rect, display: true)
+                return
+            }
+        }
+        window.setContentSize(defaultSize)
+        window.center()
+    }
+
+    @MainActor
+    final class Coordinator {
+        var configuredWindowID: ObjectIdentifier?
+        nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+
+        func attach(to window: NSWindow) {
+            removeObservers()
+            let center = NotificationCenter.default
+            let names: [Notification.Name] = [
+                NSWindow.didResizeNotification,
+                NSWindow.didMoveNotification,
+                NSWindow.willCloseNotification
+            ]
+            for name in names {
+                let token = center.addObserver(forName: name, object: window, queue: .main) { [weak window] _ in
+                    MainActor.assumeIsolated {
+                        guard let window,
+                              !window.styleMask.contains(.fullScreen) else { return }
+                        let frame = window.frame
+                        guard frame.width >= TahoeWindowChrome.minSize.width,
+                              frame.height >= TahoeWindowChrome.minSize.height else { return }
+                        UserDefaults.standard.set(NSStringFromRect(frame), forKey: TahoeWindowChrome.frameDefaultsKey)
+                    }
+                }
+                observers.append(token)
+            }
+        }
+
+        private func removeObservers() {
+            for token in observers {
+                NotificationCenter.default.removeObserver(token)
+            }
+            observers.removeAll()
+        }
+
+        deinit {
+            for token in observers {
+                NotificationCenter.default.removeObserver(token)
+            }
+        }
     }
 }
 
@@ -459,8 +525,8 @@ struct ContentView: View {
     @Binding var preferences: WritingPreferences
     @Binding var noteFontSize: Double
     @Binding var showsNotes: Bool
-    @ObservedObject var undoController: AppUndoController
-    @ObservedObject var commandRelay: EditorCommandRelay
+    var undoController: AppUndoController
+    var commandRelay: EditorCommandRelay
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -548,11 +614,11 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
             isFullScreen = false
         }
-        .onChange(of: documentText) { newValue in
-            NeatelleCore.setBody(newValue)
+        .onChange(of: documentText) { _, newValue in
+            NeatelleCore.setBody(std.string(newValue))
             scheduleNotesRefresh()
         }
-        .onChange(of: preferences) { newValue in
+        .onChange(of: preferences) { _, newValue in
             newValue.persist()
         }
         .onDisappear {
@@ -570,33 +636,15 @@ struct ContentView: View {
     }
 
     private func loadCurrentNote() {
-        if let body = NeatelleCore.body() {
-            documentText = String(cString: body)
-        }
-        if let identifier = NeatelleCore.activeNoteId() {
-            activeNote = String(cString: identifier)
-        }
+        documentText = String(NeatelleCore.bodyString())
+        activeNote = String(NeatelleCore.activeNoteIdString())
         noteFontSize = NeatelleCore.noteFontSize()
         refreshNotes()
     }
 
-    private static let notesDecoder = JSONDecoder()
-
     private func refreshNotes() {
-        if let encoded = NeatelleCore.notesJSON() {
-            let json = String(cString: encoded)
-            if let data = json.data(using: .utf8),
-               let loaded = try? Self.notesDecoder.decode([NoteSummary].self, from: data) {
-                notes = loaded
-            }
-        }
-        if let encodedTrash = NeatelleCore.deletedNotesJSON() {
-            let json = String(cString: encodedTrash)
-            if let data = json.data(using: .utf8),
-               let loadedTrash = try? Self.notesDecoder.decode([DeletedNoteSummary].self, from: data) {
-                deletedNotes = loadedTrash
-            }
-        }
+        notes = NeatelleCore.notesList().map(NoteSummary.init(cpp:))
+        deletedNotes = NeatelleCore.deletedNotesList().map(DeletedNoteSummary.init(cpp:))
     }
 
     private func scheduleNotesRefresh() {
@@ -610,13 +658,13 @@ struct ContentView: View {
 
     private func createNote() {
         let previousActive = activeNote
-        guard let identifier = NeatelleCore.createNote() else { return }
-        let createdIdentifier = String(cString: identifier)
+        let createdIdentifier = String(NeatelleCore.createNoteString())
         guard !createdIdentifier.isEmpty else { return }
         activeNote = createdIdentifier
         documentText = ""
         noteFontSize = 0
         refreshNotes()
+        NeatelleLogger.log(.info, category: "Notes", "Created note \(createdIdentifier)")
         registerCreateNoteUndo(createdId: createdIdentifier, previousActiveId: previousActive)
     }
 
@@ -627,9 +675,9 @@ struct ContentView: View {
             MainActor.assumeIsolated {
                 let bodySnapshot = (createdId == activeNote ? documentText : readBody(for: createdId)) ?? ""
                 let wasPinned = notes.first(where: { $0.id == createdId })?.pinned ?? false
-                guard NeatelleCore.deleteNote(createdId) else { return }
+                guard NeatelleCore.deleteNote(std.string(createdId)) else { return }
                 if !previousActiveId.isEmpty {
-                    _ = NeatelleCore.selectNote(previousActiveId)
+                    _ = NeatelleCore.selectNote(std.string(previousActiveId))
                 }
                 loadCurrentNote()
                 registerRestoreNoteUndo(body: bodySnapshot, pinned: wasPinned, previousActiveId: previousActiveId)
@@ -642,12 +690,11 @@ struct ContentView: View {
         manager.setActionName("Delete Note")
         manager.registerUndo(withTarget: manager) { _ in
             MainActor.assumeIsolated {
-                guard let identifier = NeatelleCore.createNote() else { return }
-                let restoredId = String(cString: identifier)
+                let restoredId = String(NeatelleCore.createNoteString())
                 guard !restoredId.isEmpty else { return }
-                NeatelleCore.setBody(body)
+                NeatelleCore.setBody(std.string(body))
                 if pinned {
-                    _ = NeatelleCore.setNotePinned(restoredId, true)
+                    _ = NeatelleCore.setNotePinned(std.string(restoredId), true)
                 }
                 activeNote = restoredId
                 documentText = body
@@ -660,10 +707,10 @@ struct ContentView: View {
     private func readBody(for identifier: String) -> String? {
         let previous = activeNote
         guard identifier != previous else { return documentText }
-        guard NeatelleCore.selectNote(identifier) else { return nil }
-        let captured = NeatelleCore.body().map(String.init(cString:))
+        guard NeatelleCore.selectNote(std.string(identifier)) else { return nil }
+        let captured = String(NeatelleCore.bodyString())
         if !previous.isEmpty {
-            _ = NeatelleCore.selectNote(previous)
+            _ = NeatelleCore.selectNote(std.string(previous))
         }
         return captured
     }
@@ -671,17 +718,16 @@ struct ContentView: View {
     private func selectNote(_ identifier: String) {
         selectedDeletedNoteId = nil
         deletedNotePreviewText = ""
-        guard NeatelleCore.selectNote(identifier) else { return }
+        guard NeatelleCore.selectNote(std.string(identifier)) else { return }
         activeNote = identifier
-        if let body = NeatelleCore.body() {
-            documentText = String(cString: body)
-        }
+        documentText = String(NeatelleCore.bodyString())
         noteFontSize = NeatelleCore.noteFontSize()
         refreshNotes()
+        NeatelleLogger.log(.info, category: "Notes", "Selected note \(identifier) (\(documentText.utf8.count) B)")
     }
 
     private func toggleNotePin(_ identifier: String, pinned: Bool) {
-        guard NeatelleCore.setNotePinned(identifier, pinned) else { return }
+        guard NeatelleCore.setNotePinned(std.string(identifier), pinned) else { return }
         refreshNotes()
         let manager = undoController.undoManager
         manager.setActionName(pinned ? "Pin Note" : "Unpin Note")
@@ -693,23 +739,24 @@ struct ContentView: View {
     }
 
     private func renameNote(_ identifier: String, _ newTitle: String) {
-        guard NeatelleCore.renameNote(identifier, newTitle) else { return }
-        if identifier == activeNote, let body = NeatelleCore.body() {
-            documentText = String(cString: body)
+        guard NeatelleCore.renameNote(std.string(identifier), std.string(newTitle)) else { return }
+        if identifier == activeNote {
+            documentText = String(NeatelleCore.bodyString())
         }
         refreshNotes()
     }
 
     private func deleteNote(_ identifier: String) {
         let wasPinned = notes.first(where: { $0.id == identifier })?.pinned ?? false
-        guard NeatelleCore.deleteNote(identifier) else { return }
+        guard NeatelleCore.deleteNote(std.string(identifier)) else { return }
+        NeatelleLogger.log(.info, category: "Notes", "Moved note \(identifier) to Trash")
         loadCurrentNote()
         let manager = undoController.undoManager
         manager.setActionName("Delete Note")
         manager.registerUndo(withTarget: manager) { _ in
             MainActor.assumeIsolated {
-                guard NeatelleCore.restoreNote(identifier) else { return }
-                if wasPinned { _ = NeatelleCore.setNotePinned(identifier, true) }
+                guard NeatelleCore.restoreNote(std.string(identifier)) else { return }
+                if wasPinned { _ = NeatelleCore.setNotePinned(std.string(identifier), true) }
                 loadCurrentNote()
             }
         }
@@ -722,11 +769,7 @@ struct ContentView: View {
             return
         }
         selectedDeletedNoteId = identifier
-        if let body = NeatelleCore.deletedNoteBody(identifier) {
-            deletedNotePreviewText = String(cString: body)
-        } else {
-            deletedNotePreviewText = ""
-        }
+        deletedNotePreviewText = String(NeatelleCore.deletedNoteBodyString(std.string(identifier)))
     }
 
     private var recentlyDeletedPlaceholderView: some View {
@@ -775,29 +818,7 @@ struct ContentView: View {
                     .padding(.bottom, 24)
             }
 
-            HStack(spacing: 10) {
-                Spacer()
-                RecentlyDeletedGlassButton(
-                    title: "Delete Forever",
-                    isDestructive: true,
-                    colorScheme: colorScheme
-                ) {
-                    if let summary {
-                        deletedNoteToPermanentlyDelete = summary
-                    } else {
-                        permanentlyDeleteNote(identifier)
-                    }
-                }
-
-                RecentlyDeletedGlassButton(
-                    title: "Recover",
-                    isDestructive: false,
-                    colorScheme: colorScheme
-                ) {
-                    restoreNote(identifier)
-                    showingRecentlyDeleted = false
-                }
-            }
+            recentlyDeletedActionBar(for: identifier, summary: summary)
             .padding(.horizontal, 48)
             .padding(.top, 12)
             .padding(.bottom, 28)
@@ -824,7 +845,7 @@ struct ContentView: View {
             selectedDeletedNoteId = nil
             deletedNotePreviewText = ""
         }
-        guard NeatelleCore.restoreNote(identifier) else { return }
+        guard NeatelleCore.restoreNote(std.string(identifier)) else { return }
         loadCurrentNote()
     }
 
@@ -833,7 +854,7 @@ struct ContentView: View {
             selectedDeletedNoteId = nil
             deletedNotePreviewText = ""
         }
-        guard NeatelleCore.permanentlyDeleteNote(identifier) else { return }
+        guard NeatelleCore.permanentlyDeleteNote(std.string(identifier)) else { return }
         refreshNotes()
     }
 
@@ -860,6 +881,41 @@ struct ContentView: View {
         linkRequest = nil
         commandRelay.applyLink(insertion)
     }
+
+    @ViewBuilder
+    private func recentlyDeletedActionBar(for identifier: String, summary: DeletedNoteSummary?) -> some View {
+        let buttons = HStack(spacing: 10) {
+            Spacer()
+            RecentlyDeletedGlassButton(
+                title: "Delete Forever",
+                isDestructive: true,
+                colorScheme: colorScheme
+            ) {
+                if let summary {
+                    deletedNoteToPermanentlyDelete = summary
+                } else {
+                    permanentlyDeleteNote(identifier)
+                }
+            }
+
+            RecentlyDeletedGlassButton(
+                title: "Recover",
+                isDestructive: false,
+                colorScheme: colorScheme
+            ) {
+                restoreNote(identifier)
+                showingRecentlyDeleted = false
+            }
+        }
+
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: 10) {
+                buttons
+            }
+        } else {
+            buttons
+        }
+    }
 }
 
 private struct RecentlyDeletedGlassButton: View {
@@ -868,54 +924,33 @@ private struct RecentlyDeletedGlassButton: View {
     let colorScheme: ColorScheme
     let action: () -> Void
 
-    @State private var isHovering = false
-
     var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(
-                    isDestructive
-                        ? Color.red.opacity(isHovering ? 0.98 : 0.85)
-                        : Color.primary.opacity(isHovering ? 0.98 : 0.86)
-                )
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background {
-                    buttonBackground
-                }
-                .scaleEffect(isHovering ? 1.02 : 1.0)
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.spring(response: 0.16, dampingFraction: 0.88)) {
-                isHovering = hovering
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var buttonBackground: some View {
-        let baseFill: Color = isDestructive
-            ? Color.red.opacity(isHovering ? 0.16 : 0.10)
-            : Color.primary.opacity(colorScheme == .dark ? (isHovering ? 0.11 : 0.06) : (isHovering ? 0.08 : 0.04))
+        let label = Text(title)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(isDestructive ? Color.red.opacity(0.92) : Color.primary.opacity(0.90))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
 
         if #available(macOS 26.0, *) {
-            Capsule(style: .continuous)
-                .fill(baseFill)
-                .glassEffect(.regular.interactive(), in: .capsule)
+            Button(action: action) {
+                label
+            }
+            .buttonStyle(.plain)
+            .glassEffect(
+                isDestructive
+                    ? .regular.tint(Color.red.opacity(0.14)).interactive()
+                    : .regular.interactive(),
+                in: .capsule
+            )
         } else {
-            Capsule(style: .continuous)
-                .fill(baseFill)
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(
-                            isDestructive
-                                ? Color.red.opacity(0.24)
-                                : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10),
-                            lineWidth: 0.5
-                        )
-                )
+            Button(action: action) {
+                label
+                    .background {
+                        Capsule(style: .continuous)
+                            .fill(isDestructive ? Color.red.opacity(0.10) : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
+                    }
+            }
+            .buttonStyle(.plain)
         }
     }
 }

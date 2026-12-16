@@ -1,5 +1,7 @@
 import AppKit
+import CxxStdlib
 import NeatelleCore
+import Observation
 import SwiftUI
 
 struct LinkRequest: Identifiable {
@@ -20,7 +22,8 @@ struct LinkInsertion: Identifiable {
 }
 
 @MainActor
-final class EditorCommandRelay: ObservableObject {
+@Observable
+final class EditorCommandRelay {
     weak var coordinator: EditorTextView.Coordinator?
     weak var textView: MarkdownTextView?
 
@@ -46,32 +49,18 @@ private extension NSAttributedString.Key {
     static let neatelleCodeLanguage = NSAttributedString.Key("NeatelleCodeLanguage")
 }
 
-private struct CoreMarkdownSpan: Codable, Equatable {
+private struct CoreMarkdownSpan: Equatable {
     let start: Int
     let length: Int
     let kind: String
     var value: String = ""
 }
 
-private struct CoreMarkdownDocument: Decodable {
-    let text: String
-    let spans: [CoreMarkdownSpan]
-}
-
-private struct CoreMarkdownRange: Decodable {
-    let start: Int
-    let length: Int
-}
-
 /// Adapts C++ document spans to AppKit's attributed-text presentation.
 /// Markdown parsing, serialization, and syntax classification are handled by NeatelleCore.
 private enum MarkdownPresentationAdapter {
-    private static let encoder = JSONEncoder()
-    private static let decoder = JSONDecoder()
-
     static func makeURL(from raw: String) -> URL? {
-        guard let normalized = NeatelleCore.markdownNormalizeURL(raw) else { return nil }
-        let str = String(cString: normalized)
+        let str = String(NeatelleCore.normalizedURL(std.string(raw)))
         guard !str.isEmpty else { return nil }
         if let url = URL(string: str) { return url }
         if let encoded = str.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
@@ -81,23 +70,20 @@ private enum MarkdownPresentationAdapter {
     }
 
     static func parse(_ markdown: String) -> NSMutableAttributedString {
-        guard let pointer = NeatelleCore.markdownParseJSON(markdown),
-              let data = String(cString: pointer).data(using: .utf8),
-              let parsed = try? decoder.decode(CoreMarkdownDocument.self, from: data) else {
-            return NSMutableAttributedString(string: markdown)
-        }
+        let parsed = NeatelleCore.parseMarkdownDoc(std.string(markdown))
         return attributedText(for: parsed)
     }
 
-    static func decodeDocument(_ json: String) -> CoreMarkdownDocument? {
-        guard let data = json.data(using: .utf8) else { return nil }
-        return try? decoder.decode(CoreMarkdownDocument.self, from: data)
-    }
-
-    static func attributedText(for parsed: CoreMarkdownDocument) -> NSMutableAttributedString {
-        let output = NSMutableAttributedString(string: parsed.text)
+    static func attributedText(for parsed: NeatelleCore.ParsedMarkdown) -> NSMutableAttributedString {
+        let output = NSMutableAttributedString(string: String(parsed.text))
         var codeSpans: [CoreMarkdownSpan] = []
-        for span in parsed.spans {
+        for cppSpan in parsed.spans {
+            let span = CoreMarkdownSpan(
+                start: Int(cppSpan.start),
+                length: Int(cppSpan.length),
+                kind: String(cppSpan.kind),
+                value: String(cppSpan.value)
+            )
             let range = NSRange(location: span.start, length: span.length)
             guard range.location >= 0, NSMaxRange(range) <= output.length else { continue }
             switch span.kind {
@@ -168,20 +154,23 @@ private enum MarkdownPresentationAdapter {
         return spans.sorted { $0.start == $1.start ? $0.kind < $1.kind : $0.start < $1.start }
     }
 
-    static func spansJSON(_ spans: [CoreMarkdownSpan]) -> String {
-        guard let data = try? encoder.encode(spans) else { return "[]" }
-        return String(decoding: data, as: UTF8.self)
+    static func toCppSpans(_ spans: [CoreMarkdownSpan]) -> NeatelleCore.SpanVector {
+        var vector = NeatelleCore.SpanVector()
+        for span in spans {
+            vector.push_back(NeatelleCore.Span(
+                start: Int64(span.start),
+                length: Int64(span.length),
+                kind: std.string(span.kind),
+                value: std.string(span.value)
+            ))
+        }
+        return vector
     }
 
-    static func decodeSpans(_ json: String) -> [CoreMarkdownSpan] {
-        guard let data = json.data(using: .utf8),
-              let spans = try? decoder.decode([CoreMarkdownSpan].self, from: data) else { return [] }
-        return spans
-    }
-
-    static func decodeRange(_ json: String) -> CoreMarkdownRange? {
-        guard let data = json.data(using: .utf8) else { return nil }
-        return try? decoder.decode(CoreMarkdownRange.self, from: data)
+    static func fromCppSpans(_ vector: NeatelleCore.SpanVector) -> [CoreMarkdownSpan] {
+        vector.map {
+            CoreMarkdownSpan(start: Int($0.start), length: Int($0.length), kind: String($0.kind), value: String($0.value))
+        }
     }
 
     static func serialize(_ text: NSAttributedString) -> String {
@@ -195,9 +184,8 @@ private enum MarkdownPresentationAdapter {
             }
         }
         if !hasCodeAttachment {
-            let json = spansJSON(spans(from: text))
-            guard let serialized = NeatelleCore.markdownSerialize(text.string, json) else { return text.string }
-            return String(cString: serialized)
+            let cppSpans = toCppSpans(spans(from: text))
+            return String(NeatelleCore.serializeMarkdownDoc(std.string(text.string), cppSpans))
         }
 
         var result = ""
@@ -206,12 +194,8 @@ private enum MarkdownPresentationAdapter {
             guard let codeAttachment = value as? CodeBlockAttachment else { return }
             if range.location > cursor {
                 let sub = text.attributedSubstring(from: NSRange(location: cursor, length: range.location - cursor))
-                let json = spansJSON(spans(from: sub))
-                if let serialized = NeatelleCore.markdownSerialize(sub.string, json) {
-                    result += String(cString: serialized)
-                } else {
-                    result += sub.string
-                }
+                let cppSpans = toCppSpans(spans(from: sub))
+                result += String(NeatelleCore.serializeMarkdownDoc(std.string(sub.string), cppSpans))
             }
             if !result.isEmpty && !result.hasSuffix("\n") {
                 result += "\n"
@@ -226,13 +210,8 @@ private enum MarkdownPresentationAdapter {
         }
         if cursor < text.length {
             let sub = text.attributedSubstring(from: NSRange(location: cursor, length: text.length - cursor))
-            let json = spansJSON(spans(from: sub))
-            let tail: String
-            if let serialized = NeatelleCore.markdownSerialize(sub.string, json) {
-                tail = String(cString: serialized)
-            } else {
-                tail = sub.string
-            }
+            let cppSpans = toCppSpans(spans(from: sub))
+            let tail = String(NeatelleCore.serializeMarkdownDoc(std.string(sub.string), cppSpans))
             if !tail.isEmpty && !tail.hasPrefix("\n") && !result.hasSuffix("\n") {
                 result += "\n"
             }
@@ -307,6 +286,13 @@ struct EditorTextView: NSViewRepresentable {
         textView.importsGraphics = false
         textView.usesFontPanel = false
         textView.isAutomaticTextCompletionEnabled = false
+        textView.isContinuousSpellCheckingEnabled = false
+        textView.isGrammarCheckingEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.isAutomaticDataDetectionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
         if #available(macOS 14.0, *) {
             textView.inlinePredictionType = .no
         }
@@ -314,8 +300,10 @@ struct EditorTextView: NSViewRepresentable {
             textView.writingToolsBehavior = .none
         }
         textView.drawsBackground = true
-        textView.backgroundColor = .black
-        textView.insertionPointColor = NSColor(calibratedWhite: 0.82, alpha: 1)
+        textView.backgroundColor = isDark ? .black : .white
+        textView.insertionPointColor = isDark
+            ? NSColor(calibratedWhite: 0.82, alpha: 1)
+            : NSColor(calibratedWhite: 0.14, alpha: 1)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.minSize = NSSize(width: 0, height: 0)
@@ -323,6 +311,11 @@ struct EditorTextView: NSViewRepresentable {
                                   height: CGFloat.greatestFiniteMagnitude)
         textView.autoresizingMask = [.width]
         textView.layoutManager?.allowsNonContiguousLayout = true
+        textView.layoutManager?.backgroundLayoutEnabled = false
+        textView.usesRuler = false
+        textView.usesInspectorBar = false
+        textView.displaysLinkToolTips = false
+        textView.isIncrementalSearchingEnabled = false
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(
             width: scrollView.contentSize.width,
@@ -363,6 +356,12 @@ struct EditorTextView: NSViewRepresentable {
 
         scrollView.documentView = textView
         coordinator.loadMarkdown(text, into: textView, noteId: noteId)
+        DispatchQueue.main.async { [weak textView] in
+            guard let textView, let window = textView.window else { return }
+            if window.firstResponder == nil || window.firstResponder === window {
+                window.makeFirstResponder(textView)
+            }
+        }
         return scrollView
     }
 
@@ -589,7 +588,8 @@ struct EditorTextView: NSViewRepresentable {
             let serialized = MarkdownPresentationAdapter.serialize(storage)
             let reparsed = MarkdownPresentationAdapter.parse(serialized)
 
-            if reparsed.string != storage.string {
+            let didReparseText = reparsed.string != storage.string
+            if didReparseText {
                 applyingMarkdown = true
                 var existingAttachments: [CodeBlockAttachment] = []
                 storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, _, _ in
@@ -631,7 +631,10 @@ struct EditorTextView: NSViewRepresentable {
             }
 
             publishDocument(from: textView)
-            applyVisualStyles(to: textView)
+            let styleScope: NSRange? = didReparseText
+                ? nil
+                : (storage.string as NSString).paragraphRange(for: textView.selectedRange())
+            applyVisualStyles(to: textView, scope: styleScope)
             textView.scrollRangeToVisible(textView.selectedRange())
         }
 
@@ -773,9 +776,8 @@ struct EditorTextView: NSViewRepresentable {
             if selection.length > 0 {
                 target = selection
             } else {
-                guard let rangePointer = NeatelleCore.markdownWordRangeJSON(textView.string, Int64(selection.location)),
-                      let word = MarkdownPresentationAdapter.decodeRange(String(cString: rangePointer)) else { return }
-                target = NSRange(location: word.start, length: word.length)
+                let word = NeatelleCore.wordRange(std.string(textView.string), Int64(selection.location))
+                target = NSRange(location: Int(word.start), length: Int(word.length))
             }
 
             guard target.length > 0 else {
@@ -808,11 +810,10 @@ struct EditorTextView: NSViewRepresentable {
                 return
             }
 
-            let currentSpans = MarkdownPresentationAdapter.spansJSON(MarkdownPresentationAdapter.spans(from: storage))
-            guard let updatedPointer = NeatelleCore.markdownToggleSpan(
-                currentSpans, Int64(target.location), Int64(target.length), kind
-            ) else { return }
-            let updatedSpans = MarkdownPresentationAdapter.decodeSpans(String(cString: updatedPointer))
+            let currentSpans = MarkdownPresentationAdapter.toCppSpans(MarkdownPresentationAdapter.spans(from: storage))
+            let updatedSpans = MarkdownPresentationAdapter.fromCppSpans(
+                NeatelleCore.toggleSpanList(currentSpans, Int64(target.location), Int64(target.length), std.string(kind))
+            )
 
             prepareProgrammaticUndo(in: textView, actionName: kind.capitalized)
             defer { textView.undoManager?.enableUndoRegistration() }
@@ -854,19 +855,17 @@ struct EditorTextView: NSViewRepresentable {
             if level == 0 {
                 storage.removeAttribute(.neatelleHeading, range: target)
             } else {
-                let currentSpans = MarkdownPresentationAdapter.spansJSON(MarkdownPresentationAdapter.spans(from: storage))
+                let currentSpans = MarkdownPresentationAdapter.toCppSpans(MarkdownPresentationAdapter.spans(from: storage))
                 let kind = "h\(level)"
-                if let updatedPointer = NeatelleCore.markdownToggleSpan(
-                    currentSpans, Int64(target.location), Int64(target.length), kind
-                ) {
-                    let updatedSpans = MarkdownPresentationAdapter.decodeSpans(String(cString: updatedPointer))
-                    storage.removeAttribute(.neatelleHeading, range: NSRange(location: 0, length: storage.length))
-                    for span in updatedSpans where span.kind == "h1" || span.kind == "h2" || span.kind == "h3" {
-                        let lvl = Int(String(span.kind.dropFirst())) ?? 1
-                        let range = NSRange(location: span.start, length: span.length)
-                        if range.location >= 0, NSMaxRange(range) <= storage.length {
-                            storage.addAttribute(.neatelleHeading, value: lvl, range: range)
-                        }
+                let updatedSpans = MarkdownPresentationAdapter.fromCppSpans(
+                    NeatelleCore.toggleSpanList(currentSpans, Int64(target.location), Int64(target.length), std.string(kind))
+                )
+                storage.removeAttribute(.neatelleHeading, range: NSRange(location: 0, length: storage.length))
+                for span in updatedSpans where span.kind == "h1" || span.kind == "h2" || span.kind == "h3" {
+                    let lvl = Int(String(span.kind.dropFirst())) ?? 1
+                    let range = NSRange(location: span.start, length: span.length)
+                    if range.location >= 0, NSMaxRange(range) <= storage.length {
+                        storage.addAttribute(.neatelleHeading, value: lvl, range: range)
                     }
                 }
             }
@@ -1079,8 +1078,11 @@ struct EditorTextView: NSViewRepresentable {
                 : NSColor(calibratedRed: 0.08, green: 0.44, blue: 0.88, alpha: 1)
         }
 
-        func applyVisualStyles(to textView: NSTextView) {
+        func applyVisualStyles(to textView: NSTextView, scope: NSRange? = nil) {
             NeatelleLogger.trackRate("Coordinator.applyVisualStyles", category: "Editor")
+            let styleSettingsChanged = lastPreferences != parent.preferences
+                || lastNoteFontSize != parent.noteFontSize
+                || lastIsDark != parent.isDark
             let fontSize = effectiveFontSize
             let baseFont = NSFont(name: parent.preferences.fontFamily, size: fontSize)
                 ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
@@ -1097,21 +1099,23 @@ struct EditorTextView: NSViewRepresentable {
             default: paragraphStyle.alignment = .left
             }
 
-            textView.backgroundColor = background
-            textView.enclosingScrollView?.backgroundColor = background
-            textView.insertionPointColor = ink
-            textView.font = baseFont
-            textView.textColor = ink
-            textView.defaultParagraphStyle = paragraphStyle
+            if styleSettingsChanged {
+                textView.backgroundColor = background
+                textView.enclosingScrollView?.backgroundColor = background
+                textView.insertionPointColor = ink
+                textView.font = baseFont
+                textView.textColor = ink
+                textView.defaultParagraphStyle = paragraphStyle
+                textView.linkTextAttributes = [
+                    .foregroundColor: link,
+                    .underlineStyle: NSUnderlineStyle.single.rawValue,
+                    .cursor: NSCursor.pointingHand
+                ]
+            }
             var nextTypingAttributes: [NSAttributedString.Key: Any] = [
                 .font: baseFont,
                 .foregroundColor: ink,
                 .paragraphStyle: paragraphStyle
-            ]
-            textView.linkTextAttributes = [
-                .foregroundColor: link,
-                .underlineStyle: NSUnderlineStyle.single.rawValue,
-                .cursor: NSCursor.pointingHand
             ]
             lastPreferences = parent.preferences
             lastNoteFontSize = parent.noteFontSize
@@ -1122,33 +1126,44 @@ struct EditorTextView: NSViewRepresentable {
                 return
             }
             let entire = NSRange(location: 0, length: storage.length)
-            textView.undoManager?.disableUndoRegistration()
-            storage.beginEditing()
-            storage.removeAttribute(.backgroundColor, range: entire)
-            storage.removeAttribute(.underlineStyle, range: entire)
-            storage.removeAttribute(.strikethroughStyle, range: entire)
-            storage.addAttributes([.font: baseFont, .foregroundColor: ink, .paragraphStyle: paragraphStyle], range: entire)
+            let targetRange = scope.map { NSIntersectionRange($0, entire) } ?? entire
+            if targetRange.length > 0 {
+                textView.undoManager?.disableUndoRegistration()
+                storage.beginEditing()
+                storage.removeAttribute(.backgroundColor, range: targetRange)
+                storage.removeAttribute(.underlineStyle, range: targetRange)
+                storage.removeAttribute(.strikethroughStyle, range: targetRange)
+                storage.addAttributes([.font: baseFont, .foregroundColor: ink, .paragraphStyle: paragraphStyle], range: targetRange)
 
-            applyInlineStyles(in: storage, baseFont: baseFont, baseFontSize: fontSize)
-            applyCodeStyles(in: storage, baseFontSize: fontSize)
-            storage.endEditing()
+                applyInlineStyles(in: storage, range: targetRange, baseFont: baseFont, baseFontSize: fontSize)
+                if scope == nil || storage.containsAttachments(in: targetRange) {
+                    applyCodeStyles(in: storage, baseFontSize: fontSize)
+                }
+                storage.endEditing()
+                textView.undoManager?.enableUndoRegistration()
+            }
             if let pending = pendingTypingAttributes {
                 textView.typingAttributes = pending
             } else {
                 updateTypingAttributes(for: textView, baseFont: baseFont, ink: ink, paragraphStyle: paragraphStyle,
                                        defaults: &nextTypingAttributes)
             }
-            textView.undoManager?.enableUndoRegistration()
-            if let markdownTextView = textView as? MarkdownTextView {
-                if let container = markdownTextView.textContainer {
-                    markdownTextView.layoutManager?.ensureLayout(for: container)
-                }
-                markdownTextView.syncCodeBlockViews()
-                DispatchQueue.main.async { [weak markdownTextView] in
-                    markdownTextView?.syncCodeBlockViews()
+            if let markdownTextView = textView as? MarkdownTextView,
+               !markdownTextView.subviews.isEmpty || storage.containsAttachments(in: entire) {
+                markdownTextView.syncCodeBlockViews(ensureLayout: true)
+            }
+            var hasLinks = styleSettingsChanged
+            if !hasLinks && targetRange.length > 0 {
+                storage.enumerateAttribute(.link, in: targetRange) { value, _, stop in
+                    if value != nil {
+                        hasLinks = true
+                        stop.pointee = true
+                    }
                 }
             }
-            textView.window?.invalidateCursorRects(for: textView)
+            if hasLinks {
+                textView.window?.invalidateCursorRects(for: textView)
+            }
         }
 
         private func fontFor(baseFont: NSFont, baseFontSize: CGFloat, heading: Int,
@@ -1219,10 +1234,9 @@ struct EditorTextView: NSViewRepresentable {
             textView.typingAttributes = defaults
         }
 
-        private func applyInlineStyles(in storage: NSTextStorage, baseFont: NSFont, baseFontSize: CGFloat) {
-            let entire = NSRange(location: 0, length: storage.length)
+        private func applyInlineStyles(in storage: NSTextStorage, range targetRange: NSRange, baseFont: NSFont, baseFontSize: CGFloat) {
             var updates: [(NSRange, [NSAttributedString.Key: Any])] = []
-            storage.enumerateAttributes(in: entire, options: []) { attrs, range, _ in
+            storage.enumerateAttributes(in: targetRange, options: []) { attrs, range, _ in
                 let bold = attrs[.neatelleBold] as? Bool ?? false
                 let italic = attrs[.neatelleItalic] as? Bool ?? false
                 let underline = attrs[.neatelleUnderline] as? Bool ?? false
@@ -1282,8 +1296,7 @@ struct EditorTextView: NSViewRepresentable {
             let source = storage.string as NSString
             guard range.location >= 0, NSMaxRange(range) <= source.length else { return }
             let code = source.substring(with: range)
-            guard let result = NeatelleCore.markdownSyntaxSpansJSON(code, language) else { return }
-            let spans = MarkdownPresentationAdapter.decodeSpans(String(cString: result))
+            let spans = NeatelleCore.syntaxSpans(std.string(code), std.string(language))
             let palette: [String: NSColor] = [
                 "keyword": NSColor(calibratedRed: 0.78, green: 0.58, blue: 1, alpha: 1),
                 "builtin": NSColor(calibratedRed: 0.50, green: 0.76, blue: 1, alpha: 1),
@@ -1292,8 +1305,8 @@ struct EditorTextView: NSViewRepresentable {
                 "number": NSColor(calibratedRed: 0.72, green: 0.82, blue: 0.56, alpha: 1)
             ]
             for span in spans {
-                guard let color = palette[span.kind] else { continue }
-                let tokenRange = NSRange(location: range.location + span.start, length: span.length)
+                guard let color = palette[String(span.kind)] else { continue }
+                let tokenRange = NSRange(location: range.location + Int(span.start), length: Int(span.length))
                 if tokenRange.location >= range.location, NSMaxRange(tokenRange) <= NSMaxRange(range) {
                     storage.addAttribute(.foregroundColor, value: color, range: tokenRange)
                 }
@@ -1444,7 +1457,7 @@ final class MarkdownTextView: NSTextView {
 
     private let fallbackUndoManager: UndoManager = {
         let manager = UndoManager()
-        manager.levelsOfUndo = 40
+        manager.levelsOfUndo = 20
         return manager
     }()
 
@@ -1487,7 +1500,7 @@ final class MarkdownTextView: NSTextView {
         syncCodeBlockViews()
     }
 
-    func syncCodeBlockViews() {
+    func syncCodeBlockViews(ensureLayout: Bool = false) {
         guard let storage = textStorage, let layoutManager, let textContainer else { return }
         var attachments: [(CodeBlockAttachment, NSRange)] = []
         if storage.length > 0 {
@@ -1512,7 +1525,9 @@ final class MarkdownTextView: NSTextView {
         }
 
         guard !attachments.isEmpty else { return }
-        layoutManager.ensureLayout(for: textContainer)
+        if ensureLayout {
+            layoutManager.ensureLayout(for: textContainer)
+        }
         let origin = textContainerOrigin
         for (attachment, range) in attachments {
             let containerView = attachment.ensureContainerView()
@@ -1530,13 +1545,6 @@ final class MarkdownTextView: NSTextView {
                 containerView.needsLayout = true
             }
         }
-    }
-
-    override func drawInsertionPoint(in rect: NSRect, color: NSColor, turnedOn flag: Bool) {
-        if rect.height > 32 {
-            return
-        }
-        super.drawInsertionPoint(in: rect, color: color, turnedOn: flag)
     }
 
     override func cursorUpdate(with event: NSEvent) {

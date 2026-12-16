@@ -1,4 +1,5 @@
 import AppKit
+import CxxStdlib
 import NeatelleCore
 
 struct CodeLanguage: Identifiable, Hashable {
@@ -205,7 +206,6 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
     private var languagePopover: NSPopover?
     private var hoverTrackingArea: NSTrackingArea?
     nonisolated(unsafe) private var scrollObserver: NSObjectProtocol?
-    private static let syntaxDecoder = JSONDecoder()
 
     private static var vsCodeFont: NSFont {
         NSFont(name: "Menlo", size: 13.5) ?? NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
@@ -739,14 +739,12 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         ], range: entire)
 
         let language = attachment?.language ?? "text"
-        if language != "text", entire.length > 0,
-           let jsonPtr = NeatelleCore.markdownSyntaxSpansJSON(storage.string, language),
-           let data = String(cString: jsonPtr).data(using: .utf8),
-           let spans = try? Self.syntaxDecoder.decode([SyntaxSpan].self, from: data) {
+        if language != "text", entire.length > 0 {
+            let spans = NeatelleCore.syntaxSpans(std.string(storage.string), std.string(language))
             let palette = Self.syntaxPalette(for: language, dark: dark)
             for span in spans {
-                guard let color = palette[span.kind] else { continue }
-                let range = NSRange(location: span.start, length: span.length)
+                guard let color = palette[String(span.kind)] else { continue }
+                let range = NSRange(location: Int(span.start), length: Int(span.length))
                 if range.location >= 0, NSMaxRange(range) <= storage.length {
                     storage.addAttribute(.foregroundColor, value: color, range: range)
                 }
@@ -761,12 +759,6 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
             .paragraphStyle: paragraph
         ]
         codeTextView.undoManager?.enableUndoRegistration()
-    }
-
-    private struct SyntaxSpan: Decodable {
-        let start: Int
-        let length: Int
-        let kind: String
     }
 
     // MARK: - Actions

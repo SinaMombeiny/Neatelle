@@ -8,7 +8,7 @@ stamp_macos_sdk_version() {
     local binary="$1"
     local sdk_version
     sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
-    xcrun vtool -set-build-version macos 13.0 "$sdk_version" -replace -output "$binary" "$binary"
+    xcrun vtool -set-build-version macos 14.0 "$sdk_version" -replace -output "$binary" "$binary"
 }
 
 if [[ "$CONFIGURATION" != "debug" && "$CONFIGURATION" != "release" ]]; then
@@ -61,7 +61,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
+    <string>14.0</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>
     <key>NSHighResolutionCapable</key>
