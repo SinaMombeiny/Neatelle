@@ -314,7 +314,7 @@ final class EditorScrollView: NSScrollView {
         if abs(textView.textContainerInset.width - horizontalInset) > 0.5
             || abs(textView.textContainerInset.height - verticalInset) > 0.5 {
             textView.textContainerInset = NSSize(width: horizontalInset, height: verticalInset)
-            markdownTextView?.syncCodeBlockViews(ensureLayout: true)
+            markdownTextView?.syncCodeBlockViews()
         }
         let maxY = max(0, textView.bounds.height - clipView.bounds.height)
         let clampedY = savedOrigin.y <= 1 ? 0 : min(savedOrigin.y, maxY)
@@ -577,10 +577,9 @@ struct EditorTextView: NSViewRepresentable {
             let fullRange = NSRange(location: 0, length: storage.length)
             storage.enumerateAttribute(.attachment, in: fullRange) { value, range, stop in
                 guard let found = value as? CodeBlockAttachment, found === attachment else { return }
+                // Invalidate only this block's range; boundingRect in syncCodeBlockViews
+                // re-lays out just what it needs instead of the whole document.
                 textView.layoutManager?.invalidateLayout(forCharacterRange: range, actualCharacterRange: nil)
-                if let container = textView.textContainer {
-                    textView.layoutManager?.ensureLayout(for: container)
-                }
                 textView.needsLayout = true
                 textView.syncCodeBlockViews()
                 stop.pointee = true
@@ -1316,7 +1315,7 @@ struct EditorTextView: NSViewRepresentable {
             }
             if let markdownTextView = textView as? MarkdownTextView,
                !markdownTextView.subviews.isEmpty || storage.containsAttachments(in: entire) {
-                markdownTextView.syncCodeBlockViews(ensureLayout: true)
+                markdownTextView.syncCodeBlockViews()
             }
             var hasLinks = styleSettingsChanged
             if !hasLinks && targetRange.length > 0 {
@@ -1706,9 +1705,12 @@ final class MarkdownTextView: NSTextView {
             ? NSColor.white.withAlphaComponent(0.08)
             : NSColor.black.withAlphaComponent(0.055)
         let origin = textContainerOrigin
-        let fullRange = NSRange(location: 0, length: storage.length)
+        let containerRect = rect.offsetBy(dx: -origin.x, dy: -origin.y)
+        let visibleGlyphs = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+        let visibleRange = layoutManager.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
+        guard visibleRange.length > 0 else { return }
 
-        storage.enumerateAttribute(.neatelleInlineCode, in: fullRange) { value, charRange, _ in
+        storage.enumerateAttribute(.neatelleInlineCode, in: visibleRange) { value, charRange, _ in
             guard (value as? Bool) == true, charRange.length > 0 else { return }
             let glyphRange = layoutManager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
             layoutManager.enumerateLineFragments(forGlyphRange: glyphRange) { _, _, _, lineGlyphRange, _ in
@@ -1730,7 +1732,7 @@ final class MarkdownTextView: NSTextView {
         syncCodeBlockViews()
     }
 
-    func syncCodeBlockViews(ensureLayout: Bool = false) {
+    func syncCodeBlockViews() {
         guard let storage = textStorage, let layoutManager, let textContainer else { return }
         var attachments: [(CodeBlockAttachment, NSRange)] = []
         if storage.length > 0 {
@@ -1755,9 +1757,9 @@ final class MarkdownTextView: NSTextView {
         }
 
         guard !attachments.isEmpty else { return }
-        if ensureLayout {
-            layoutManager.ensureLayout(for: textContainer)
-        }
+        // `boundingRect` below lays out exactly the attachment's range on demand.
+        // Forcing layout of the whole container here defeated non-contiguous
+        // layout and allocated glyph storage for the entire note.
         let origin = textContainerOrigin
         for (attachment, range) in attachments {
             let containerView = attachment.ensureContainerView()
@@ -1840,8 +1842,11 @@ final class MarkdownTextView: NSTextView {
         super.resetCursorRects()
         guard let storage = textStorage, let layoutManager, let textContainer, storage.length > 0 else { return }
         let origin = textContainerOrigin
-        let fullRange = NSRange(location: 0, length: storage.length)
-        storage.enumerateAttribute(.link, in: fullRange) { value, characterRange, _ in
+        let containerRect = visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
+        let visibleGlyphs = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+        let visibleRange = layoutManager.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
+        guard visibleRange.length > 0 else { return }
+        storage.enumerateAttribute(.link, in: visibleRange) { value, characterRange, _ in
             guard value != nil, characterRange.length > 0 else { return }
             let glyphRange = layoutManager.glyphRange(forCharacterRange: characterRange, actualCharacterRange: nil)
             layoutManager.enumerateLineFragments(forGlyphRange: glyphRange) { _, usedRect, _, lineRange, _ in
