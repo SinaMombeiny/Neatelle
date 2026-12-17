@@ -54,6 +54,7 @@ struct NotesPanel: View {
     let onPermanentDelete: (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Namespace private var activeNoteGlassNamespace
     @State private var displayedActiveNote = ""
     @State private var hoveredNoteId: String?
     @State private var pendingSelectTask: Task<Void, Never>?
@@ -99,7 +100,9 @@ struct NotesPanel: View {
                 .padding(.bottom, 14)
         }
         .background {
-            (colorScheme == .dark ? Color(white: 0.06) : Color(white: 0.96))
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .overlay(colorScheme == .dark ? Color.black.opacity(0.48) : Color.black.opacity(0.03))
                 .ignoresSafeArea()
         }
         .background {
@@ -410,64 +413,79 @@ struct NotesPanel: View {
 
     private var notesListContent: some View {
         let currentActiveId = displayedActiveNote.isEmpty ? activeNote : displayedActiveNote
+        let hasActiveRow = !currentActiveId.isEmpty && notes.contains(where: { $0.id == currentActiveId })
 
-        return LazyVStack(spacing: 2) {
-            ForEach(notes) { note in
-                let isActive = note.id == currentActiveId
-                let isHovered = hoveredNoteId == note.id && !isActive
-                Button {
-                    if let renamingNoteId, renamingNoteId != note.id {
-                        commitRename(renamingNoteId)
-                    }
-                    if renamingNoteId != note.id {
-                        displayedActiveNote = note.id
-                        pendingSelectTask?.cancel()
-                        let targetId = note.id
-                        pendingSelectTask = Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(90))
-                            guard !Task.isCancelled else { return }
-                            onSelect(targetId)
+        return ZStack(alignment: .topLeading) {
+            if hasActiveRow {
+                activeSelectionBackground
+                    .matchedGeometryEffect(id: currentActiveId, in: activeNoteGlassNamespace, isSource: false)
+                    .allowsHitTesting(false)
+            }
+
+            VStack(spacing: 2) {
+                ForEach(notes) { note in
+                    let isActive = note.id == currentActiveId
+                    let isHovered = hoveredNoteId == note.id && !isActive
+                    Button {
+                        if let renamingNoteId, renamingNoteId != note.id {
+                            commitRename(renamingNoteId)
                         }
-                    }
-                } label: {
-                    noteRow(note, isActive: isActive)
-                        .background {
-                            if isActive {
-                                activeSelectionBackground
-                            } else if isHovered {
-                                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.045))
+                        if renamingNoteId != note.id {
+                            withAnimation(.spring(response: 0.14, dampingFraction: 0.90)) {
+                                displayedActiveNote = note.id
+                            }
+                            pendingSelectTask?.cancel()
+                            let targetId = note.id
+                            pendingSelectTask = Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(155))
+                                guard !Task.isCancelled else { return }
+                                onSelect(targetId)
                             }
                         }
-                }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    if hovering {
-                        hoveredNoteId = note.id
-                    } else if hoveredNoteId == note.id {
-                        hoveredNoteId = nil
-                    }
-                }
-                .contextMenu {
-                    Button {
-                        onTogglePin(note.id, !note.pinned)
                     } label: {
-                        Label(note.pinned ? "Unpin" : "Pin", systemImage: note.pinned ? "pin.slash" : "pin")
+                        noteRow(note, isActive: isActive)
+                            .background {
+                                ZStack {
+                                    if isHovered {
+                                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.045))
+                                    }
+                                    Color.clear
+                                        .matchedGeometryEffect(id: note.id, in: activeNoteGlassNamespace, isSource: true)
+                                }
+                            }
                     }
-                    Button {
-                        renameText = note.title == "New Note" ? "" : note.title
-                        renamingNoteId = note.id
-                        DispatchQueue.main.async {
-                            renameFocused = true
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            if hovering {
+                                hoveredNoteId = note.id
+                            } else if hoveredNoteId == note.id {
+                                hoveredNoteId = nil
+                            }
                         }
-                    } label: {
-                        Label("Rename", systemImage: "pencil")
                     }
-                    Divider()
-                    Button(role: .destructive) {
-                        onDelete(note.id)
-                    } label: {
-                        Label("Delete", systemImage: "trash")
+                    .contextMenu {
+                        Button {
+                            onTogglePin(note.id, !note.pinned)
+                        } label: {
+                            Label(note.pinned ? "Unpin" : "Pin", systemImage: note.pinned ? "pin.slash" : "pin")
+                        }
+                        Button {
+                            renameText = note.title == "New Note" ? "" : note.title
+                            renamingNoteId = note.id
+                            DispatchQueue.main.async {
+                                renameFocused = true
+                            }
+                        } label: {
+                            Label("Rename", systemImage: "pencil")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            onDelete(note.id)
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
                     }
                 }
             }
