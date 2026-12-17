@@ -669,6 +669,7 @@ struct ContentView: View {
         )
         .frame(height: height)
         .frame(maxWidth: .infinity)
+        .padding(.trailing, 16)
         .allowsHitTesting(false)
         .transaction { $0.animation = nil }
     }
