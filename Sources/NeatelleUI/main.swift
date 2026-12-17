@@ -567,6 +567,8 @@ struct ContentView: View {
                         preferences: preferences,
                         noteFontSize: noteFontSize,
                         isDark: colorScheme == .dark,
+                        topContentInset: isFullScreen ? 76 : 104,
+                        bottomContentInset: 56,
                         linkRequest: $linkRequest,
                         undoManager: undoController.undoManager,
                         commandRelay: commandRelay,
@@ -574,7 +576,12 @@ struct ContentView: View {
                         toggleNotes: { showsNotes.toggle() }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.top, isFullScreen ? 76 : 104)
+                    .overlay(alignment: .top) {
+                        editorEdgeFade(edge: .top, height: isFullScreen ? 44 : 58)
+                    }
+                    .overlay(alignment: .bottom) {
+                        editorEdgeFade(edge: .bottom, height: 48)
+                    }
                     .opacity(showingRecentlyDeleted ? 0 : 1)
                     .allowsHitTesting(!showingRecentlyDeleted)
 
@@ -592,6 +599,7 @@ struct ContentView: View {
                         .transition(.opacity)
                     }
                 }
+                .clipped()
                 .animation(.easeInOut(duration: 0.20), value: showingRecentlyDeleted)
             }
             .ignoresSafeArea(.container, edges: .top)
@@ -633,6 +641,36 @@ struct ContentView: View {
                 onRemove: { removeLink(for: request) }
             )
         }
+    }
+
+    @ViewBuilder
+    private func editorEdgeFade(edge: VerticalEdge, height: CGFloat) -> some View {
+        let base = colorScheme == .dark ? Color.black : Color.white
+        let stops: [Gradient.Stop] = edge == .top
+            ? [
+                .init(color: base, location: 0.0),
+                .init(color: base.opacity(0.92), location: 0.28),
+                .init(color: base.opacity(0.55), location: 0.62),
+                .init(color: base.opacity(0.18), location: 0.85),
+                .init(color: base.opacity(0.0), location: 1.0)
+            ]
+            : [
+                .init(color: base.opacity(0.0), location: 0.0),
+                .init(color: base.opacity(0.18), location: 0.22),
+                .init(color: base.opacity(0.58), location: 0.56),
+                .init(color: base.opacity(0.92), location: 0.84),
+                .init(color: base, location: 1.0)
+            ]
+
+        LinearGradient(
+            stops: stops,
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .frame(height: height)
+        .frame(maxWidth: .infinity)
+        .allowsHitTesting(false)
+        .transaction { $0.animation = nil }
     }
 
     private func loadCurrentNote() {
