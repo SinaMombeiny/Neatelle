@@ -352,7 +352,7 @@ struct NotesPanel: View {
             RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .fill(Color.clear)
                 .glassEffect(
-                    .regular.tint(colorScheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.75)),
+                    .regular.tint(colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.12)),
                     in: .rect(cornerRadius: 13)
                 )
         } else {

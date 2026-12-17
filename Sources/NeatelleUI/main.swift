@@ -946,7 +946,7 @@ private struct RecentlyDeletedGlassButton: View {
                 isDestructive
                     ? .regular.tint(Color.red.opacity(isHovering ? 0.24 : 0.14)).interactive()
                     : (isHovering
-                        ? .regular.tint(Color.white.opacity(colorScheme == .dark ? 0.12 : 0.55)).interactive()
+                        ? .regular.tint(colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.14)).interactive()
                         : .regular.interactive()),
                 in: .capsule
             )
