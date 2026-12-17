@@ -498,6 +498,7 @@ struct NotesPanel: View {
 
     private func deletedNoteRow(_ note: DeletedNoteSummary) -> some View {
         let daysLeft = remainingDays(from: note.deletedAt)
+        let isExpiringSoon = daysLeft <= 3
         let isSelected = selectedDeletedNoteId == note.id
         let isHovered = hoveredDeletedNoteId == note.id && !isSelected
         return HStack(spacing: 10) {
@@ -510,8 +511,12 @@ struct NotesPanel: View {
                 .lineLimit(1)
             Spacer(minLength: 4)
             Text("\(daysLeft)d")
-                .font(.system(size: 11.5))
-                .foregroundStyle(Color.primary.opacity(isSelected ? 0.58 : (isHovered ? 0.50 : 0.40)))
+                .font(.system(size: 11.5, weight: isExpiringSoon ? .semibold : .regular))
+                .foregroundStyle(
+                    isExpiringSoon
+                        ? Color.red.opacity(isSelected ? 1.0 : 0.90)
+                        : Color.primary.opacity(isSelected ? 0.58 : (isHovered ? 0.50 : 0.40))
+                )
         }
         .padding(.vertical, 11)
         .padding(.horizontal, 14)
@@ -545,10 +550,10 @@ struct NotesPanel: View {
 
     private func remainingDays(from deletedTimestamp: Int64) -> Int {
         guard deletedTimestamp > 0 else { return 30 }
-        let elapsed = Int64(Date().timeIntervalSince1970) - deletedTimestamp
+        let elapsed = max(0, Int64(Date().timeIntervalSince1970) - deletedTimestamp)
         let totalSeconds: Int64 = 30 * 24 * 60 * 60
         let remaining = max(0, totalSeconds - elapsed)
-        return max(1, Int(ceil(Double(remaining) / 86400.0)))
+        return min(30, max(1, Int(ceil(Double(remaining) / 86400.0))))
     }
 }
 
