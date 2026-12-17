@@ -327,6 +327,7 @@ struct EditorTextView: NSViewRepresentable {
     let isDark: Bool
     var topContentInset: CGFloat = 104
     var bottomContentInset: CGFloat = 56
+    var isEditorHidden: Bool = false
     @Binding var linkRequest: LinkRequest?
     let undoManager: UndoManager
     let commandRelay: EditorCommandRelay
@@ -450,6 +451,20 @@ struct EditorTextView: NSViewRepresentable {
         let targetAppearance = isDark ? NSAppearance(named: .darkAqua) : NSAppearance(named: .aqua)
         if scrollView.appearance != targetAppearance {
             scrollView.appearance = targetAppearance
+        }
+
+        if scrollView.isHidden != isEditorHidden || textView.isHidden != isEditorHidden {
+            scrollView.isHidden = isEditorHidden
+            textView.isHidden = isEditorHidden
+            if isEditorHidden {
+                if let window = textView.window, window.firstResponder === textView {
+                    window.makeFirstResponder(nil)
+                }
+                textView.window?.invalidateCursorRects(for: textView)
+                NSCursor.arrow.set()
+            } else {
+                textView.window?.invalidateCursorRects(for: textView)
+            }
         }
 
         if context.coordinator.currentNoteId != noteId || context.coordinator.lastSerializedMarkdown != text {
@@ -1689,7 +1704,15 @@ final class MarkdownTextView: NSTextView {
     }
 
     override func cursorUpdate(with event: NSEvent) {
+        if isHidden || enclosingScrollView?.isHidden == true {
+            NSCursor.arrow.set()
+            return
+        }
         let localPoint = convert(event.locationInWindow, from: nil)
+        if !visibleRect.contains(localPoint) {
+            NSCursor.arrow.set()
+            return
+        }
         for subview in subviews where subview is CodeBlockContainerView {
             if subview.frame.contains(localPoint) {
                 return
@@ -1699,6 +1722,9 @@ final class MarkdownTextView: NSTextView {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        if isHidden || enclosingScrollView?.isHidden == true {
+            return
+        }
         let localPoint = convert(event.locationInWindow, from: nil)
         for subview in subviews where subview is CodeBlockContainerView {
             if subview.frame.contains(localPoint) {
@@ -1706,6 +1732,11 @@ final class MarkdownTextView: NSTextView {
             }
         }
         super.mouseMoved(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        NSCursor.arrow.set()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -1729,6 +1760,9 @@ final class MarkdownTextView: NSTextView {
     }
 
     override func resetCursorRects() {
+        if isHidden || enclosingScrollView?.isHidden == true {
+            return
+        }
         super.resetCursorRects()
         guard let storage = textStorage, let layoutManager, let textContainer, storage.length > 0 else { return }
         let origin = textContainerOrigin
