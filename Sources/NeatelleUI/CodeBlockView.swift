@@ -811,6 +811,17 @@ final class CodeBlockTextView: NSTextView {
     var onFocusChanged: ((Bool) -> Void)?
     var onExitBlock: ((Int) -> Void)?
 
+    // Code block text views are created/destroyed frequently; a per-instance
+    // undo manager keeps automatic registrations from outliving this view
+    // on a longer-lived (window) undo stack.
+    private let codeBlockUndoManager: UndoManager = {
+        let manager = UndoManager()
+        manager.levelsOfUndo = 20
+        return manager
+    }()
+
+    override var undoManager: UndoManager? { codeBlockUndoManager }
+
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
         if ok { onFocusChanged?(true) }
