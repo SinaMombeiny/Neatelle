@@ -38,19 +38,44 @@ std::int64_t utf16Length(std::string_view value) {
     return length;
 }
 
-std::size_t byteOffset(std::string_view value, std::int64_t target) {
-    if (target <= 0) return 0;
-    std::int64_t count = 0;
-    for (std::size_t i = 0; i < value.size();) {
-        if (count >= target) return i;
-        const auto c = static_cast<unsigned char>(value[i]);
-        std::size_t width = c < 0x80 ? 1 : ((c & 0xe0) == 0xc0 ? 2 : ((c & 0xf0) == 0xe0 ? 3 : 4));
-        width = std::min(width, value.size() - i);
-        count += (width == 4) ? 2 : 1;
-        i += width;
+/// Maps UTF-16 offsets to byte offsets for targets that never decrease, so a
+/// whole-document pass walks the string once instead of once per lookup.
+class ForwardByteOffsets {
+public:
+    explicit ForwardByteOffsets(std::string_view value) : value_(value) {}
+
+    std::size_t at(std::int64_t target) {
+        while (byte_ < value_.size() && units_ < target) {
+            const auto c = static_cast<unsigned char>(value_[byte_]);
+            std::size_t width = c < 0x80 ? 1 : ((c & 0xe0) == 0xc0 ? 2 : ((c & 0xf0) == 0xe0 ? 3 : 4));
+            width = std::min(width, value_.size() - byte_);
+            units_ += (width == 4) ? 2 : 1;
+            byte_ += width;
+        }
+        return byte_;
     }
-    return value.size();
+
+private:
+    std::string_view value_;
+    std::size_t byte_ = 0;
+    std::int64_t units_ = 0;
+};
+
+std::size_t byteOffset(std::string_view value, std::int64_t target) {
+    return ForwardByteOffsets(value).at(target);
 }
+
+/// Parsed output plus its running UTF-16 length; recounting the whole output
+/// for every span made parsing quadratic in the note's size.
+struct ParseOutput {
+    ParsedMarkdown &doc;
+    std::int64_t length = 0;
+
+    void append(std::string_view value) {
+        doc.text.append(value);
+        length += utf16Length(value);
+    }
+};
 
 void appendSpan(std::vector<Span> &spans, std::int64_t start, std::int64_t length,
                 std::string kind, std::string value = {}) {
@@ -63,7 +88,7 @@ void appendSpan(std::vector<Span> &spans, std::int64_t start, std::int64_t lengt
     }
 }
 
-void parseInlineLine(std::string_view input, ParsedMarkdown &result) {
+void parseInlineLine(std::string_view input, ParseOutput &result) {
     std::size_t cursor = 0;
     while (cursor < input.size()) {
         const auto bold = input.find("**", cursor);
@@ -77,18 +102,18 @@ void parseInlineLine(std::string_view input, ParsedMarkdown &result) {
         for (const auto pos : {bold, strike, underline, code, link, italic}) {
             if (pos != std::string_view::npos && pos < next) next = pos;
         }
-        if (next > cursor) result.text.append(input.substr(cursor, next - cursor));
+        if (next > cursor) result.append(input.substr(cursor, next - cursor));
         if (next == input.size()) break;
 
         if (next == bold && bold + 2 < input.size() && input[bold + 2] == '*') {
             const auto close = input.find("***", bold + 3);
             if (close != std::string_view::npos && close > bold + 3) {
                 const auto value = input.substr(bold + 3, close - bold - 3);
-                const auto start = utf16Length(result.text);
+                const auto start = result.length;
                 parseInlineLine(value, result);
-                const auto len = utf16Length(result.text) - start;
-                appendSpan(result.spans, start, len, "bold");
-                appendSpan(result.spans, start, len, "italic");
+                const auto len = result.length - start;
+                appendSpan(result.doc.spans, start, len, "bold");
+                appendSpan(result.doc.spans, start, len, "italic");
                 cursor = close + 3;
                 continue;
             }
@@ -101,10 +126,10 @@ void parseInlineLine(std::string_view input, ParsedMarkdown &result) {
             }
             if (close != std::string_view::npos && close > bold + 2) {
                 const auto value = input.substr(bold + 2, close - bold - 2);
-                const auto start = utf16Length(result.text);
+                const auto start = result.length;
                 parseInlineLine(value, result);
-                const auto len = utf16Length(result.text) - start;
-                appendSpan(result.spans, start, len, "bold");
+                const auto len = result.length - start;
+                appendSpan(result.doc.spans, start, len, "bold");
                 cursor = close + 2;
                 continue;
             }
@@ -114,10 +139,10 @@ void parseInlineLine(std::string_view input, ParsedMarkdown &result) {
             const auto close = input.find("~~", strike + 2);
             if (close != std::string_view::npos && close > strike + 2) {
                 const auto value = input.substr(strike + 2, close - strike - 2);
-                const auto start = utf16Length(result.text);
+                const auto start = result.length;
                 parseInlineLine(value, result);
-                const auto len = utf16Length(result.text) - start;
-                appendSpan(result.spans, start, len, "strike");
+                const auto len = result.length - start;
+                appendSpan(result.doc.spans, start, len, "strike");
                 cursor = close + 2;
                 continue;
             }
@@ -127,10 +152,10 @@ void parseInlineLine(std::string_view input, ParsedMarkdown &result) {
             const auto close = input.find("</u>", underline + 3);
             if (close != std::string_view::npos && close > underline + 3) {
                 const auto value = input.substr(underline + 3, close - underline - 3);
-                const auto start = utf16Length(result.text);
+                const auto start = result.length;
                 parseInlineLine(value, result);
-                const auto len = utf16Length(result.text) - start;
-                appendSpan(result.spans, start, len, "underline");
+                const auto len = result.length - start;
+                appendSpan(result.doc.spans, start, len, "underline");
                 cursor = close + 4;
                 continue;
             }
@@ -140,9 +165,9 @@ void parseInlineLine(std::string_view input, ParsedMarkdown &result) {
             const auto close = input.find('`', code + 1);
             if (close != std::string_view::npos && close > code + 1) {
                 const auto value = input.substr(code + 1, close - code - 1);
-                const auto start = utf16Length(result.text);
-                result.text.append(value);
-                appendSpan(result.spans, start, utf16Length(value), "inlineCode");
+                const auto start = result.length;
+                result.append(value);
+                appendSpan(result.doc.spans, start, utf16Length(value), "inlineCode");
                 cursor = close + 1;
                 continue;
             }
@@ -154,10 +179,10 @@ void parseInlineLine(std::string_view input, ParsedMarkdown &result) {
             if (closeLabel != std::string_view::npos && closeURL != std::string_view::npos && closeLabel > link + 1) {
                 const auto label = input.substr(link + 1, closeLabel - link - 1);
                 const auto destination = input.substr(closeLabel + 2, closeURL - closeLabel - 2);
-                const auto start = utf16Length(result.text);
+                const auto start = result.length;
                 parseInlineLine(label, result);
-                const auto len = utf16Length(result.text) - start;
-                appendSpan(result.spans, start, len, "link", std::string(destination));
+                const auto len = result.length - start;
+                appendSpan(result.doc.spans, start, len, "link", std::string(destination));
                 cursor = closeURL + 1;
                 continue;
             }
@@ -168,21 +193,21 @@ void parseInlineLine(std::string_view input, ParsedMarkdown &result) {
             if (close != std::string_view::npos && close > italic + 1 &&
                 (close + 1 >= input.size() || input[close + 1] != '*')) {
                 const auto value = input.substr(italic + 1, close - italic - 1);
-                const auto start = utf16Length(result.text);
+                const auto start = result.length;
                 parseInlineLine(value, result);
-                const auto len = utf16Length(result.text) - start;
-                appendSpan(result.spans, start, len, "italic");
+                const auto len = result.length - start;
+                appendSpan(result.doc.spans, start, len, "italic");
                 cursor = close + 1;
                 continue;
             }
         }
 
-        result.text.append(input.substr(next, 1));
+        result.append(input.substr(next, 1));
         cursor = next + 1;
     }
 }
 
-void parseInline(std::string_view input, ParsedMarkdown &result) {
+void parseInline(std::string_view input, ParseOutput &result) {
     std::size_t lineStart = 0;
     while (lineStart < input.size()) {
         const auto nl = input.find('\n', lineStart);
@@ -195,16 +220,16 @@ void parseInline(std::string_view input, ParsedMarkdown &result) {
         else if (line.starts_with("## ")) { blockKind = "h2"; prefixLen = 3; }
         else if (line.starts_with("# ")) { blockKind = "h1"; prefixLen = 2; }
 
-        const auto spanStart = utf16Length(result.text);
+        const auto spanStart = result.length;
         if (!blockKind.empty() && line.size() > prefixLen) {
             parseInlineLine(line.substr(prefixLen), result);
-            const auto spanLen = utf16Length(result.text) - spanStart;
-            if (spanLen > 0) appendSpan(result.spans, spanStart, spanLen, blockKind);
+            const auto spanLen = result.length - spanStart;
+            if (spanLen > 0) appendSpan(result.doc.spans, spanStart, spanLen, blockKind);
         } else {
             parseInlineLine(line, result);
         }
 
-        if (nl != std::string_view::npos) result.text.push_back('\n');
+        if (nl != std::string_view::npos) result.append("\n");
         lineStart = lineEnd + 1;
     }
 }
@@ -426,7 +451,8 @@ constexpr auto kBuiltinWords = std::to_array<std::string_view>({
 } // namespace
 
 ParsedMarkdown parseMarkdownDoc(const std::string &markdownValue) {
-    ParsedMarkdown result;
+    ParsedMarkdown parsed;
+    ParseOutput result{parsed};
     const std::string_view markdown = markdownValue;
     std::size_t cursor = 0;
     while (cursor < markdown.size()) {
@@ -462,13 +488,13 @@ ParsedMarkdown parseMarkdownDoc(const std::string &markdownValue) {
         const std::size_t codeStart = languageEnd + 1;
         const std::size_t codeEnd = closing + 1;
         const auto code = markdown.substr(codeStart, codeEnd - codeStart);
-        const auto spanStart = utf16Length(result.text);
-        result.text.append(code);
-        appendSpan(result.spans, spanStart, utf16Length(code), "code",
+        const auto spanStart = result.length;
+        result.append(code);
+        appendSpan(parsed.spans, spanStart, result.length - spanStart, "code",
                    language.empty() ? "text" : std::string(language));
         cursor = closing + 4;
     }
-    return result;
+    return parsed;
 }
 
 std::string serializeMarkdownDoc(const std::string &plainText, const std::vector<Span> &spans) {
@@ -482,27 +508,51 @@ std::string serializeMarkdownDoc(const std::string &plainText, const std::vector
         return k == "h1" || k == "h2" || k == "h3";
     };
 
+    // Sweep spans in start order and keep only those covering the cursor, so
+    // each segment looks at a handful of spans instead of all of them. Stable
+    // sorting keeps original order among equal starts, and ties below resolve
+    // by original index exactly as a full in-order scan would.
+    std::vector<std::size_t> headings;
+    std::vector<std::size_t> others;
+    for (std::size_t index = 0; index < spans.size(); ++index) {
+        (isHeadingKind(spans[index].kind) ? headings : others).push_back(index);
+    }
+    const auto byStart = [&](std::size_t a, std::size_t b) { return spans[a].start < spans[b].start; };
+    std::ranges::stable_sort(headings, byStart);
+    std::ranges::stable_sort(others, byStart);
+    std::size_t nextHeading = 0;
+    std::size_t nextOther = 0;
+    std::vector<std::size_t> active;
+    ForwardByteOffsets offsets(plain);
+
     while (cursor < textLength) {
-        for (const auto &span : spans) {
-            if (isHeadingKind(span.kind) && span.start == cursor) {
-                if (span.kind == "h1") result += "# ";
-                else if (span.kind == "h2") result += "## ";
-                else if (span.kind == "h3") result += "### ";
-                break;
-            }
+        while (nextHeading < headings.size() && spans[headings[nextHeading]].start < cursor) ++nextHeading;
+        if (nextHeading < headings.size() && spans[headings[nextHeading]].start == cursor) {
+            const auto &kind = spans[headings[nextHeading]].kind;
+            if (kind == "h1") result += "# ";
+            else if (kind == "h2") result += "## ";
+            else if (kind == "h3") result += "### ";
         }
 
+        while (nextOther < others.size() && spans[others[nextOther]].start <= cursor) {
+            active.push_back(others[nextOther++]);
+        }
+        std::erase_if(active, [&](std::size_t index) {
+            return spans[index].start + spans[index].length <= cursor;
+        });
+
         const Span *codeBlock = nullptr;
-        for (const auto &span : spans) {
-            if (span.kind == "code" && span.start <= cursor && cursor < span.start + span.length) {
-                codeBlock = &span;
-                break;
+        std::size_t codeIndex = spans.size();
+        for (const auto index : active) {
+            if (spans[index].kind == "code" && index < codeIndex) {
+                codeIndex = index;
+                codeBlock = &spans[index];
             }
         }
         if (codeBlock) {
-            const auto begin = byteOffset(plain, cursor);
+            const auto begin = offsets.at(cursor);
             const auto endIndex = std::min(textLength, codeBlock->start + codeBlock->length);
-            const auto end = byteOffset(plain, endIndex);
+            const auto end = offsets.at(endIndex);
             const std::string_view value = plain.substr(begin, end - begin);
             result += "```";
             if (codeBlock->value != "text") result += codeBlock->value;
@@ -515,31 +565,31 @@ std::string serializeMarkdownDoc(const std::string &plainText, const std::vector
         }
 
         std::int64_t next = textLength;
-        for (const auto &span : spans) {
-            if (isHeadingKind(span.kind)) continue;
-            if (span.start > cursor) next = std::min(next, span.start);
-            if (span.start <= cursor && cursor < span.start + span.length) {
-                next = std::min(next, span.start + span.length);
-            }
+        if (nextOther < others.size()) next = std::min(next, spans[others[nextOther]].start);
+        for (const auto index : active) {
+            next = std::min(next, spans[index].start + spans[index].length);
         }
-        next = std::min(next, textLength);
 
         const Span *linkSpan = nullptr;
+        std::size_t linkIndex = 0;
         bool hasBold = false, hasItalic = false, hasStrike = false, hasUnderline = false, hasInlineCode = false;
-        for (const auto &span : spans) {
-            if (isHeadingKind(span.kind) || span.kind == "code") continue;
-            if (span.start <= cursor && next <= span.start + span.length) {
-                if (span.kind == "link") linkSpan = &span;
-                else if (span.kind == "bold") hasBold = true;
-                else if (span.kind == "italic") hasItalic = true;
-                else if (span.kind == "strike") hasStrike = true;
-                else if (span.kind == "underline") hasUnderline = true;
-                else if (span.kind == "inlineCode") hasInlineCode = true;
+        for (const auto index : active) {
+            const auto &span = spans[index];
+            if (span.kind == "link") {
+                if (linkSpan == nullptr || index > linkIndex) {
+                    linkSpan = &span;
+                    linkIndex = index;
+                }
             }
+            else if (span.kind == "bold") hasBold = true;
+            else if (span.kind == "italic") hasItalic = true;
+            else if (span.kind == "strike") hasStrike = true;
+            else if (span.kind == "underline") hasUnderline = true;
+            else if (span.kind == "inlineCode") hasInlineCode = true;
         }
 
-        const auto begin = byteOffset(plain, cursor);
-        const auto end = byteOffset(plain, next);
+        const auto begin = offsets.at(cursor);
+        const auto end = offsets.at(next);
         std::string segment(plain.substr(begin, end - begin));
         if (hasInlineCode) segment = "`" + segment + "`";
         if (hasUnderline) segment = "<u>" + segment + "</u>";
@@ -681,6 +731,10 @@ std::vector<Span> syntaxSpans(const std::string &codeValue, const std::string &l
         std::span<const std::string_view>(kCppKeywords);
 
     std::vector<Span> spans;
+    // Tokens arrive in order, so advance one UTF-16 offset instead of
+    // recounting from the start of the block for every token.
+    std::size_t countedBytes = 0;
+    std::int64_t countedUnits = 0;
     for (std::size_t i = 0; i < code.size();) {
         const auto c = static_cast<unsigned char>(code[i]);
         const std::size_t start = i;
@@ -808,7 +862,11 @@ std::vector<Span> syntaxSpans(const std::string &codeValue, const std::string &l
             ++i;
         }
         if (!kind.empty()) {
-            appendSpan(spans, utf16Length(code.substr(0, start)), utf16Length(code.substr(start, i - start)), kind);
+            countedUnits += utf16Length(code.substr(countedBytes, start - countedBytes));
+            const auto length = utf16Length(code.substr(start, i - start));
+            appendSpan(spans, countedUnits, length, kind);
+            countedBytes = i;
+            countedUnits += length;
         }
     }
     return spans;

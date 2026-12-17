@@ -691,7 +691,9 @@ struct ContentView: View {
         pendingLibraryRefresh = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
-            refreshNotes()
+            // Typing only changes the active note's summary. Reloading the trash
+            // here re-read and parsed every deleted note on each typing pause.
+            notes = NeatelleCore.notesList().map(NoteSummary.init(cpp:))
         }
     }
 

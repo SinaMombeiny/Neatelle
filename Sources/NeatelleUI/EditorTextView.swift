@@ -146,12 +146,18 @@ private enum MarkdownPresentationAdapter {
             let lang = value as? String ?? "text"
             spans.append(CoreMarkdownSpan(start: range.location, length: range.length, kind: "code", value: lang))
         }
-        text.enumerateAttribute(.link, in: fullRange) { value, range, _ in
+        spans += linkSpans(from: text)
+        return spans.sorted { $0.start == $1.start ? $0.kind < $1.kind : $0.start < $1.start }
+    }
+
+    static func linkSpans(from text: NSAttributedString) -> [CoreMarkdownSpan] {
+        var spans: [CoreMarkdownSpan] = []
+        text.enumerateAttribute(.link, in: NSRange(location: 0, length: text.length)) { value, range, _ in
             guard let value, range.length > 0 else { return }
             let dest = (value as? URL)?.absoluteString ?? String(describing: value)
             spans.append(CoreMarkdownSpan(start: range.location, length: range.length, kind: "link", value: dest))
         }
-        return spans.sorted { $0.start == $1.start ? $0.kind < $1.kind : $0.start < $1.start }
+        return spans
     }
 
     static func toCppSpans(_ spans: [CoreMarkdownSpan]) -> NeatelleCore.SpanVector {
@@ -672,18 +678,29 @@ struct EditorTextView: NSViewRepresentable {
                 // Rebuild link ranges from pre-edit boundaries before serializing so
                 // NSTextView cannot accidentally extend a link onto adjacent text,
                 // while preserving any links introduced by rich-text paste.
-                applyingMarkdown = true
-                let fullRange = NSRange(location: 0, length: storage.length)
-                if storage.length > 0 {
-                    storage.removeAttribute(.link, range: fullRange)
-                }
+                var expectedLinks: [(range: NSRange, url: URL)] = []
                 for span in linkSpans + pastedLinkSpans where span.kind == "link" && span.length > 0 {
                     let range = NSRange(location: span.start, length: span.length)
                     guard range.location >= 0, NSMaxRange(range) <= storage.length,
                           let url = MarkdownPresentationAdapter.makeURL(from: span.value) else { continue }
-                    storage.addAttribute(.link, value: url, range: range)
+                    expectedLinks.append((range, url))
                 }
-                applyingMarkdown = false
+                // Rewriting links marks the whole note edited and forces a full
+                // relayout, so skip it for the usual keystroke that keeps them.
+                if !hasExactLinks(expectedLinks, in: storage) {
+                    applyingMarkdown = true
+                    // One edit transaction: per-call edits re-ran layout and
+                    // scrolling once per link.
+                    storage.beginEditing()
+                    if storage.length > 0 {
+                        storage.removeAttribute(.link, range: NSRange(location: 0, length: storage.length))
+                    }
+                    for link in expectedLinks {
+                        storage.addAttribute(.link, value: link.url, range: link.range)
+                    }
+                    storage.endEditing()
+                    applyingMarkdown = false
+                }
             }
             pendingLinkSpansAfterEdit = nil
             pastedLinkSpans = []
@@ -850,8 +867,7 @@ struct EditorTextView: NSViewRepresentable {
             let changeStart = affectedCharRange.location
             let changeEnd = NSMaxRange(affectedCharRange)
             let delta = replacementLength - affectedCharRange.length
-            pendingLinkSpansAfterEdit = MarkdownPresentationAdapter.spans(from: storage).flatMap { span -> [CoreMarkdownSpan] in
-                guard span.kind == "link" else { return [] }
+            pendingLinkSpansAfterEdit = MarkdownPresentationAdapter.linkSpans(from: storage).flatMap { span -> [CoreMarkdownSpan] in
                 let spanStart = span.start
                 let spanEnd = span.start + span.length
                 if spanEnd <= changeStart { return [span] }
@@ -964,6 +980,7 @@ struct EditorTextView: NSViewRepresentable {
             prepareProgrammaticUndo(in: textView, actionName: kind.capitalized)
             defer { textView.undoManager?.enableUndoRegistration() }
             applyingMarkdown = true
+            storage.beginEditing()
             storage.removeAttribute(attrKey, range: NSRange(location: 0, length: storage.length))
             for span in updatedSpans where span.kind == kind {
                 let range = NSRange(location: span.start, length: span.length)
@@ -971,6 +988,7 @@ struct EditorTextView: NSViewRepresentable {
                     storage.addAttribute(attrKey, value: true, range: range)
                 }
             }
+            storage.endEditing()
             textView.setSelectedRange(target)
             publishDocument(from: textView)
             applyVisualStyles(to: textView)
@@ -1006,6 +1024,7 @@ struct EditorTextView: NSViewRepresentable {
                 let updatedSpans = MarkdownPresentationAdapter.fromCppSpans(
                     NeatelleCore.toggleSpanList(currentSpans, Int64(target.location), Int64(target.length), std.string(kind))
                 )
+                storage.beginEditing()
                 storage.removeAttribute(.neatelleHeading, range: NSRange(location: 0, length: storage.length))
                 for span in updatedSpans where span.kind == "h1" || span.kind == "h2" || span.kind == "h3" {
                     let lvl = Int(String(span.kind.dropFirst())) ?? 1
@@ -1014,6 +1033,7 @@ struct EditorTextView: NSViewRepresentable {
                         storage.addAttribute(.neatelleHeading, value: lvl, range: range)
                     }
                 }
+                storage.endEditing()
             }
 
             publishDocument(from: textView)
@@ -1457,6 +1477,37 @@ struct EditorTextView: NSViewRepresentable {
                     storage.addAttribute(.foregroundColor, value: color, range: tokenRange)
                 }
             }
+        }
+
+        /// Whether `storage` already carries exactly `links`, as laying them over
+        /// a link-free copy would leave it. Overlapping links return false so the
+        /// caller rebuilds them in order.
+        private func hasExactLinks(_ links: [(range: NSRange, url: URL)], in storage: NSTextStorage) -> Bool {
+            var expected: [(range: NSRange, url: URL)] = []
+            for link in links.sorted(by: { $0.range.location < $1.range.location }) {
+                if let last = expected.last {
+                    if link.range.location < NSMaxRange(last.range) { return false }
+                    // Attribute runs coalesce equal neighbours, so merge them here too.
+                    if link.range.location == NSMaxRange(last.range), link.url == last.url {
+                        expected[expected.count - 1].range.length += link.range.length
+                        continue
+                    }
+                }
+                expected.append(link)
+            }
+            var index = 0
+            var matches = true
+            storage.enumerateAttribute(.link, in: NSRange(location: 0, length: storage.length)) { value, range, stop in
+                guard let value else { return }
+                guard index < expected.count, expected[index].range == range,
+                      (value as? URL) == expected[index].url else {
+                    matches = false
+                    stop.pointee = true
+                    return
+                }
+                index += 1
+            }
+            return matches && index == expected.count
         }
 
         private func publishDocument(from textView: NSTextView, markdown serializedMarkdown: String? = nil) {

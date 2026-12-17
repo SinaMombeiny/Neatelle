@@ -56,6 +56,7 @@ struct NotesPanel: View {
     @Environment(\.colorScheme) private var colorScheme
     @Namespace private var activeNoteGlassNamespace
     @State private var displayedActiveNote = ""
+    @State private var materializedNoteIds: Set<String> = []
     @State private var hoveredNoteId: String?
     @State private var pendingSelectTask: Task<Void, Never>?
     @State private var isHoveringNewNote = false
@@ -417,7 +418,9 @@ struct NotesPanel: View {
 
     private var notesListContent: some View {
         let currentActiveId = displayedActiveNote.isEmpty ? activeNote : displayedActiveNote
-        let hasActiveRow = !currentActiveId.isEmpty && notes.contains(where: { $0.id == currentActiveId })
+        // The lazy stack only builds rows near the viewport, so the highlight can
+        // follow its row only while that row exists; off screen it is invisible anyway.
+        let hasActiveRow = !currentActiveId.isEmpty && materializedNoteIds.contains(currentActiveId)
 
         return ZStack(alignment: .topLeading) {
             if hasActiveRow {
@@ -426,7 +429,8 @@ struct NotesPanel: View {
                     .allowsHitTesting(false)
             }
 
-            VStack(spacing: 2) {
+            // Lazy: building every row up front cost ~50 MB with a few hundred notes.
+            LazyVStack(spacing: 2) {
                 ForEach(notes) { note in
                     let isActive = note.id == currentActiveId
                     let isHovered = hoveredNoteId == note.id && !isActive
@@ -460,6 +464,8 @@ struct NotesPanel: View {
                             }
                     }
                     .buttonStyle(.plain)
+                    .onAppear { materializedNoteIds.insert(note.id) }
+                    .onDisappear { materializedNoteIds.remove(note.id) }
                     .onHover { hovering in
                         withAnimation(.easeOut(duration: 0.12)) {
                             if hovering {

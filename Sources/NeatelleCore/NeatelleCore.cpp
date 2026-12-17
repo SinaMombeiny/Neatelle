@@ -1184,6 +1184,9 @@ DiagnosticsSnapshot diagnostics() {
                     }
                 }
             }
+            // task_threads hands back a send right per thread; dropping only the
+            // array leaked one port per thread on every 1.5 s metrics poll.
+            mach_port_deallocate(task, threadList[i]);
         }
         vm_deallocate(task, reinterpret_cast<vm_address_t>(threadList), static_cast<vm_size_t>(count) * sizeof(thread_t));
         if (hottestCPU >= 25.0 && hottestIndex >= 0) {
