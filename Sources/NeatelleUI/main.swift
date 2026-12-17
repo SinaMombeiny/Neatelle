@@ -569,6 +569,7 @@ struct ContentView: View {
                         isDark: colorScheme == .dark,
                         topContentInset: isFullScreen ? 76 : 104,
                         bottomContentInset: 56,
+                        isEditorHidden: showingRecentlyDeleted,
                         linkRequest: $linkRequest,
                         undoManager: undoController.undoManager,
                         commandRelay: commandRelay,
@@ -949,8 +950,10 @@ struct ContentView: View {
             GlassEffectContainer(spacing: 10) {
                 bar
             }
+            .background { ArrowCursorResetView() }
         } else {
             bar
+                .background { ArrowCursorResetView() }
         }
     }
 
