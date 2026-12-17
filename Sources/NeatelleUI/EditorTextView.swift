@@ -630,7 +630,10 @@ struct EditorTextView: NSViewRepresentable {
                 applyingMarkdown = false
             }
 
-            publishDocument(from: textView)
+            // `serialized` is already the canonical document value used for the
+            // live-markdown parse above. Re-serializing here repeats a full
+            // document walk and C++ conversion for every keystroke.
+            publishDocument(from: textView, markdown: serialized)
             let styleScope: NSRange? = didReparseText
                 ? nil
                 : (storage.string as NSString).paragraphRange(for: textView.selectedRange())
@@ -643,6 +646,38 @@ struct EditorTextView: NSViewRepresentable {
                 undoCoalesceMode = .none
                 pendingTypingAttributes = nil
             }
+            guard !applyingMarkdown,
+                  let textView = notification.object as? MarkdownTextView,
+                  let storage = textView.textStorage else { return }
+            let selection = textView.selectedRange()
+            guard selection.length == 0, selection.location > 0 else { return }
+            let previousIndex = selection.location - 1
+            let isAfterCodeBlock = storage.attribute(.attachment, at: previousIndex, effectiveRange: nil) is CodeBlockAttachment
+            let isAfterCodeBlockNewline = previousIndex > 0
+                && (storage.string as NSString).character(at: previousIndex) == 10
+                && storage.attribute(.attachment, at: previousIndex - 1, effectiveRange: nil) is CodeBlockAttachment
+            guard isAfterCodeBlock || isAfterCodeBlockNewline else { return }
+
+            // AppKit otherwise carries the attachment's compact code font into
+            // the empty body paragraph immediately after the block, shrinking
+            // the insertion caret (and the next text typed there).
+            let fontSize = effectiveFontSize
+            let font = NSFont(name: parent.preferences.fontFamily, size: fontSize)
+                ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            let paragraphStyle = NSMutableParagraphStyle()
+            paragraphStyle.lineSpacing = CGFloat(parent.preferences.lineSpacing)
+            paragraphStyle.paragraphSpacing = CGFloat(parent.preferences.paragraphSpacing)
+            switch parent.preferences.textAlignment {
+            case "center": paragraphStyle.alignment = .center
+            case "right": paragraphStyle.alignment = .right
+            case "justified": paragraphStyle.alignment = .justified
+            default: paragraphStyle.alignment = .left
+            }
+            textView.typingAttributes = [
+                .font: font,
+                .foregroundColor: editorInkColor(),
+                .paragraphStyle: paragraphStyle
+            ]
         }
 
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -1313,9 +1348,9 @@ struct EditorTextView: NSViewRepresentable {
             }
         }
 
-        private func publishDocument(from textView: NSTextView) {
+        private func publishDocument(from textView: NSTextView, markdown serializedMarkdown: String? = nil) {
             guard let storage = textView.textStorage else { return }
-            let markdown = MarkdownPresentationAdapter.serialize(storage)
+            let markdown = serializedMarkdown ?? MarkdownPresentationAdapter.serialize(storage)
             lastSerializedMarkdown = markdown
             parent.text = markdown
         }
