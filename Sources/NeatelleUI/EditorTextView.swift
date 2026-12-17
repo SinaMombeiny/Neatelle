@@ -319,6 +319,27 @@ final class EditorScrollView: NSScrollView {
     }
 }
 
+final class EditorScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {
+        // Keep the overlay slot completely transparent.
+    }
+
+    override func drawKnob() {
+        let knobRect = rect(for: .knob)
+        guard knobRect.width > 0, knobRect.height > 0 else { return }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let radius = min(knobRect.width, knobRect.height) / 2
+        let path = NSBezierPath(roundedRect: knobRect, xRadius: radius, yRadius: radius)
+        let color: NSColor = isDark
+            ? NSColor.white.withAlphaComponent(0.24)
+            : NSColor.black.withAlphaComponent(0.24)
+        color.setFill()
+        path.fill()
+    }
+}
+
 struct EditorTextView: NSViewRepresentable {
     @Binding var text: String
     let noteId: String
@@ -345,6 +366,8 @@ struct EditorTextView: NSViewRepresentable {
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.verticalScroller = EditorScroller()
         scrollView.borderType = .noBorder
         scrollView.appearance = isDark ? NSAppearance(named: .darkAqua) : NSAppearance(named: .aqua)
         scrollView.backgroundColor = isDark ? .black : .white
