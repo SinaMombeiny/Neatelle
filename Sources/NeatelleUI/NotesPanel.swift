@@ -106,6 +106,10 @@ struct NotesPanel: View {
                 .ignoresSafeArea()
         }
         .background {
+            ArrowCursorResetView()
+                .ignoresSafeArea()
+        }
+        .background {
             if let activeRenameId = renamingNoteId {
                 RenameClickAwayMonitor {
                     commitRename(activeRenameId)
@@ -602,6 +606,32 @@ private struct RenameClickAwayMonitor: NSViewRepresentable {
                 NSEvent.removeMonitor(monitor)
                 self.monitor = nil
             }
+        }
+    }
+}
+
+struct ArrowCursorResetView: NSViewRepresentable {
+    func makeNSView(context: Context) -> ArrowCursorNSView {
+        ArrowCursorNSView()
+    }
+
+    func updateNSView(_ nsView: ArrowCursorNSView, context: Context) {
+        nsView.window?.invalidateCursorRects(for: nsView)
+    }
+
+    final class ArrowCursorNSView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
+        override func resetCursorRects() {
+            discardCursorRects()
+            addCursorRect(bounds, cursor: .arrow)
+        }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            window?.invalidateCursorRects(for: self)
         }
     }
 }
