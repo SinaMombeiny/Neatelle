@@ -227,40 +227,22 @@ struct NotesPanel: View {
             .foregroundStyle(Color.primary.opacity(isHoveringNewNote ? 0.95 : 0.76))
             .frame(width: 34, height: 34)
 
-        if #available(macOS 26.0, *) {
-            GlassEffectContainer(spacing: 8) {
-                Button {
-                    if let renamingNoteId {
-                        commitRename(renamingNoteId)
-                    }
-                    onCreate()
-                } label: {
-                    label
-                }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
+        Button {
+            if let renamingNoteId {
+                commitRename(renamingNoteId)
             }
-            .onHover { isHoveringNewNote = $0 }
-            .help("New Note")
-        } else {
-            Button {
-                if let renamingNoteId {
-                    commitRename(renamingNoteId)
-                }
-                onCreate()
-            } label: {
-                label
-                    .background {
-                        if isHoveringNewNote {
-                            Circle()
-                                .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08))
-                        }
+            onCreate()
+        } label: {
+            label
+                .background {
+                    if isHoveringNewNote {
+                        hoverCircleBackground
                     }
-            }
-            .buttonStyle(.plain)
-            .onHover { isHoveringNewNote = $0 }
-            .help("New Note")
+                }
         }
+        .buttonStyle(.plain)
+        .onHover { isHoveringNewNote = $0 }
+        .help("New Note")
     }
 
     @ViewBuilder
@@ -329,51 +311,38 @@ struct NotesPanel: View {
         .padding(.horizontal, 14)
         .contentShape(Rectangle())
 
+        Button {
+            if let renamingNoteId {
+                commitRename(renamingNoteId)
+            }
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
+                showingRecentlyDeleted.toggle()
+                if !showingRecentlyDeleted {
+                    onSelectDeleted(nil)
+                }
+            }
+        } label: {
+            content
+                .background {
+                    if showingRecentlyDeleted || isHoveringRecentlyDeleted {
+                        activeSelectionBackground
+                            .opacity(showingRecentlyDeleted ? 1.0 : 0.65)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .onHover { isHoveringRecentlyDeleted = $0 }
+    }
+
+    @ViewBuilder
+    private var hoverCircleBackground: some View {
         if #available(macOS 26.0, *) {
-            GlassEffectContainer(spacing: 8) {
-                Button {
-                    if let renamingNoteId {
-                        commitRename(renamingNoteId)
-                    }
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
-                        showingRecentlyDeleted.toggle()
-                        if !showingRecentlyDeleted {
-                            onSelectDeleted(nil)
-                        }
-                    }
-                } label: {
-                    content
-                }
-                .buttonStyle(.plain)
-                .glassEffect(
-                    showingRecentlyDeleted
-                        ? .regular.tint(colorScheme == .dark ? Color.white.opacity(0.08) : Color.white.opacity(0.75)).interactive()
-                        : .regular.interactive(),
-                    in: .rect(cornerRadius: 13)
-                )
-            }
+            Circle()
+                .fill(Color.clear)
+                .glassEffect(.regular.interactive(), in: .circle)
         } else {
-            Button {
-                if let renamingNoteId {
-                    commitRename(renamingNoteId)
-                }
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
-                    showingRecentlyDeleted.toggle()
-                    if !showingRecentlyDeleted {
-                        onSelectDeleted(nil)
-                    }
-                }
-            } label: {
-                content
-                    .background {
-                        if showingRecentlyDeleted || isHoveringRecentlyDeleted {
-                            activeSelectionBackground
-                                .opacity(showingRecentlyDeleted ? 1.0 : 0.65)
-                        }
-                    }
-            }
-            .buttonStyle(.plain)
-            .onHover { isHoveringRecentlyDeleted = $0 }
+            Circle()
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08))
         }
     }
 

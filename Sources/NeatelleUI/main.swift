@@ -582,7 +582,7 @@ struct ContentView: View {
                         Group {
                             if let deletedId = selectedDeletedNoteId {
                                 deletedNotePreviewView(for: deletedId)
-                                    .padding(.top, isFullScreen ? 76 : 104)
+                                    .padding(.top, isFullScreen ? 10 : 12)
                             } else {
                                 recentlyDeletedPlaceholderView
                             }
@@ -798,7 +798,18 @@ struct ContentView: View {
     private func deletedNotePreviewView(for identifier: String) -> some View {
         let effectiveFontSize = noteFontSize > 0 ? noteFontSize : preferences.fontSize
         let summary = deletedNotes.first(where: { $0.id == identifier })
-        VStack(alignment: .leading, spacing: 0) {
+        ScrollView {
+            Text(deletedNotePreviewText.isEmpty ? "Empty Note" : deletedNotePreviewText)
+                .font(.system(size: effectiveFontSize))
+                .foregroundStyle(Color.primary.opacity(deletedNotePreviewText.isEmpty ? 0.35 : 0.88))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+                .padding(.horizontal, 48)
+                .padding(.top, 41)
+                .padding(.bottom, 84)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .top) {
             HStack(spacing: 8) {
                 Label("Recently Deleted — Read Only", systemImage: "trash")
                     .font(.system(size: 12.5, weight: .medium))
@@ -807,21 +818,14 @@ struct ContentView: View {
             }
             .padding(.horizontal, 48)
             .padding(.bottom, 16)
-
-            ScrollView {
-                Text(deletedNotePreviewText.isEmpty ? "Empty Note" : deletedNotePreviewText)
-                    .font(.system(size: effectiveFontSize))
-                    .foregroundStyle(Color.primary.opacity(deletedNotePreviewText.isEmpty ? 0.35 : 0.88))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 48)
-                    .padding(.bottom, 24)
-            }
-
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(colorScheme == .dark ? Color.black : Color.white)
+            .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottomTrailing) {
             recentlyDeletedActionBar(for: identifier, summary: summary)
-            .padding(.horizontal, 48)
-            .padding(.top, 12)
-            .padding(.bottom, 28)
+                .padding(.horizontal, 48)
+                .padding(.bottom, 28)
         }
         .confirmationDialog("Delete Forever?", isPresented: Binding(
             get: { deletedNoteToPermanentlyDelete != nil },
@@ -924,10 +928,12 @@ private struct RecentlyDeletedGlassButton: View {
     let colorScheme: ColorScheme
     let action: () -> Void
 
+    @State private var isHovering = false
+
     var body: some View {
         let label = Text(title)
             .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(isDestructive ? Color.red.opacity(0.92) : Color.primary.opacity(0.90))
+            .foregroundStyle(isDestructive ? Color.red.opacity(isHovering ? 1.0 : 0.92) : Color.primary.opacity(isHovering ? 1.0 : 0.90))
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
 
@@ -938,19 +944,33 @@ private struct RecentlyDeletedGlassButton: View {
             .buttonStyle(.plain)
             .glassEffect(
                 isDestructive
-                    ? .regular.tint(Color.red.opacity(0.14)).interactive()
-                    : .regular.interactive(),
+                    ? .regular.tint(Color.red.opacity(isHovering ? 0.24 : 0.14)).interactive()
+                    : (isHovering
+                        ? .regular.tint(Color.white.opacity(colorScheme == .dark ? 0.12 : 0.55)).interactive()
+                        : .regular.interactive()),
                 in: .capsule
             )
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.12)) {
+                    isHovering = hovering
+                }
+            }
         } else {
             Button(action: action) {
                 label
                     .background {
                         Capsule(style: .continuous)
-                            .fill(isDestructive ? Color.red.opacity(0.10) : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
+                            .fill(isDestructive
+                                ? Color.red.opacity(isHovering ? 0.18 : 0.10)
+                                : Color.primary.opacity(colorScheme == .dark ? (isHovering ? 0.14 : 0.08) : (isHovering ? 0.10 : 0.05)))
                     }
             }
             .buttonStyle(.plain)
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.12)) {
+                    isHovering = hovering
+                }
+            }
         }
     }
 }
