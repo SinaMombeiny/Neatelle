@@ -589,7 +589,6 @@ struct ContentView: View {
                         Group {
                             if let deletedId = selectedDeletedNoteId {
                                 deletedNotePreviewView(for: deletedId)
-                                    .padding(.top, isFullScreen ? 10 : 12)
                             } else {
                                 recentlyDeletedPlaceholderView
                             }
@@ -843,24 +842,17 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
                 .padding(.horizontal, 48)
-                .padding(.top, 41)
-                .padding(.bottom, 84)
+                .padding(.top, isFullScreen ? 52 : 56)
+                .padding(.bottom, 88)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .top) {
-            HStack(spacing: 8) {
-                Label("Recently Deleted — Read Only", systemImage: "trash")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Color.primary.opacity(0.50))
-                Spacer()
-            }
-            .padding(.horizontal, 48)
-            .padding(.bottom, 16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(colorScheme == .dark ? Color.black : Color.white)
-            .allowsHitTesting(false)
+            editorEdgeFade(edge: .top, height: isFullScreen ? 44 : 58)
         }
-        .overlay(alignment: .bottomTrailing) {
+        .overlay(alignment: .bottom) {
+            editorEdgeFade(edge: .bottom, height: 76)
+        }
+        .overlay(alignment: .bottom) {
             recentlyDeletedActionBar(for: identifier, summary: summary)
                 .padding(.horizontal, 48)
                 .padding(.bottom, 28)
@@ -926,8 +918,11 @@ struct ContentView: View {
 
     @ViewBuilder
     private func recentlyDeletedActionBar(for identifier: String, summary: DeletedNoteSummary?) -> some View {
-        let buttons = HStack(spacing: 10) {
+        let bar = HStack(spacing: 10) {
+            recentlyDeletedReadOnlyBadge
+
             Spacer()
+
             RecentlyDeletedGlassButton(
                 title: "Delete Forever",
                 isDestructive: true,
@@ -952,10 +947,32 @@ struct ContentView: View {
 
         if #available(macOS 26.0, *) {
             GlassEffectContainer(spacing: 10) {
-                buttons
+                bar
             }
         } else {
-            buttons
+            bar
+        }
+    }
+
+    @ViewBuilder
+    private var recentlyDeletedReadOnlyBadge: some View {
+        let label = Text("Read Only — Recover to edit")
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(Color.primary.opacity(0.62))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+
+        if #available(macOS 26.0, *) {
+            label
+                .glassEffect(.regular, in: .capsule)
+                .allowsHitTesting(false)
+        } else {
+            label
+                .background {
+                    Capsule(style: .continuous)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
+                }
+                .allowsHitTesting(false)
         }
     }
 }
