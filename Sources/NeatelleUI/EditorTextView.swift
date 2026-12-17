@@ -225,6 +225,16 @@ final class EditorScrollView: NSScrollView {
     var editorMaxWidth: CGFloat = 760 {
         didSet {
             if abs(oldValue - editorMaxWidth) > 0.5 {
+                captureScrollOriginForPendingLayout()
+                needsLayout = true
+            }
+        }
+    }
+
+    var verticalInset: CGFloat = 104 {
+        didSet {
+            if abs(oldValue - verticalInset) > 0.5 {
+                captureScrollOriginForPendingLayout()
                 needsLayout = true
             }
         }
@@ -232,25 +242,80 @@ final class EditorScrollView: NSScrollView {
 
     private var lastLayoutBoundsWidth: CGFloat = -1
     private var lastAppliedMaxWidth: CGFloat = -1
+    private var lastAppliedVerticalInset: CGFloat = -1
+    private var isSuppressingAutoScroll = false
+    private var pendingScrollOrigin: NSPoint?
+
+    /// NSTextView reveals its insertion point as soon as its width changes, which
+    /// can move the clip view before `layout()` runs. Capture the pre-resize
+    /// origin in `setFrameSize` so layout can restore the user's actual position.
+    private func captureScrollOriginForPendingLayout() {
+        guard pendingScrollOrigin == nil else { return }
+        pendingScrollOrigin = contentView.bounds.origin
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        if abs(newSize.width - frame.width) > 0.5 {
+            captureScrollOriginForPendingLayout()
+        }
+        super.setFrameSize(newSize)
+    }
+
+    override func scroll(_ clipView: NSClipView, to point: NSPoint) {
+        if isSuppressingAutoScroll {
+            return
+        }
+        super.scroll(clipView, to: point)
+    }
 
     override func layout() {
         NeatelleLogger.trackRate("EditorScrollView.layout", category: "Layout", threshold: 150)
-        super.layout()
-        guard let textView = documentView as? NSTextView else { return }
-        let width = bounds.width
-        guard width > 0 else { return }
-        guard abs(width - lastLayoutBoundsWidth) > 0.5 || abs(editorMaxWidth - lastAppliedMaxWidth) > 0.5 else {
+        guard let textView = documentView as? NSTextView else {
+            super.layout()
             return
         }
+        let width = bounds.width
+        let needsResizeUpdate = width > 0 && (
+            abs(width - lastLayoutBoundsWidth) > 0.5
+            || abs(editorMaxWidth - lastAppliedMaxWidth) > 0.5
+            || abs(verticalInset - lastAppliedVerticalInset) > 0.5
+        )
+        guard needsResizeUpdate else {
+            super.layout()
+            return
+        }
+
+        let clipView = contentView
+        let savedOrigin = pendingScrollOrigin ?? clipView.bounds.origin
+        let markdownTextView = textView as? MarkdownTextView
+        isSuppressingAutoScroll = true
+        markdownTextView?.isSuppressingAutoScroll = true
+        defer {
+            isSuppressingAutoScroll = false
+            markdownTextView?.isSuppressingAutoScroll = false
+        }
+
+        super.layout()
+
         lastLayoutBoundsWidth = width
         lastAppliedMaxWidth = editorMaxWidth
+        lastAppliedVerticalInset = verticalInset
 
         let targetWidth = min(max(0, width - 96), editorMaxWidth)
         let horizontalInset = max(48, (width - targetWidth) / 2)
-        if abs(textView.textContainerInset.width - horizontalInset) > 0.5 {
-            textView.textContainerInset = NSSize(width: horizontalInset, height: 0)
-            (textView as? MarkdownTextView)?.syncCodeBlockViews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if abs(textView.textContainerInset.width - horizontalInset) > 0.5
+            || abs(textView.textContainerInset.height - verticalInset) > 0.5 {
+            textView.textContainerInset = NSSize(width: horizontalInset, height: verticalInset)
+            markdownTextView?.syncCodeBlockViews(ensureLayout: true)
         }
+        let maxY = max(0, textView.bounds.height - clipView.bounds.height)
+        let clampedY = savedOrigin.y <= 1 ? 0 : min(savedOrigin.y, maxY)
+        clipView.setBoundsOrigin(NSPoint(x: savedOrigin.x, y: clampedY))
+        reflectScrolledClipView(clipView)
+        pendingScrollOrigin = nil
+        CATransaction.commit()
     }
 }
 
@@ -260,6 +325,8 @@ struct EditorTextView: NSViewRepresentable {
     let preferences: WritingPreferences
     let noteFontSize: Double
     let isDark: Bool
+    var topContentInset: CGFloat = 104
+    var bottomContentInset: CGFloat = 56
     @Binding var linkRequest: LinkRequest?
     let undoManager: UndoManager
     let commandRelay: EditorCommandRelay
@@ -273,6 +340,8 @@ struct EditorTextView: NSViewRepresentable {
     func makeNSView(context: Context) -> EditorScrollView {
         let scrollView = EditorScrollView()
         scrollView.editorMaxWidth = CGFloat(preferences.editorMaxWidth)
+        scrollView.verticalInset = topContentInset
+        scrollView.automaticallyAdjustsContentInsets = false
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
         scrollView.borderType = .noBorder
@@ -376,6 +445,7 @@ struct EditorTextView: NSViewRepresentable {
         commandRelay.textView = textView
         textView.sharedUndoManager = undoManager
         scrollView.editorMaxWidth = CGFloat(preferences.editorMaxWidth)
+        scrollView.verticalInset = topContentInset
 
         let targetAppearance = isDark ? NSAppearance(named: .darkAqua) : NSAppearance(named: .aqua)
         if scrollView.appearance != targetAppearance {
@@ -1492,6 +1562,7 @@ final class MarkdownTextView: NSTextView {
     var toggleListAction: ((Bool) -> Void)?
     var requestLink: (() -> Void)?
     var toggleNotes: (() -> Void)?
+    var isSuppressingAutoScroll = false
 
     private let fallbackUndoManager: UndoManager = {
         let manager = UndoManager()
@@ -1500,6 +1571,38 @@ final class MarkdownTextView: NSTextView {
     }()
 
     override var undoManager: UndoManager? { sharedUndoManager ?? fallbackUndoManager }
+
+    override func scrollRangeToVisible(_ range: NSRange) {
+        if isSuppressingAutoScroll {
+            return
+        }
+        super.scrollRangeToVisible(range)
+    }
+
+    override func scrollToVisible(_ rect: NSRect) -> Bool {
+        if isSuppressingAutoScroll {
+            return false
+        }
+        return super.scrollToVisible(rect)
+    }
+
+    /// Resizing the text view (window resize, toggling the notes sidebar, etc.)
+    /// makes AppKit reveal the insertion point, which yanks the viewport away
+    /// from wherever the reader actually is. Suppress that reveal while the
+    /// frame is being adjusted; explicit reveal calls from editing still work.
+    override func setFrameSize(_ newSize: NSSize) {
+        let wasSuppressing = isSuppressingAutoScroll
+        isSuppressingAutoScroll = true
+        super.setFrameSize(newSize)
+        isSuppressingAutoScroll = wasSuppressing
+    }
+
+    override func setConstrainedFrameSize(_ targetSize: NSSize) {
+        let wasSuppressing = isSuppressingAutoScroll
+        isSuppressingAutoScroll = true
+        super.setConstrainedFrameSize(targetSize)
+        isSuppressingAutoScroll = wasSuppressing
+    }
 
     override func layout() {
         super.layout()
