@@ -282,7 +282,10 @@ struct EditorTextView: NSViewRepresentable {
         let textView = MarkdownTextView(frame: .zero)
         textView.sharedUndoManager = undoManager
         textView.isRichText = true
-        textView.allowsUndo = true
+        // Custom snapshot undo (registered on the shared manager) is the sole
+        // mechanism; automatic text undo registrations on that app-lifetime
+        // manager can outlive this text view and crash when popped.
+        textView.allowsUndo = false
         textView.importsGraphics = false
         textView.usesFontPanel = false
         textView.isAutomaticTextCompletionEnabled = false
