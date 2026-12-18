@@ -534,6 +534,7 @@ struct EditorTextView: NSViewRepresentable {
         private var pendingLinkSpansAfterEdit: [CoreMarkdownSpan]?
         private var pastedLinkSpans: [CoreMarkdownSpan] = []
         private var pendingTypingAttributes: [NSAttributedString.Key: Any]?
+        fileprivate var needsFullStylePass = false
         private var undoCoalesceMode: UndoCoalesceMode = .none
         private var undoCoalescePoint = 0
         private var undoCoalesceTime = Date.distantPast
@@ -775,9 +776,10 @@ struct EditorTextView: NSViewRepresentable {
             // live-markdown parse above. Re-serializing here repeats a full
             // document walk and C++ conversion for every keystroke.
             publishDocument(from: textView, markdown: serialized)
-            let styleScope: NSRange? = didReparseText
+            let styleScope: NSRange? = (didReparseText || needsFullStylePass)
                 ? nil
                 : (storage.string as NSString).paragraphRange(for: textView.selectedRange())
+            needsFullStylePass = false
             applyVisualStyles(to: textView, scope: styleScope)
             textView.scrollRangeToVisible(textView.selectedRange())
         }
@@ -920,6 +922,9 @@ struct EditorTextView: NSViewRepresentable {
                     }
                 }
                 return mapped
+            }
+            if affectedCharRange.length > 0 || replacementLength > 1 || (replacementString?.contains(where: { $0 == "\n" || $0 == "\r" }) == true) {
+                needsFullStylePass = true
             }
             registerUserEditUndo(for: textView, affectedCharRange: affectedCharRange,
                                  replacementString: replacementString)
@@ -2020,11 +2025,18 @@ final class MarkdownTextView: NSTextView {
         let normalized = Self.normalizePastedAttributedString(rawAttributed)
         let selection = selectedRange()
         guard shouldChangeText(in: selection, replacementString: normalized.string) else { return }
-        (delegate as? EditorTextView.Coordinator)?.registerPastedLinks(from: normalized, at: selection.location)
-        textStorage?.replaceCharacters(in: selection, with: normalized)
+        let coordinator = delegate as? EditorTextView.Coordinator
+        coordinator?.registerPastedLinks(from: normalized, at: selection.location)
+        coordinator?.needsFullStylePass = true
+        if let storage = textStorage {
+            storage.beginEditing()
+            storage.replaceCharacters(in: selection, with: normalized)
+            storage.endEditing()
+        }
         let endLocation = selection.location + (normalized.string as NSString).length
         setSelectedRange(NSRange(location: endLocation, length: 0))
         didChangeText()
+        needsDisplay = true
     }
 
     private static func readRichPasteboardString(from pasteboard: NSPasteboard) -> NSAttributedString? {
