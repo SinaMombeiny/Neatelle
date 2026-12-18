@@ -105,7 +105,7 @@ final class CodeBlockAttachment: NSTextAttachment, @unchecked Sendable {
     weak var coordinator: EditorTextView.Coordinator?
     var activeView: CodeBlockContainerView?
 
-    init(code: String, language: String, wrapLines: Bool = false, isCollapsed: Bool = false) {
+    init(code: String, language: String, wrapLines: Bool = true, isCollapsed: Bool = false) {
         self.code = code
         self.language = CodeLanguage.canonicalId(for: language)
         self.wrapLines = wrapLines
@@ -120,7 +120,7 @@ final class CodeBlockAttachment: NSTextAttachment, @unchecked Sendable {
     required init?(coder: NSCoder) {
         self.code = ""
         self.language = "text"
-        self.wrapLines = false
+        self.wrapLines = true
         self.isCollapsed = false
         super.init(coder: coder)
         let cellBox = MainActor.assumeIsolated {
@@ -195,13 +195,16 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
 
     private let bodyContainer = NSView()
     private let gutterView = CodeLineNumberGutterView()
-    private let codeScrollView = NSScrollView()
+    private let codeScrollView = HorizontalCodeScrollView()
     let codeTextView = CodeBlockTextView()
 
-    private var isCodeFocused = false
     private var isMouseInside = false
     private var isUpdatingText = false
     private var lastReportedHeight: CGFloat = 0
+    private var cachedFittingHeight: CGFloat = 0
+    private var cachedFittingWidth: CGFloat = -1
+    private var cachedHeightDirty = true
+    private var lastGutterBoundsSize: CGSize = .zero
     private var copyResetTask: Task<Void, Never>?
     private var languagePopover: NSPopover?
     private var hoverTrackingArea: NSTrackingArea?
@@ -250,9 +253,9 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         codeTextView.insertionPointColor = dark
             ? NSColor(calibratedWhite: 0.90, alpha: 1)
             : NSColor(calibratedWhite: 0.14, alpha: 1)
-        updateBorder()
         updateHeaderControls()
         applySyntaxHighlighting()
+        cachedHeightDirty = true
         gutterView.needsDisplay = true
     }
 
@@ -324,16 +327,12 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         codeTextView.font = Self.vsCodeFont
         codeTextView.textColor = NSColor(calibratedWhite: 0.86, alpha: 1)
         codeTextView.insertionPointColor = NSColor(calibratedWhite: 0.90, alpha: 1)
-        codeTextView.textContainerInset = NSSize(width: 4, height: bodyTopPadding)
+        codeTextView.textContainerInset = NSSize(width: 8, height: bodyTopPadding)
         codeTextView.isVerticallyResizable = true
         codeTextView.minSize = NSSize(width: 0, height: 0)
         codeTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         codeTextView.delegate = self
 
-        codeTextView.onFocusChanged = { [weak self] focused in
-            self?.isCodeFocused = focused
-            self?.updateBorder()
-        }
         codeTextView.onExitBlock = { [weak self] direction in
             guard let self, let attachment = self.attachment else { return }
             attachment.coordinator?.exitCodeBlock(attachment, direction: direction)
@@ -354,6 +353,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         isUpdatingText = true
         codeTextView.string = attachment.code
         isUpdatingText = false
+        cachedHeightDirty = true
         updateHeaderControls()
         applyWrapMode()
         applySyntaxHighlighting()
@@ -400,26 +400,22 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         needsLayout = true
     }
 
-    private func updateBorder() {
-        if isCodeFocused {
-            layer?.borderWidth = 1.5
-            layer?.borderColor = NSColor(calibratedRed: 0.16, green: 0.48, blue: 1.0, alpha: 0.85).cgColor
-        } else {
-            layer?.borderWidth = 0
-            layer?.borderColor = nil
-        }
-    }
-
     private func applyWrapMode() {
         let wrap = attachment?.wrapLines ?? false
         if wrap {
             codeScrollView.hasHorizontalScroller = false
             codeTextView.isHorizontallyResizable = false
             codeTextView.autoresizingMask = [.width]
-            codeTextView.textContainer?.widthTracksTextView = true
+            // The container width is driven explicitly from `layout()` and
+            // `measuredBodyHeight`; letting the view track it instead fights
+            // those measurements and invalidates their layout.
+            codeTextView.textContainer?.widthTracksTextView = false
             let contentWidth = max(120, bounds.width - gutterWidth - 8)
             codeTextView.frame.size.width = contentWidth
-            codeTextView.textContainer?.containerSize = NSSize(width: contentWidth, height: CGFloat.greatestFiniteMagnitude)
+            codeTextView.textContainer?.containerSize = NSSize(
+                width: max(120, contentWidth - 2 * codeTextView.textContainerInset.width),
+                height: CGFloat.greatestFiniteMagnitude
+            )
         } else {
             codeScrollView.hasHorizontalScroller = true
             codeTextView.isHorizontallyResizable = true
@@ -427,7 +423,15 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
             codeTextView.textContainer?.widthTracksTextView = false
             codeTextView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         }
+        cachedHeightDirty = true
         codeTextView.layoutManager?.ensureLayout(for: codeTextView.textContainer!)
+    }
+
+    func updateWrapMode() {
+        applyWrapMode()
+        applySyntaxHighlighting()
+        needsLayout = true
+        notifyLayoutHeightChanged()
     }
 
     func fittingHeight(forWidth width: CGFloat) -> CGFloat {
@@ -435,8 +439,15 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         if attachment.isCollapsed {
             return headerHeight
         }
+        if !cachedHeightDirty && (!attachment.wrapLines || abs(width - cachedFittingWidth) <= 0.5) {
+            return cachedFittingHeight
+        }
         let bodyHeight = measuredBodyHeight(forWidth: width)
-        return headerHeight + bodyHeight
+        let total = headerHeight + bodyHeight
+        cachedFittingHeight = total
+        cachedFittingWidth = width
+        cachedHeightDirty = false
+        return total
     }
 
     private func measuredBodyHeight(forWidth width: CGFloat) -> CGFloat {
@@ -445,16 +456,19 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
             return 38
         }
         if attachment?.wrapLines == true {
-            let textWidth = max(120, width - gutterWidth - 8)
+            let textWidth = max(120, width - gutterWidth - 8 - 2 * codeTextView.textContainerInset.width)
             if abs(textContainer.containerSize.width - textWidth) > 0.5 {
                 textContainer.containerSize = NSSize(width: textWidth, height: CGFloat.greatestFiniteMagnitude)
             }
         }
         layoutManager.ensureLayout(for: textContainer)
         let usedHeight = layoutManager.usedRect(for: textContainer).height
-        let lineCount = max(1, codeTextView.string.split(separator: "\n", omittingEmptySubsequences: false).count)
-        let minLineHeight = ceil(Self.vsCodeFont.ascender - Self.vsCodeFont.descender + Self.vsCodeFont.leading + 4)
-        let textHeight = max(usedHeight, CGFloat(lineCount) * minLineHeight)
+        let textHeight: CGFloat
+        if codeTextView.string.isEmpty {
+            textHeight = ceil(Self.vsCodeFont.ascender - Self.vsCodeFont.descender + Self.vsCodeFont.leading)
+        } else {
+            textHeight = usedHeight
+        }
         return max(38, ceil(textHeight + bodyTopPadding + bodyBottomPadding))
     }
 
@@ -492,15 +506,20 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         codeScrollView.frame = NSRect(x: gutterWidth, y: 0, width: max(100, width - gutterWidth - 8), height: bodyHeight)
 
         if attachment?.wrapLines == true {
-            let textWidth = codeScrollView.contentSize.width
+            let textWidth = max(120, codeScrollView.contentSize.width)
             if abs(codeTextView.frame.width - textWidth) > 0.5 {
                 codeTextView.frame.size.width = textWidth
-                codeTextView.textContainer?.containerSize = NSSize(width: textWidth, height: CGFloat.greatestFiniteMagnitude)
+            }
+            let containerWidth = max(120, textWidth - 2 * codeTextView.textContainerInset.width)
+            if abs((codeTextView.textContainer?.containerSize.width ?? 0) - containerWidth) > 0.5 {
+                codeTextView.textContainer?.containerSize = NSSize(width: containerWidth, height: CGFloat.greatestFiniteMagnitude)
             }
         }
-        codeTextView.frame.size.height = max(bodyHeight, codeTextView.frame.height)
-        gutterView.needsDisplay = true
-        window?.invalidateCursorRects(for: self)
+        codeTextView.frame.size.height = bodyHeight
+        if gutterView.bounds.size != lastGutterBoundsSize {
+            lastGutterBoundsSize = gutterView.bounds.size
+            gutterView.needsDisplay = true
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -604,6 +623,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
     func focusEditor() {
         if attachment?.isCollapsed == true {
             attachment?.isCollapsed = false
+            cachedHeightDirty = true
             updateHeaderControls()
             notifyLayoutHeightChanged()
         }
@@ -615,6 +635,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
     func textDidChange(_ notification: Notification) {
         guard !isUpdatingText, let attachment else { return }
         attachment.code = codeTextView.string
+        cachedHeightDirty = true
         applySyntaxHighlighting()
         gutterView.needsDisplay = true
         notifyLayoutHeightChanged()
@@ -751,6 +772,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
             .foregroundColor: baseColor,
             .paragraphStyle: paragraph
         ], range: entire)
+        applyWrappedLineIndentation(in: storage, font: font, lineSpacing: paragraph.lineSpacing)
 
         let language = attachment?.language ?? "text"
         if language != "text", entire.length > 0 {
@@ -773,6 +795,53 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
             .paragraphStyle: paragraph
         ]
         codeTextView.undoManager?.enableUndoRegistration()
+    }
+
+    /// VS Code-style wrapping keeps continuation lines aligned with the wrapped
+    /// line's own leading whitespace instead of restarting at column zero.
+    private func applyWrappedLineIndentation(in storage: NSTextStorage, font: NSFont, lineSpacing: CGFloat) {
+        guard attachment?.wrapLines == true else { return }
+        let spaceWidth = (" " as NSString).size(withAttributes: [.font: font]).width
+        guard spaceWidth > 0 else { return }
+        let text = storage.string as NSString
+        var cursor = 0
+        var styles: [Int: NSParagraphStyle] = [:]
+        while cursor < text.length {
+            let lineRange = text.lineRange(for: NSRange(location: cursor, length: 0))
+            let columns = Self.indentationColumns(of: text, in: lineRange)
+            if columns > 0 {
+                let style: NSParagraphStyle
+                if let cached = styles[columns] {
+                    style = cached
+                } else {
+                    let paragraph = NSMutableParagraphStyle()
+                    paragraph.lineSpacing = lineSpacing
+                    paragraph.headIndent = CGFloat(columns) * spaceWidth
+                    styles[columns] = paragraph
+                    style = paragraph
+                }
+                storage.addAttribute(.paragraphStyle, value: style, range: lineRange)
+            }
+            cursor = NSMaxRange(lineRange)
+        }
+    }
+
+    private static func indentationColumns(of text: NSString, in lineRange: NSRange, tabWidth: Int = 4) -> Int {
+        var columns = 0
+        var index = lineRange.location
+        let end = NSMaxRange(lineRange)
+        while index < end {
+            switch text.character(at: index) {
+            case 0x20:
+                columns += 1
+            case 0x09:
+                columns += tabWidth - (columns % tabWidth)
+            default:
+                return columns
+            }
+            index += 1
+        }
+        return columns
     }
 
     // MARK: - Actions
@@ -803,6 +872,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         let pickerVC = LanguagePickerViewController(selectedLanguageId: attachment.language) { [weak self, weak popover] chosen in
             guard let self, let attachment = self.attachment else { return }
             attachment.language = chosen.id
+            self.cachedHeightDirty = true
             self.updateHeaderControls()
             self.applySyntaxHighlighting()
             attachment.coordinator?.codeBlockDidChange(attachment)
@@ -821,8 +891,23 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
     }
 }
 
+final class HorizontalCodeScrollView: NSScrollView {
+    override func scrollWheel(with event: NSEvent) {
+        let dy = abs(event.scrollingDeltaY)
+        let dx = abs(event.scrollingDeltaX)
+        if dy > dx {
+            if let outer = enclosingScrollView {
+                outer.scrollWheel(with: event)
+            } else {
+                nextResponder?.scrollWheel(with: event)
+            }
+            return
+        }
+        super.scrollWheel(with: event)
+    }
+}
+
 final class CodeBlockTextView: NSTextView {
-    var onFocusChanged: ((Bool) -> Void)?
     var onExitBlock: ((Int) -> Void)?
 
     // Code block text views are created/destroyed frequently; a per-instance
@@ -835,18 +920,6 @@ final class CodeBlockTextView: NSTextView {
     }()
 
     override var undoManager: UndoManager? { codeBlockUndoManager }
-
-    override func becomeFirstResponder() -> Bool {
-        let ok = super.becomeFirstResponder()
-        if ok { onFocusChanged?(true) }
-        return ok
-    }
-
-    override func resignFirstResponder() -> Bool {
-        let ok = super.resignFirstResponder()
-        if ok { onFocusChanged?(false) }
-        return ok
-    }
 
     override func insertTab(_ sender: Any?) {
         insertText("    ", replacementRange: selectedRange())
@@ -940,6 +1013,7 @@ final class CodeLineNumberGutterView: NSView {
         let length = source.length
         let scrollY = textView.enclosingScrollView?.contentView.bounds.origin.y ?? 0
         let originY = textView.textContainerOrigin.y - scrollY
+        let lineHeight = ceil(codeFont.ascender - codeFont.descender + codeFont.leading + 4)
 
         var lineNumber = 1
         var charIndex = 0
@@ -956,9 +1030,15 @@ final class CodeLineNumberGutterView: NSView {
                 y = extraRect.minY + originY
             }
 
-            let label = "\(lineNumber)" as NSString
-            let size = label.size(withAttributes: attrs)
-            label.draw(at: NSPoint(x: bounds.width - size.width - 10, y: y), withAttributes: attrs)
+            if y > dirtyRect.maxY + lineHeight {
+                break
+            }
+
+            if y + lineHeight >= dirtyRect.minY - lineHeight {
+                let label = "\(lineNumber)" as NSString
+                let size = label.size(withAttributes: attrs)
+                label.draw(at: NSPoint(x: bounds.width - size.width - 10, y: y), withAttributes: attrs)
+            }
 
             if charIndex >= length { break }
             let lineRange = source.lineRange(for: NSRange(location: charIndex, length: 0))
