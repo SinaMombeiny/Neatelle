@@ -436,7 +436,8 @@ private struct TahoeWindowChrome: NSViewRepresentable {
             appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .black : .white
         }
         window.isOpaque = true
-        window.isMovableByWindowBackground = true
+        window.isMovableByWindowBackground = false
+        window.acceptsMouseMovedEvents = true
         window.styleMask.insert(.fullSizeContentView)
         window.contentMinSize = minSize
 
@@ -471,31 +472,51 @@ private struct TahoeWindowChrome: NSViewRepresentable {
     final class Coordinator {
         var configuredWindowID: ObjectIdentifier?
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+        private var persistTask: Task<Void, Never>?
 
         func attach(to window: NSWindow) {
             removeObservers()
             let center = NotificationCenter.default
-            let names: [Notification.Name] = [
-                NSWindow.didResizeNotification,
-                NSWindow.didMoveNotification,
-                NSWindow.willCloseNotification
-            ]
-            for name in names {
-                let token = center.addObserver(forName: name, object: window, queue: .main) { [weak window] _ in
+            for name in [NSWindow.didResizeNotification, NSWindow.didMoveNotification] {
+                let token = center.addObserver(forName: name, object: window, queue: .main) { [weak self, weak window] _ in
                     MainActor.assumeIsolated {
-                        guard let window,
-                              !window.styleMask.contains(.fullScreen) else { return }
-                        let frame = window.frame
-                        guard frame.width >= TahoeWindowChrome.minSize.width,
-                              frame.height >= TahoeWindowChrome.minSize.height else { return }
-                        UserDefaults.standard.set(NSStringFromRect(frame), forKey: TahoeWindowChrome.frameDefaultsKey)
+                        guard let self, let window else { return }
+                        // Live resize/move fires continuously; writing the frame
+                        // to UserDefaults on every event is wasted work.
+                        self.scheduleFramePersist(window)
                     }
                 }
                 observers.append(token)
             }
+            let closeToken = center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak window] _ in
+                MainActor.assumeIsolated {
+                    guard let window else { return }
+                    TahoeWindowChrome.Coordinator.persistFrame(window)
+                }
+            }
+            observers.append(closeToken)
+        }
+
+        private func scheduleFramePersist(_ window: NSWindow) {
+            persistTask?.cancel()
+            persistTask = Task { @MainActor [weak window] in
+                try? await Task.sleep(for: .milliseconds(400))
+                guard !Task.isCancelled, let window else { return }
+                Self.persistFrame(window)
+            }
+        }
+
+        private static func persistFrame(_ window: NSWindow) {
+            guard !window.styleMask.contains(.fullScreen) else { return }
+            let frame = window.frame
+            guard frame.width >= TahoeWindowChrome.minSize.width,
+                  frame.height >= TahoeWindowChrome.minSize.height else { return }
+            UserDefaults.standard.set(NSStringFromRect(frame), forKey: TahoeWindowChrome.frameDefaultsKey)
         }
 
         private func removeObservers() {
+            persistTask?.cancel()
+            persistTask = nil
             for token in observers {
                 NotificationCenter.default.removeObserver(token)
             }
@@ -506,6 +527,54 @@ private struct TahoeWindowChrome: NSViewRepresentable {
             for token in observers {
                 NotificationCenter.default.removeObserver(token)
             }
+        }
+    }
+}
+
+/// A zero-cost hover strip: it reports pointer entry/exit but never takes
+/// clicks, so the window's traffic lights and editor stay fully interactive.
+private struct EdgeHoverView: NSViewRepresentable {
+    let onHoverChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> TrackingView {
+        let view = TrackingView()
+        view.onHoverChange = onHoverChange
+        return view
+    }
+
+    func updateNSView(_ nsView: TrackingView, context: Context) {
+        nsView.onHoverChange = onHoverChange
+    }
+
+    final class TrackingView: NSView {
+        var onHoverChange: ((Bool) -> Void)?
+        private var hoverTrackingArea: NSTrackingArea?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let hoverTrackingArea {
+                removeTrackingArea(hoverTrackingArea)
+            }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            hoverTrackingArea = area
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            super.mouseEntered(with: event)
+            onHoverChange?(true)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            super.mouseExited(with: event)
+            onHoverChange?(false)
         }
     }
 }
@@ -522,6 +591,14 @@ struct ContentView: View {
     @State private var pendingLibraryRefresh: Task<Void, Never>?
     @State private var linkRequest: LinkRequest?
     @State private var isFullScreen = false
+    @State private var hoverRevealOpened = false
+    @State private var hoverCloseTask: Task<Void, Never>?
+    @State private var hoverRevealTask: Task<Void, Never>?
+    @State private var pointerInEdgeStrip = false
+    @State private var pointerInPanel = false
+    @State private var isMenuTracking = false
+    @State private var isRenamingNote = false
+    @State private var isWindowResizing = false
     @Binding var preferences: WritingPreferences
     @Binding var noteFontSize: Double
     @Binding var showsNotes: Bool
@@ -549,9 +626,17 @@ struct ContentView: View {
                         onRename: renameNote,
                         onDelete: deleteNote,
                         onRestore: restoreNote,
-                        onPermanentDelete: permanentlyDeleteNote
+                        onPermanentDelete: permanentlyDeleteNote,
+                        onEditingChanged: { isRenamingNote = $0 }
                     )
                     .frame(width: sidebarWidth)
+                    .onHover { hovering in
+                        // Separate flag per region: tracking-area events arrive
+                        // in no fixed order, so one shared flag made leaving the
+                        // edge strip cancel the panel's own "entered" state.
+                        pointerInPanel = hovering
+                        if hovering { cancelHoverClose() } else { scheduleHoverClose() }
+                    }
                     .transition(.move(edge: .leading).combined(with: .opacity))
 
                     Rectangle()
@@ -568,6 +653,7 @@ struct ContentView: View {
                         noteFontSize: noteFontSize,
                         isDark: colorScheme == .dark,
                         topContentInset: isFullScreen ? 76 : 104,
+                        topSafeZoneHeight: isFullScreen ? 44 : 58,
                         bottomContentInset: 56,
                         isEditorHidden: showingRecentlyDeleted,
                         linkRequest: $linkRequest,
@@ -579,6 +665,7 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay(alignment: .top) {
                         editorEdgeFade(edge: .top, height: isFullScreen ? 44 : 58)
+                            .background { ArrowCursorResetView() }
                     }
                     .overlay(alignment: .bottom) {
                         editorEdgeFade(edge: .bottom, height: 48)
@@ -604,7 +691,22 @@ struct ContentView: View {
             }
             .ignoresSafeArea(.container, edges: .top)
             .background(colorScheme == .dark ? Color.black : Color.white)
-            .animation(.spring(response: 0.38, dampingFraction: 0.88), value: showsNotes)
+            .animation(.spring(response: 0.32, dampingFraction: 1.0), value: showsNotes)
+            .overlay(alignment: .leading) {
+                if preferences.edgeRevealNotes {
+                    EdgeHoverView { hovering in
+                        pointerInEdgeStrip = hovering
+                        if hovering {
+                            scheduleHoverReveal()
+                        } else {
+                            cancelHoverReveal()
+                            scheduleHoverClose()
+                        }
+                    }
+                    .frame(width: 28)
+                    .padding(.top, isFullScreen ? 0 : 44)
+                }
+            }
         }
         .background(TahoeWindowChrome(isFullScreen: isFullScreen))
         .background(colorScheme == .dark ? Color.black : Color.white)
@@ -629,8 +731,44 @@ struct ContentView: View {
         .onChange(of: preferences) { _, newValue in
             newValue.persist()
         }
+        .onChange(of: showsNotes) { _, isShowing in
+            if !isShowing { hoverRevealOpened = false }
+        }
+        .onChange(of: preferences.edgeRevealNotes) { _, enabled in
+            guard !enabled else { return }
+            cancelHoverClose()
+            cancelHoverReveal()
+            if hoverRevealOpened {
+                hoverRevealOpened = false
+                showsNotes = false
+            }
+        }
+        .onChange(of: isRenamingNote) { _, renaming in
+            if !renaming { scheduleHoverClose() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
+            isMenuTracking = true
+            cancelHoverClose()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
+            isMenuTracking = false
+            scheduleHoverClose()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willStartLiveResizeNotification)) { _ in
+            isWindowResizing = true
+            cancelHoverReveal()
+            if hoverRevealOpened {
+                hoverRevealOpened = false
+                showsNotes = false
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndLiveResizeNotification)) { _ in
+            isWindowResizing = false
+        }
         .onDisappear {
             pendingLibraryRefresh?.cancel()
+            hoverCloseTask?.cancel()
+            hoverRevealTask?.cancel()
             NeatelleCore.save()
         }
         .sheet(item: $linkRequest) { request in
@@ -694,6 +832,53 @@ struct ContentView: View {
             // Typing only changes the active note's summary. Reloading the trash
             // here re-read and parsed every deleted note on each typing pause.
             notes = NeatelleCore.notesList().map(NoteSummary.init(cpp:))
+        }
+    }
+
+    private func scheduleHoverReveal() {
+        cancelHoverClose()
+        guard preferences.edgeRevealNotes, !showsNotes, !showingRecentlyDeleted, !isWindowResizing else { return }
+        hoverRevealTask?.cancel()
+        hoverRevealTask = Task { @MainActor in
+            // Dwell first: merely passing the pointer across the edge, or
+            // dragging a window border, must not open the panel.
+            try? await Task.sleep(for: .milliseconds(1000))
+            guard !Task.isCancelled, pointerInEdgeStrip, !isWindowResizing else { return }
+            hoverRevealOpened = true
+            showsNotes = true
+        }
+    }
+
+    private func cancelHoverReveal() {
+        hoverRevealTask?.cancel()
+        hoverRevealTask = nil
+    }
+
+    private func cancelHoverClose() {
+        hoverCloseTask?.cancel()
+        hoverCloseTask = nil
+    }
+
+    private var pointerInRevealRegion: Bool { pointerInEdgeStrip || pointerInPanel }
+
+    /// Closes a hover-revealed panel after a short delay, so crossing the
+    /// panel's edge or opening a context menu does not flicker it shut.
+    /// A manually opened panel is never touched.
+    private func scheduleHoverClose() {
+        guard hoverRevealOpened, !pointerInRevealRegion else { return }
+        hoverCloseTask?.cancel()
+        hoverCloseTask = Task { @MainActor in
+            while !Task.isCancelled {
+                // Long enough for the slide-in animation to finish, so a quick
+                // move from the edge into the panel always lands first.
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, hoverRevealOpened else { return }
+                if pointerInRevealRegion { return }
+                if isMenuTracking || isRenamingNote { continue }
+                hoverRevealOpened = false
+                showsNotes = false
+                return
+            }
         }
     }
 
