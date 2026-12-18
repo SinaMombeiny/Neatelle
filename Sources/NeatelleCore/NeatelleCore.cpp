@@ -45,6 +45,7 @@ struct WritingPreferences {
     double editorMaxWidth = 760;
     std::string textAlignment = "left";
     std::string appearance = "system";
+    bool edgeRevealNotes = true;
 };
 
 Document document;
@@ -469,6 +470,7 @@ void loadPreferencesLocked() {
     if (colorScheme == "light" || colorScheme == "dark" || colorScheme == "system") {
         preferences.appearance = colorScheme;
     }
+    preferences.edgeRevealNotes = jsonNumberValue(stored, "edgeRevealNotes", preferences.edgeRevealNotes ? 1.0 : 0.0) != 0.0;
     preferences.fontSize = std::clamp(jsonNumberValue(stored, "fontSize", preferences.fontSize), 9.0, 48.0);
     preferences.lineSpacing = std::clamp(jsonNumberValue(stored, "lineSpacing", preferences.lineSpacing), 0.0, 16.0);
     preferences.paragraphSpacing = std::clamp(jsonNumberValue(stored, "paragraphSpacing", preferences.paragraphSpacing), 0.0, 40.0);
@@ -528,7 +530,8 @@ bool savePreferencesLocked() {
         ",\"paragraphSpacing\":" + std::to_string(preferences.paragraphSpacing) +
         ",\"editorMaxWidth\":" + std::to_string(preferences.editorMaxWidth) +
         ",\"textAlignment\":\"" + jsonEscape(preferences.textAlignment) +
-        "\",\"appearance\":\"" + jsonEscape(preferences.appearance) + "\"}";
+        "\",\"appearance\":\"" + jsonEscape(preferences.appearance) +
+        "\",\"edgeRevealNotes\":" + (preferences.edgeRevealNotes ? "1" : "0") + "}";
     if (!writeAtomically(preferencesFile(), json)) return false;
     preferencesDirty = false;
     return true;
@@ -1097,6 +1100,19 @@ void setAppearance(const std::string &value) {
     std::lock_guard<std::mutex> lock(documentMutex);
     if (preferences.appearance == value) return;
     preferences.appearance = value;
+    preferencesDirty = true;
+    scheduleSaveLocked();
+}
+
+bool edgeRevealNotesEnabled() {
+    std::lock_guard<std::mutex> lock(documentMutex);
+    return preferences.edgeRevealNotes;
+}
+
+void setEdgeRevealNotes(bool value) {
+    std::lock_guard<std::mutex> lock(documentMutex);
+    if (preferences.edgeRevealNotes == value) return;
+    preferences.edgeRevealNotes = value;
     preferencesDirty = true;
     scheduleSaveLocked();
 }
