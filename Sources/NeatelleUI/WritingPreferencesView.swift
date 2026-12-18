@@ -11,6 +11,7 @@ struct WritingPreferences: Equatable {
     var editorMaxWidth: Double
     var textAlignment: String
     var appearance: String
+    var edgeRevealNotes: Bool
 
     static let defaults = WritingPreferences(
         fontFamily: "STIX Two Text",
@@ -19,7 +20,8 @@ struct WritingPreferences: Equatable {
         paragraphSpacing: 3,
         editorMaxWidth: 760,
         textAlignment: "left",
-        appearance: "system"
+        appearance: "system",
+        edgeRevealNotes: true
     )
 
     static func load() -> WritingPreferences {
@@ -30,7 +32,8 @@ struct WritingPreferences: Equatable {
             paragraphSpacing: NeatelleCore.paragraphSpacing(),
             editorMaxWidth: NeatelleCore.editorMaxWidth(),
             textAlignment: String(NeatelleCore.textAlignmentString()),
-            appearance: String(NeatelleCore.appearanceString())
+            appearance: String(NeatelleCore.appearanceString()),
+            edgeRevealNotes: NeatelleCore.edgeRevealNotesEnabled()
         )
     }
 
@@ -50,6 +53,7 @@ struct WritingPreferences: Equatable {
         NeatelleCore.setEditorMaxWidth(editorMaxWidth)
         NeatelleCore.setTextAlignment(std.string(textAlignment))
         NeatelleCore.setAppearance(std.string(appearance))
+        NeatelleCore.setEdgeRevealNotes(edgeRevealNotes)
     }
 }
 
@@ -155,6 +159,20 @@ struct WritingPreferencesView: View {
                         .labelsHidden()
                         .pickerStyle(.segmented)
                         .fixedSize()
+                    }
+
+                    SettingsDivider(colorScheme: colorScheme)
+
+                    SettingsRow(
+                        title: "Reveal Notes on Hover",
+                        subtitle: "Show the notes panel when the pointer reaches the left edge, hide it when you move away",
+                        isModified: preferences.edgeRevealNotes != WritingPreferences.defaults.edgeRevealNotes,
+                        onReset: { preferences.edgeRevealNotes = WritingPreferences.defaults.edgeRevealNotes }
+                    ) {
+                        Toggle("", isOn: $preferences.edgeRevealNotes)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                     }
                 }
 
