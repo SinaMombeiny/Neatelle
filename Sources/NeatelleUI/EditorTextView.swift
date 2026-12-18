@@ -1431,6 +1431,12 @@ struct EditorTextView: NSViewRepresentable {
                                           noteId: String, actionName: String,
                                           for textView: NSTextView) {
             guard let undoManager = textView.undoManager else { return }
+            // Each snapshot retains the whole note. Scale the stack depth down
+            // for large notes so twenty undo steps cannot pin tens of MB.
+            let levels = Int(NeatelleCore.undoLevelLimit(Int64(markdownSnapshot.utf16.count)))
+            if undoManager.levelsOfUndo != levels {
+                undoManager.levelsOfUndo = levels
+            }
             undoManager.setActionName(actionName)
             undoManager.registerUndo(withTarget: undoManager) { [weak self, weak textView] _ in
                 MainActor.assumeIsolated {
@@ -1601,40 +1607,54 @@ final class MarkdownTextView: NSTextView {
         // just their code string, so a note with many code blocks no longer
         // pays for a full AppKit editor per block.
         let origin = textContainerOrigin
-        let visible = visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
+        let visible = visibleRect
         let activationMargin = max(400, visible.height)
         let keepMargin = activationMargin * 2
-        let activationGlyphs = layoutManager.glyphRange(
-            forBoundingRect: visible.insetBy(dx: 0, dy: -activationMargin),
-            in: textContainer
-        )
-        let activationRange = layoutManager.characterRange(forGlyphRange: activationGlyphs, actualGlyphRange: nil)
-        let keepGlyphs = layoutManager.glyphRange(
-            forBoundingRect: visible.insetBy(dx: 0, dy: -keepMargin),
-            in: textContainer
-        )
-        let keepRange = layoutManager.characterRange(forGlyphRange: keepGlyphs, actualGlyphRange: nil)
+        let activationRect = visible.insetBy(dx: 0, dy: -activationMargin)
+        let keepRect = visible.insetBy(dx: 0, dy: -keepMargin)
+
+        // A code block attachment is a single glyph spanning the block's whole
+        // height. `glyphRange(forBoundingRect:)` reports nothing when the
+        // viewport sits inside such a tall glyph, so measure each attachment's
+        // own layout rect instead; that is always reliable for large blocks.
+        func layoutRect(for range: NSRange) -> NSRect {
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            guard glyphRange.length > 0 else { return .null }
+            return layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+                .offsetBy(dx: origin.x, dy: origin.y)
+        }
 
         var keptContainers = Set<ObjectIdentifier>()
         var toPosition: [(CodeBlockAttachment, NSRange)] = []
         for (attachment, range) in attachments {
-            if NSIntersectionRange(range, activationRange).length > 0 {
-                keptContainers.insert(ObjectIdentifier(attachment.ensureContainerView()))
+            let rect = layoutRect(for: range)
+            if rect.intersects(activationRect) || attachment.isEditing {
+                let wasActive = attachment.activeView != nil
+                let containerView = attachment.ensureContainerView()
+                keptContainers.insert(ObjectIdentifier(containerView))
                 toPosition.append((attachment, range))
-            } else if NSIntersectionRange(range, keepRange).length > 0 {
-                if let view = attachment.activeView {
-                    keptContainers.insert(ObjectIdentifier(view))
+                if !wasActive {
+                    // The layout manager cached an estimated height for this
+                    // block. Re-layout it now that its real editor exists so
+                    // the document height and the container agree immediately.
+                    layoutManager.invalidateLayout(forCharacterRange: range, actualCharacterRange: nil)
                 }
+            } else if rect.intersects(keepRect), let containerView = attachment.activeView {
+                keptContainers.insert(ObjectIdentifier(containerView))
             } else {
                 attachment.disposeActiveView()
             }
         }
 
         for subview in subviews {
-            if let codeView = subview as? CodeBlockContainerView,
-               !keptContainers.contains(ObjectIdentifier(codeView)) {
-                codeView.removeFromSuperview()
+            guard let codeView = subview as? CodeBlockContainerView else { continue }
+            if keptContainers.contains(ObjectIdentifier(codeView)) { continue }
+            // Never pull the editor out from under active typing.
+            if codeView.attachment?.isEditing == true {
+                keptContainers.insert(ObjectIdentifier(codeView))
+                continue
             }
+            codeView.removeFromSuperview()
         }
 
         guard !toPosition.isEmpty else { return }
@@ -1646,10 +1666,9 @@ final class MarkdownTextView: NSTextView {
             if containerView.superview !== self {
                 addSubview(containerView)
             }
-            let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-            let rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
-                .offsetBy(dx: origin.x, dy: origin.y)
-            if !rect.isEmpty, abs(containerView.frame.origin.x - rect.origin.x) > 0.5
+            let rect = layoutRect(for: range)
+            guard !rect.isEmpty else { continue }
+            if abs(containerView.frame.origin.x - rect.origin.x) > 0.5
                 || abs(containerView.frame.origin.y - rect.origin.y) > 0.5
                 || abs(containerView.frame.width - rect.width) > 0.5
                 || abs(containerView.frame.height - rect.height) > 0.5 {

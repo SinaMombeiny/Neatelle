@@ -6,6 +6,7 @@
 #include <cctype>
 #include <charconv>
 #include <cstdint>
+#include <limits>
 #include <ranges>
 #include <span>
 #include <string>
@@ -844,9 +845,10 @@ std::string normalizedURL(const std::string &value) {
     return normalizeURLImpl(value);
 }
 
-std::vector<Span> syntaxSpans(const std::string &codeValue, const std::string &languageValue) {
-    const std::string_view code = codeValue;
-    std::string language = languageValue;
+namespace {
+
+std::vector<Span> collectSyntaxSpans(std::string_view code, std::string language,
+                                     std::int64_t clipStart, std::int64_t clipEnd) {
     std::transform(language.begin(), language.end(), language.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (language.empty() || language == "text" || language == "plain" || language == "plaintext") {
@@ -1051,12 +1053,33 @@ std::vector<Span> syntaxSpans(const std::string &codeValue, const std::string &l
         if (!kind.empty()) {
             countedUnits += utf16Length(code.substr(countedBytes, start - countedBytes));
             const auto length = utf16Length(code.substr(start, i - start));
-            appendSpan(spans, countedUnits, length, kind);
+            const auto spanStart = countedUnits;
+            const auto spanEnd = countedUnits + length;
+            const auto overlapStart = std::max(spanStart, clipStart);
+            const auto overlapEnd = std::min(spanEnd, clipEnd);
+            if (overlapEnd > overlapStart) {
+                appendSpan(spans, overlapStart, overlapEnd - overlapStart, kind);
+            }
             countedBytes = i;
-            countedUnits += length;
+            countedUnits = spanEnd;
         }
     }
     return spans;
+}
+
+} // namespace
+
+std::vector<Span> syntaxSpans(const std::string &code, const std::string &language) {
+    return collectSyntaxSpans(code, language, 0, std::numeric_limits<std::int64_t>::max());
+}
+
+std::vector<Span> syntaxSpansInRange(const std::string &code, const std::string &language,
+                                     std::int64_t start, std::int64_t length) {
+    const auto total = utf16Length(code);
+    const auto safeStart = std::clamp<std::int64_t>(start, 0, total);
+    const auto safeEnd = std::clamp<std::int64_t>(safeStart + std::max<std::int64_t>(0, length), safeStart, total);
+    if (safeEnd <= safeStart) return {};
+    return collectSyntaxSpans(code, language, safeStart, safeEnd);
 }
 
 LineRange lineRange(const std::string &text, std::int64_t location, std::int64_t length) {
@@ -1126,6 +1149,50 @@ std::string strippingWrapOpportunities(const std::string &text) {
         result += text[index++];
     }
     return result;
+}
+
+std::int64_t codeBlockLineLimit() {
+    return 10'000;
+}
+
+bool exceedsLineLimit(const std::string &textValue, std::int64_t location, std::int64_t length,
+                      const std::string &replacement, std::int64_t limit) {
+    const std::string_view text = textValue;
+    const auto total = utf16Length(text);
+    const auto safeLocation = std::clamp<std::int64_t>(location, 0, total);
+    const auto safeLength = std::clamp<std::int64_t>(length, 0, total - safeLocation);
+    const auto startByte = byteOffset(text, safeLocation);
+    const auto endByte = byteOffset(text, safeLocation + safeLength);
+    const auto countNewlines = [](std::string_view value) {
+        return static_cast<std::int64_t>(std::count(value.begin(), value.end(), '\n'));
+    };
+    const auto currentLines = countNewlines(text) + 1;
+    const auto removedLines = countNewlines(text.substr(startByte, endByte - startByte));
+    const auto addedLines = countNewlines(replacement);
+    const auto newLines = currentLines - removedLines + addedLines;
+    // An already oversized block can still be edited down or across lines,
+    // just never made longer.
+    return newLines > limit && newLines > currentLines;
+}
+
+std::int64_t lineCount(const std::string &text) {
+    return static_cast<std::int64_t>(std::count(text.begin(), text.end(), '\n')) + 1;
+}
+
+std::int64_t lineNumberAt(const std::string &textValue, std::int64_t utf16Offset) {
+    const std::string_view text = textValue;
+    const auto target = std::clamp<std::int64_t>(utf16Offset, 0, utf16Length(text));
+    std::int64_t lines = 1;
+    std::int64_t units = 0;
+    for (std::size_t i = 0; i < text.size() && units < target;) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (c == '\n') ++lines;
+        std::size_t width = c < 0x80 ? 1 : ((c & 0xe0) == 0xc0 ? 2 : ((c & 0xf0) == 0xe0 ? 3 : 4));
+        width = std::min(width, text.size() - i);
+        units += width == 4 ? 2 : 1;
+        i += width;
+    }
+    return lines;
 }
 
 namespace {
@@ -1405,6 +1472,16 @@ LineIndentationVector lineIndentationColumns(const std::string &textValue, std::
         cursor = newline == std::string_view::npos ? text.size() : newline + 1;
     }
     return result;
+}
+
+std::int32_t undoLevelLimit(std::int64_t snapshotBytes) {
+    constexpr std::int64_t kSnapshotBudgetBytes = 4 * 1024 * 1024;
+    constexpr std::int32_t kMaxLevels = 20;
+    const auto bytes = std::max<std::int64_t>(1, snapshotBytes);
+    const auto affordable = kSnapshotBudgetBytes / bytes;
+    if (affordable <= 1) return 1;
+    if (affordable >= kMaxLevels) return kMaxLevels;
+    return static_cast<std::int32_t>(affordable);
 }
 
 UndoCoalesceDecision undoCoalesceDecision(const UndoCoalesceState &previous, std::int64_t location,

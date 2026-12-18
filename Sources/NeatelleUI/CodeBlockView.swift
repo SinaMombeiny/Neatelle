@@ -105,17 +105,26 @@ final class CodeBlockAttachment: NSTextAttachment, @unchecked Sendable {
         if cachedHeightWidth > 0 && abs(cachedHeightWidth - width) <= 0.5 {
             return cachedHeight
         }
-        return estimatedHeight(forWidth: width)
+        let estimate = estimatedHeight(forWidth: width)
+        cachedHeight = estimate
+        cachedHeightWidth = width
+        return estimate
     }
 
     /// Cheap guess for blocks that were never laid out; the exact height is
     /// measured as soon as the block scrolls into view.
+    @MainActor
     private func estimatedHeight(forWidth width: CGFloat) -> CGFloat {
-        let lineHeight: CGFloat = 17
-        let available = max(40, width - 38 - 16)
-        let charactersPerLine = max(8, Int(available / 7.3))
+        let font = NSFont(name: "Menlo", size: 13.5) ?? NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+        let lineHeight = ceil(font.ascender - font.descender + font.leading + 3)
+        let spaceWidth = (" " as NSString).size(withAttributes: [.font: font]).width
+        let lines = code.split(separator: "\n", omittingEmptySubsequences: false)
+        let digitWidth = ("0" as NSString).size(withAttributes: [.font: font]).width
+        let gutter = max(38, ceil(digitWidth * CGFloat(String(lines.count).count)) + 20)
+        let available = max(40, width - gutter - 8 - 16 - 6)
+        let charactersPerLine = max(8, Int(available / max(1, spaceWidth)))
         var visualLines = 0
-        for line in code.split(separator: "\n", omittingEmptySubsequences: false) {
+        for line in lines {
             visualLines += max(1, (line.count + charactersPerLine - 1) / charactersPerLine)
         }
         return 36 + max(38, ceil(CGFloat(max(1, visualLines)) * lineHeight + 14))
@@ -163,8 +172,8 @@ final class CodeBlockAttachmentCell: NSTextAttachmentCell {
 }
 
 @MainActor
-final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegate {
-    private weak var attachment: CodeBlockAttachment?
+final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency NSTextStorageDelegate, NSPopoverDelegate {
+    weak var attachment: CodeBlockAttachment?
 
     private let headerHeight: CGFloat = 36
     private let bodyTopPadding: CGFloat = 6
@@ -173,9 +182,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
 
     /// Grows with the line count so 3-4 digit numbers are never clipped.
     private var gutterWidth: CGFloat {
-        var lines = 1
-        for byte in codeTextView.string.utf8 where byte == 10 { lines += 1 }
-        let digits = String(lines).count
+        let digits = String(max(1, cachedLineCount)).count
         let digitWidth = ("0" as NSString).size(withAttributes: [.font: Self.vsCodeFont]).width
         return max(38, ceil(digitWidth * CGFloat(digits)) + 20)
     }
@@ -196,12 +203,21 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
     private var cachedFittingWidth: CGFloat = -1
     private var cachedHeightDirty = true
     private var lastGutterBoundsSize: CGSize = .zero
+    private var cachedLineCount = 1
     private var isMeasurementPending = false
     private var pendingMeasurement: Task<Void, Never>?
+    private var fullRecolorTask: Task<Void, Never>?
+    private var pendingFullRecolor = false
+    private var pendingColorRanges: [NSRange] = []
+    private var pendingEditRange: NSRange?
+    private var pendingEditRisky = false
     private var copyResetTask: Task<Void, Never>?
+    private var warningDismissTask: Task<Void, Never>?
     private var languagePopover: NSPopover?
     private var hoverTrackingArea: NSTrackingArea?
     nonisolated(unsafe) private var scrollObserver: NSObjectProtocol?
+    private let warningPill = PassthroughView()
+    private let warningLabel = WarningPillLabelView()
 
     private static var vsCodeFont: NSFont {
         NSFont(name: "Menlo", size: 13.5) ?? NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
@@ -223,6 +239,8 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
             NotificationCenter.default.removeObserver(scrollObserver)
         }
         pendingMeasurement?.cancel()
+        fullRecolorTask?.cancel()
+        warningDismissTask?.cancel()
     }
 
     override var isFlipped: Bool { true }
@@ -326,10 +344,17 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         codeTextView.minSize = NSSize(width: 0, height: 0)
         codeTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         codeTextView.delegate = self
+        codeTextView.textStorage?.delegate = self
 
+        codeTextView.onRevealSelection = { [weak self] in
+            self?.revealSelectionInOuterEditor()
+        }
         codeTextView.onExitBlock = { [weak self] direction in
             guard let self, let attachment = self.attachment else { return }
             attachment.coordinator?.exitCodeBlock(attachment, direction: direction)
+        }
+        codeTextView.onLineLimitExceeded = { [weak self] in
+            self?.showLineLimitWarning()
         }
 
         codeScrollView.documentView = codeTextView
@@ -340,15 +365,27 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
             }
         }
         bodyContainer.addSubview(codeScrollView)
+
+        warningPill.wantsLayer = true
+        warningPill.layer?.cornerRadius = 13
+        warningPill.layer?.masksToBounds = true
+        warningPill.isHidden = true
+        addSubview(warningPill)
+
+        warningPill.addSubview(warningLabel)
     }
 
     private func loadFromAttachment() {
         guard let attachment else { return }
         isUpdatingText = true
+        pendingEditRange = nil
+        pendingEditRisky = false
+        pendingColorRanges.removeAll()
         codeTextView.insertsWrapOpportunities = attachment.wrapLines
         codeTextView.string = attachment.wrapLines
             ? String(NeatelleCore.withWrapOpportunities(std.string(attachment.code), std.string("")))
             : attachment.code
+        cachedLineCount = max(1, Int(NeatelleCore.lineCount(std.string(attachment.code))))
         isUpdatingText = false
         cachedHeightDirty = true
         updateHeaderControls()
@@ -665,14 +702,362 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
 
     func textDidChange(_ notification: Notification) {
         guard !isUpdatingText, let attachment else { return }
-        attachment.code = codeTextView.codeContent
+        let editedRange = pendingEditRange
+        pendingEditRange = nil
+        let editRisky = pendingEditRisky
+        pendingEditRisky = false
+        let content = codeTextView.codeContent
+        attachment.code = content
+        cachedLineCount = max(1, Int(NeatelleCore.lineCount(std.string(content))))
         cachedHeightDirty = true
-        applySyntaxHighlighting()
         // The gutter width follows the digit count of the line numbers.
         needsLayout = true
         gutterView.needsDisplay = true
-        notifyLayoutHeightChanged()
         attachment.coordinator?.codeBlockDidChange(attachment)
+
+        if isLargeBlock, let editedRange, editedRange.location != NSNotFound {
+            // Update font/indent on the touched paragraphs immediately, but
+            // defer the syntax scan for a large block until typing pauses.
+            // A full restyle took ~170 ms; scanning on every keystroke still
+            // added ~25 ms (debug) to each character.
+            scheduleIncrementalHighlighting(in: editedRange, tokenStateDirty: editRisky)
+        } else {
+            fullRecolorTask?.cancel()
+            applySyntaxHighlighting()
+        }
+        notifyLayoutHeightChanged()
+        revealSelectionInOuterEditor()
+    }
+
+    private var isLargeBlock: Bool {
+        cachedLineCount > 200 || (codeTextView.textStorage?.length ?? 0) > 12_000
+    }
+
+    func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange,
+                  replacementString: String?) -> Bool {
+        guard !isUpdatingText, let storage = textView.textStorage else { return true }
+        let ns = storage.string as NSString
+        let length = ns.length
+        let start = max(0, min(affectedCharRange.location, length))
+        let end = max(start, min(length, affectedCharRange.location + affectedCharRange.length))
+        let oldText = end > start
+            ? ns.substring(with: NSRange(location: start, length: end - start))
+            : ""
+        let windowStart = max(0, start - 3)
+        let windowEnd = min(length, end + 3)
+        let prefix = windowStart < start
+            ? ns.substring(with: NSRange(location: windowStart, length: start - windowStart))
+            : ""
+        let suffix = end < windowEnd
+            ? ns.substring(with: NSRange(location: end, length: windowEnd - end))
+            : ""
+        let replacement = replacementString ?? ""
+        // Check the text as it will be after the edit so delimiters completed
+        // across the insertion boundary (`/` before `*`, deleted char inside
+        // `<!--`, ...) also trigger a full recolour.
+        let beforeContext = prefix + oldText + suffix
+        let afterContext = prefix + replacement + suffix
+        pendingEditRisky = Self.editAffectsTokenState(beforeContext: beforeContext, afterContext: afterContext)
+        return true
+    }
+
+    func textStorage(_ textStorage: NSTextStorage, willProcessEditing editedMask: NSTextStorageEditActions,
+                     range editedRange: NSRange, changeInLength delta: Int) {
+        guard !isUpdatingText, editedMask.contains(.editedCharacters) else { return }
+        let length = textStorage.length
+        let start = max(0, min(editedRange.location, length))
+        let end = max(start, min(length, editedRange.location + editedRange.length))
+        pendingEditRange = NSRange(location: start, length: end - start)
+        let ns = textStorage.string as NSString
+        let windowStart = max(0, start - 3)
+        let windowEnd = min(length, end + 3)
+        if windowStart < windowEnd {
+            let window = ns.substring(with: NSRange(location: windowStart, length: windowEnd - windowStart))
+            if Self.containsTokenDelimiter(window) {
+                pendingEditRisky = true
+            }
+        }
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+        revealSelectionInOuterEditor()
+    }
+
+    /// Update paragraph/indent attributes on the touched paragraphs now and
+    /// schedule syntax re-colouring once typing settles.
+    private func scheduleIncrementalHighlighting(in editedRange: NSRange, tokenStateDirty: Bool) {
+        guard let storage = codeTextView.textStorage, let attachment else { return }
+        let ns = storage.string as NSString
+        let length = ns.length
+        guard length > 0 else { return }
+        let safeLocation = min(max(0, editedRange.location), length)
+        let safeEnd = editedRange.length > 0
+            ? min(length, NSMaxRange(editedRange))
+            : safeLocation
+        let startParagraph = ns.paragraphRange(for: NSRange(location: safeLocation, length: 0))
+        let endParagraph = ns.paragraphRange(for: NSRange(location: min(safeEnd, length), length: 0))
+        var affected = NSUnionRange(startParagraph, endParagraph)
+        affected = NSIntersectionRange(affected, NSRange(location: 0, length: length))
+        guard affected.length > 0 else { return }
+
+        let dark = isDarkAppearance
+        let baseColor = dark
+            ? NSColor(calibratedWhite: 0.86, alpha: 1)
+            : NSColor(calibratedWhite: 0.14, alpha: 1)
+        let font = Self.vsCodeFont
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3
+
+        // Leave existing foreground colours in place so the line does not
+        // flash uncoloured while typing; only font/indent change immediately.
+        codeTextView.undoManager?.disableUndoRegistration()
+        storage.beginEditing()
+        storage.addAttributes([
+            .font: font,
+            .paragraphStyle: paragraph
+        ], range: affected)
+        applyWrappedIndentation(in: storage, range: affected, font: font, lineSpacing: paragraph.lineSpacing)
+        storage.endEditing()
+        codeTextView.typingAttributes = [
+            .font: font,
+            .foregroundColor: baseColor,
+            .paragraphStyle: paragraph
+        ]
+        codeTextView.undoManager?.enableUndoRegistration()
+
+        if tokenStateDirty {
+            pendingFullRecolor = true
+        }
+        mergePendingColorRange(affected)
+        let language = attachment.language
+        guard language != "text", !language.isEmpty else {
+            pendingFullRecolor = false
+            pendingColorRanges.removeAll()
+            fullRecolorTask?.cancel()
+            return
+        }
+
+        fullRecolorTask?.cancel()
+        fullRecolorTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, let self else { return }
+            if self.pendingFullRecolor {
+                self.pendingFullRecolor = false
+                self.pendingColorRanges.removeAll()
+                self.applySyntaxColorsOnly()
+            } else {
+                let ranges = self.pendingColorRanges
+                self.pendingColorRanges.removeAll()
+                if ranges.count > 2 {
+                    self.applySyntaxColorsOnly()
+                } else {
+                    for range in ranges {
+                        self.applySyntaxColors(in: range)
+                    }
+                }
+            }
+        }
+    }
+
+    private func mergePendingColorRange(_ range: NSRange) {
+        guard range.length > 0 else { return }
+        for index in pendingColorRanges.indices {
+            if NSIntersectionRange(pendingColorRanges[index], range).length > 0
+                || NSMaxRange(pendingColorRanges[index]) == range.location
+                || NSMaxRange(range) == pendingColorRanges[index].location {
+                pendingColorRanges[index] = NSUnionRange(pendingColorRanges[index], range)
+                return
+            }
+        }
+        pendingColorRanges.append(range)
+    }
+
+    /// Wrapped-line hanging indent for a subrange of the storage, avoiding a
+    /// scan of every line in the block.
+    private func applyWrappedIndentation(in storage: NSTextStorage, range: NSRange, font: NSFont, lineSpacing: CGFloat) {
+        guard attachment?.wrapLines == true else { return }
+        let spaceWidth = (" " as NSString).size(withAttributes: [.font: font]).width
+        guard spaceWidth > 0 else { return }
+        let ns = storage.string as NSString
+        let end = NSMaxRange(range)
+        var cursor = range.location
+        var styles: [Int: NSParagraphStyle] = [:]
+        while cursor < end {
+            let lineRange = ns.lineRange(for: NSRange(location: cursor, length: 0))
+            let lineEnd = NSMaxRange(lineRange)
+            var columns = 0
+            var index = lineRange.location
+            while index < lineEnd {
+                let ch = ns.character(at: index)
+                if ch == 32 {
+                    columns += 1
+                } else if ch == 9 {
+                    columns += 4 - (columns % 4)
+                } else {
+                    break
+                }
+                index += 1
+            }
+            if columns > 0 {
+                let style: NSParagraphStyle
+                if let cached = styles[columns] {
+                    style = cached
+                } else {
+                    let paragraph = NSMutableParagraphStyle()
+                    paragraph.lineSpacing = lineSpacing
+                    paragraph.headIndent = CGFloat(columns) * spaceWidth
+                    styles[columns] = paragraph
+                    style = paragraph
+                }
+                let target = NSIntersectionRange(lineRange, range)
+                if target.length > 0 {
+                    storage.addAttribute(.paragraphStyle, value: style, range: target)
+                }
+            }
+            if lineEnd <= cursor { break }
+            cursor = lineEnd
+        }
+    }
+
+    private static func containsTokenDelimiter(_ text: String) -> Bool {
+        containsQuoteDelimiter(text) || text.contains("\\") ||
+            text.contains("/*") || text.contains("*/") ||
+            text.contains("<!--") || text.contains("-->")
+    }
+
+    private static func containsQuoteDelimiter(_ text: String) -> Bool {
+        text.contains("\"") || text.contains("'") || text.contains("`")
+    }
+
+    /// Whether an edit can change a token that affects colours beyond the
+    /// edited paragraph: string delimiters/escapes and block comments. Both
+    /// the before and after context catch delimiters removed or completed
+    /// across the edit boundary and escape edits that move where a string closes.
+    private static func editAffectsTokenState(beforeContext: String, afterContext: String) -> Bool {
+        containsTokenDelimiter(beforeContext) || containsTokenDelimiter(afterContext)
+    }
+
+    private func applySyntaxColors(in range: NSRange) {
+        guard let storage = codeTextView.textStorage, let attachment else { return }
+        let length = storage.length
+        let target = NSIntersectionRange(range, NSRange(location: 0, length: length))
+        guard target.length > 0 else { return }
+        let dark = isDarkAppearance
+        let baseColor = dark
+            ? NSColor(calibratedWhite: 0.86, alpha: 1)
+            : NSColor(calibratedWhite: 0.14, alpha: 1)
+        codeTextView.undoManager?.disableUndoRegistration()
+        storage.beginEditing()
+        storage.addAttribute(.foregroundColor, value: baseColor, range: target)
+        let language = attachment.language
+        if language != "text", !language.isEmpty {
+            let spans = NeatelleCore.syntaxSpansInRange(
+                std.string(storage.string),
+                std.string(language),
+                Int64(target.location),
+                Int64(target.length)
+            )
+            let palette = Self.syntaxPalette(for: language, dark: dark)
+            for span in spans {
+                guard let color = palette[String(span.kind)] else { continue }
+                let spanRange = NSRange(location: Int(span.start), length: Int(span.length))
+                let clipped = NSIntersectionRange(spanRange, target)
+                guard clipped.length > 0, NSMaxRange(clipped) <= length else { continue }
+                storage.addAttribute(.foregroundColor, value: color, range: clipped)
+            }
+        }
+        storage.endEditing()
+        codeTextView.needsDisplay = true
+        codeTextView.undoManager?.enableUndoRegistration()
+    }
+
+    /// A token that changed extent (quote, comment delimiter) can recolour
+    /// later lines, so refresh colours only once typing pauses. Font, indent
+    /// and layout stay untouched, so this is far cheaper than a full restyle.
+    private func applySyntaxColorsOnly() {
+        guard let storage = codeTextView.textStorage, let attachment else { return }
+        let entire = NSRange(location: 0, length: storage.length)
+        guard entire.length > 0 else { return }
+        let dark = isDarkAppearance
+        let baseColor = dark
+            ? NSColor(calibratedWhite: 0.86, alpha: 1)
+            : NSColor(calibratedWhite: 0.14, alpha: 1)
+        codeTextView.undoManager?.disableUndoRegistration()
+        storage.beginEditing()
+        storage.addAttribute(.foregroundColor, value: baseColor, range: entire)
+        let language = attachment.language
+        if language != "text", !language.isEmpty {
+            let spans = NeatelleCore.syntaxSpans(std.string(storage.string), std.string(language))
+            let palette = Self.syntaxPalette(for: language, dark: dark)
+            for span in spans {
+                guard let color = palette[String(span.kind)] else { continue }
+                let range = NSRange(location: Int(span.start), length: Int(span.length))
+                if range.location >= 0, NSMaxRange(range) <= storage.length {
+                    storage.addAttribute(.foregroundColor, value: color, range: range)
+                }
+            }
+        }
+        storage.endEditing()
+        codeTextView.needsDisplay = true
+        codeTextView.undoManager?.enableUndoRegistration()
+    }
+
+    /// Keeps the code caret inside the outer editor viewport. The code block
+    /// has its own non-scrolling NSTextView, so AppKit's normal scroll-to-caret
+    /// stops at the inner scroll view and leaves the caret below the window.
+    func revealSelectionInOuterEditor() {
+        guard codeTextView.window?.firstResponder === codeTextView,
+              let outer = codeScrollView.enclosingScrollView,
+              let documentView = outer.documentView,
+              let layoutManager = codeTextView.layoutManager,
+              let textContainer = codeTextView.textContainer else { return }
+        let selection = codeTextView.selectedRange()
+        let length = (codeTextView.string as NSString).length
+        let caretLocation = min(NSMaxRange(selection), length)
+        layoutManager.ensureLayout(for: textContainer)
+
+        let lineRect: NSRect
+        if length == 0 {
+            let extra = layoutManager.extraLineFragmentRect
+            lineRect = extra.isEmpty
+                ? NSRect(x: 0, y: 0, width: 2, height: ceil(Self.vsCodeFont.ascender - Self.vsCodeFont.descender + 3))
+                : extra
+        } else if caretLocation >= length, NSString(string: codeTextView.string).hasSuffix("\n") {
+            let extra = layoutManager.extraLineFragmentRect
+            if !extra.isEmpty {
+                lineRect = extra
+            } else {
+                let glyphIndex = layoutManager.glyphIndexForCharacter(at: length - 1)
+                lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+            }
+        } else {
+            let charIndex = min(caretLocation, length - 1)
+            let glyphIndex = layoutManager.glyphIndexForCharacter(at: charIndex)
+            let line = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+            let glyphBounds = layoutManager.boundingRect(
+                forGlyphRange: NSRange(location: glyphIndex, length: 1),
+                in: textContainer
+            )
+            let caretX = caretLocation >= length || charIndex < caretLocation ? glyphBounds.maxX : glyphBounds.minX
+            lineRect = NSRect(x: caretX, y: line.minY, width: 1, height: line.height)
+        }
+        let codeRect = lineRect.offsetBy(
+            dx: codeTextView.textContainerOrigin.x,
+            dy: codeTextView.textContainerOrigin.y
+        )
+        let documentRect = codeTextView.convert(codeRect, to: documentView)
+        let visible = outer.documentVisibleRect
+        let margin: CGFloat = 12
+        var targetY = visible.origin.y
+        if documentRect.minY < visible.minY + margin {
+            targetY = max(0, documentRect.minY - margin)
+        } else if documentRect.maxY > visible.maxY - margin {
+            targetY = documentRect.maxY - visible.height + margin
+        }
+        if abs(targetY - visible.origin.y) > 0.5 {
+            outer.contentView.scroll(to: NSPoint(x: visible.origin.x, y: targetY))
+            outer.reflectScrolledClipView(outer.contentView)
+        }
     }
 
     private func notifyLayoutHeightChanged() {
@@ -681,6 +1066,82 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         if abs(newHeight - lastReportedHeight) > 0.5 {
             lastReportedHeight = newHeight
             attachment.coordinator?.invalidateAttachmentLayout(for: attachment)
+        }
+    }
+
+    /// VS Code-style warning pill that slides up from the bottom edge.
+    private func showLineLimitWarning() {
+        let limit = NumberFormatter.localizedString(from: NSNumber(value: NeatelleCore.codeBlockLineLimit()), number: .decimal)
+        let messageText = "You can't add more than \(limit) lines in a code block"
+        let dark = isDarkAppearance
+        let textColor = dark
+            ? NSColor(calibratedRed: 1.0, green: 0.44, blue: 0.44, alpha: 1)
+            : NSColor(calibratedRed: 0.74, green: 0.10, blue: 0.10, alpha: 1)
+        warningPill.layer?.backgroundColor = (dark
+            ? NSColor(calibratedRed: 0.17, green: 0.06, blue: 0.06, alpha: 1)
+            : NSColor(calibratedRed: 1.0, green: 0.93, blue: 0.93, alpha: 1)).cgColor
+        warningPill.layer?.borderWidth = 1
+        warningPill.layer?.borderColor = (dark
+            ? NSColor(calibratedRed: 0.50, green: 0.18, blue: 0.18, alpha: 1)
+            : NSColor(calibratedRed: 0.85, green: 0.52, blue: 0.52, alpha: 1)).cgColor
+
+        warningDismissTask?.cancel()
+        warningPill.isHidden = false
+        warningPill.alphaValue = 1
+
+        let font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        let message = messageText as NSString
+        let textSize = message.size(withAttributes: [.font: font])
+        let horizontalPadding: CGFloat = 13
+        let maxWidth = max(140, bounds.width - 24)
+        let idealWidth = ceil(textSize.width) + horizontalPadding * 2 + 4
+        let width = min(max(160, idealWidth), maxWidth)
+        let labelWidth = max(40, width - horizontalPadding * 2)
+        let paragraph = NSMutableParagraphStyle()
+        var labelHeight = ceil(textSize.height)
+        if idealWidth > maxWidth {
+            paragraph.lineBreakMode = .byWordWrapping
+            let measured = message.boundingRect(
+                with: NSSize(width: labelWidth, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: font]
+            )
+            labelHeight = ceil(measured.height) + 1
+        } else {
+            paragraph.lineBreakMode = .byClipping
+        }
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: textColor,
+            .paragraphStyle: paragraph
+        ]
+        warningLabel.attributedText = NSAttributedString(string: messageText, attributes: attributes)
+        let height = max(26, labelHeight + 12)
+        warningPill.layer?.cornerRadius = height / 2
+        let targetY = bounds.height - height - 10
+        warningLabel.frame = NSRect(x: horizontalPadding, y: (height - labelHeight) / 2, width: labelWidth, height: labelHeight)
+        // The container is flipped: starting at bounds.height puts the pill
+        // just below the bottom edge, clipped, then it animates up into view.
+        warningPill.frame = NSRect(x: (bounds.width - width) / 2, y: bounds.height, width: width, height: height)
+
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.22
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            warningPill.animator().setFrameOrigin(NSPoint(x: warningPill.frame.origin.x, y: targetY))
+        }
+
+        warningDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.6))
+            guard !Task.isCancelled, let self else { return }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.2
+                self.warningPill.animator().alphaValue = 0
+            } completionHandler: { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.warningPill.isHidden = true
+                    self?.warningPill.alphaValue = 1
+                }
+            }
         }
     }
 
@@ -788,6 +1249,9 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
     }
 
     private func applySyntaxHighlighting() {
+        fullRecolorTask?.cancel()
+        pendingFullRecolor = false
+        pendingColorRanges.removeAll()
         guard let storage = codeTextView.textStorage else { return }
         let dark = isDarkAppearance
         let entire = NSRange(location: 0, length: storage.length)
@@ -903,6 +1367,30 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
     }
 }
 
+final class PassthroughView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Draws the warning text directly so AppKit text-field single-line quirks
+/// can never clip or truncate the message; wrapping is explicit and measured.
+final class WarningPillLabelView: NSView {
+    var attributedText: NSAttributedString? {
+        didSet { needsDisplay = true }
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let attributedText else { return }
+        attributedText.draw(
+            with: bounds,
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            context: nil
+        )
+    }
+}
+
 final class HorizontalCodeScrollView: NSScrollView {
     override func scrollWheel(with event: NSEvent) {
         let dy = abs(event.scrollingDeltaY)
@@ -921,6 +1409,8 @@ final class HorizontalCodeScrollView: NSScrollView {
 
 final class CodeBlockTextView: NSTextView {
     var onExitBlock: ((Int) -> Void)?
+    var onLineLimitExceeded: (() -> Void)?
+    var onRevealSelection: (() -> Void)?
     /// Whether typed text gets zero-width spaces after commas so wrapped lines
     /// can break between tokens instead of inside them.
     var insertsWrapOpportunities = true
@@ -948,10 +1438,6 @@ final class CodeBlockTextView: NSTextView {
     }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
-        guard insertsWrapOpportunities else {
-            super.insertText(string, replacementRange: replacementRange)
-            return
-        }
         let replacement: String
         switch string {
         case let value as String: replacement = value
@@ -960,10 +1446,33 @@ final class CodeBlockTextView: NSTextView {
         }
         let source = self.string as NSString
         let range = replacementRange.location == NSNotFound ? selectedRange() : replacementRange
+        guard allowsInsertion(of: replacement, in: range) else { return }
+
+        guard insertsWrapOpportunities else {
+            super.insertText(string, replacementRange: range)
+            return
+        }
         let safeEnd = min(NSMaxRange(range), source.length)
         let following = source.substring(from: safeEnd).prefix(8)
         let transformed = String(NeatelleCore.withWrapOpportunities(std.string(replacement), std.string(String(following))))
         super.insertText(transformed, replacementRange: range)
+    }
+
+    /// Rejects edits that would push the block past the core's line limit and
+    /// reports them so the container can show a warning.
+    private func allowsInsertion(of replacement: String, in range: NSRange) -> Bool {
+        let exceeded = NeatelleCore.exceedsLineLimit(
+            std.string(string),
+            Int64(range.location),
+            Int64(range.length),
+            std.string(replacement),
+            NeatelleCore.codeBlockLineLimit()
+        )
+        if exceeded {
+            onLineLimitExceeded?()
+            return false
+        }
+        return true
     }
 
     override func deleteBackward(_ sender: Any?) {
@@ -1026,7 +1535,16 @@ final class CodeBlockTextView: NSTextView {
     }
 
     override func paste(_ sender: Any?) {
+        if let pasted = NSPasteboard.general.string(forType: .string),
+           !allowsInsertion(of: pasted, in: selectedRange()) {
+            return
+        }
         pasteAsPlainText(sender)
+    }
+
+    override func scrollRangeToVisible(_ range: NSRange) {
+        super.scrollRangeToVisible(range)
+        onRevealSelection?()
     }
 
     override func keyDown(with event: NSEvent) {
@@ -1101,8 +1619,6 @@ final class CodeLineNumberGutterView: NSView {
               let layoutManager = textView.layoutManager,
               let textContainer = textView.textContainer else { return }
 
-        layoutManager.ensureLayout(for: textContainer)
-
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let attrs: [NSAttributedString.Key: Any] = [
             .font: codeFont,
@@ -1115,43 +1631,43 @@ final class CodeLineNumberGutterView: NSView {
         let originY = textView.textContainerOrigin.y - scrollY
         let lineHeight = ceil(codeFont.ascender - codeFont.descender + codeFont.leading + 4)
 
-        var lineNumber = 1
-        var charIndex = 0
-        repeat {
-            let y: CGFloat
-            if length == 0 {
-                y = originY
-            } else if charIndex < length {
-                let glyphIndex = layoutManager.glyphIndexForCharacter(at: charIndex)
-                let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil, withoutAdditionalLayout: true)
-                y = lineRect.minY + originY
-            } else {
-                let extraRect = layoutManager.extraLineFragmentRect
-                y = extraRect.minY + originY
-            }
+        if length == 0 {
+            let label = "1" as NSString
+            let size = label.size(withAttributes: attrs)
+            label.draw(at: NSPoint(x: bounds.width - size.width - 10, y: originY), withAttributes: attrs)
+            return
+        }
 
-            if y > dirtyRect.maxY + lineHeight {
-                break
-            }
+        // Start at the logical line containing the top of the dirty rect and
+        // only walk visible lines. Scanning from line 1 on every redraw (and
+        // forcing full layout) made scrolling a large block crawl.
+        let containerY = max(0, dirtyRect.minY - originY)
+        let probePoint = NSPoint(x: 4, y: containerY)
+        var charIndex = layoutManager.characterIndex(
+            for: probePoint,
+            in: textContainer,
+            fractionOfDistanceBetweenInsertionPoints: nil
+        )
+        charIndex = min(charIndex, length - 1)
+        charIndex = source.lineRange(for: NSRange(location: charIndex, length: 0)).location
+        var lineNumber = Int(NeatelleCore.lineNumberAt(std.string(textView.string), Int64(charIndex)))
 
+        while charIndex < length {
+            let glyphIndex = layoutManager.glyphIndexForCharacter(at: charIndex)
+            let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+            let y = lineRect.minY + originY
+            if y > dirtyRect.maxY + lineHeight { break }
             if y + lineHeight >= dirtyRect.minY - lineHeight {
                 let label = "\(lineNumber)" as NSString
                 let size = label.size(withAttributes: attrs)
                 label.draw(at: NSPoint(x: bounds.width - size.width - 10, y: y), withAttributes: attrs)
             }
-
-            if charIndex >= length { break }
             let lineRange = source.lineRange(for: NSRange(location: charIndex, length: 0))
             let nextIndex = NSMaxRange(lineRange)
-            let endsWithNewline = lineRange.length > 0 && (
-                source.character(at: nextIndex - 1) == 10 || source.character(at: nextIndex - 1) == 13
-            )
+            if nextIndex <= charIndex { break }
             charIndex = nextIndex
             lineNumber += 1
-            if charIndex == length && !endsWithNewline {
-                break
-            }
-        } while true
+        }
     }
 }
 

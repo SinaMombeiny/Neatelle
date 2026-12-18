@@ -187,12 +187,28 @@ std::vector<Span> toggleSpanList(std::vector<Span> spans, std::int64_t location,
 WordRange wordRange(const std::string &plainText, std::int64_t cursor);
 std::string normalizedURL(const std::string &value);
 std::vector<Span> syntaxSpans(const std::string &code, const std::string &language);
+/// Syntax spans intersected with the UTF-16 range `[start, start + length)`.
+/// The scanner still walks the whole block so multi-line state stays correct,
+/// but only overlapping spans are returned (and clipped to the range).
+std::vector<Span> syntaxSpansInRange(const std::string &code, const std::string &language,
+                                     std::int64_t start, std::int64_t length);
 
 LineRange lineRange(const std::string &text, std::int64_t location, std::int64_t length);
 LineRange lineContentRange(const std::string &text, std::int64_t location, std::int64_t length);
 bool slashCodeTrigger(const std::string &text, std::int64_t cursor);
 std::string withWrapOpportunities(const std::string &text, const std::string &following);
 std::string strippingWrapOpportunities(const std::string &text);
+/// Lines a single code block may hold.
+std::int64_t codeBlockLineLimit();
+/// Whether replacing `length` units at `location` with `replacement` would
+/// push the text past `limit` lines. Edits that do not increase the line count
+/// of an already oversized block stay allowed so it can be cleaned up.
+bool exceedsLineLimit(const std::string &text, std::int64_t location, std::int64_t length,
+                      const std::string &replacement, std::int64_t limit);
+/// Number of logical lines in the text (newline count + 1).
+std::int64_t lineCount(const std::string &text);
+/// 1-based logical line number containing the UTF-16 offset.
+std::int64_t lineNumberAt(const std::string &text, std::int64_t utf16Offset);
 CodeLanguageVector codeLanguageItems();
 std::string codeLanguageDisplayName(const std::string &raw);
 std::string codeLanguageCanonicalId(const std::string &raw);
@@ -218,6 +234,9 @@ SpanVector remapSpansAfterEdit(const std::vector<Span> &spans, std::int64_t loca
                                std::int64_t replacementLength);
 bool linkSpansMatch(std::vector<Span> expected, const std::vector<Span> &actual);
 LineIndentationVector lineIndentationColumns(const std::string &text, std::int32_t tabWidth);
+/// How many full-markdown undo snapshots fit in the memory budget for a
+/// snapshot of `snapshotBytes` UTF-16 units (1...20).
+std::int32_t undoLevelLimit(std::int64_t snapshotBytes);
 UndoCoalesceDecision undoCoalesceDecision(const UndoCoalesceState &previous, std::int64_t location,
                                           std::int64_t length, std::int64_t replacementLength,
                                           bool replacementHasNewline, double now, double window = 1.0);
