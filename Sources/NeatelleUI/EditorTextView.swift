@@ -249,19 +249,8 @@ final class EditorScrollView: NSScrollView {
     private var lastLayoutBoundsWidth: CGFloat = -1
     private var lastAppliedMaxWidth: CGFloat = -1
     private var lastAppliedVerticalInset: CGFloat = -1
-    private var lastCursorInvalidatedY: CGFloat = -1
     private var isSuppressingAutoScroll = false
     private var pendingScrollOrigin: NSPoint?
-
-    override func reflectScrolledClipView(_ clipView: NSClipView) {
-        super.reflectScrolledClipView(clipView)
-        guard let textView = documentView as? MarkdownTextView else { return }
-        let y = clipView.bounds.origin.y
-        if abs(y - lastCursorInvalidatedY) > 1 {
-            lastCursorInvalidatedY = y
-            window?.invalidateCursorRects(for: textView)
-        }
-    }
 
     /// NSTextView reveals its insertion point as soon as its width changes, which
     /// can move the clip view before `layout()` runs. Capture the pre-resize
@@ -513,6 +502,7 @@ struct EditorTextView: NSViewRepresentable {
         if context.coordinator.currentNoteId != noteId || context.coordinator.lastSerializedMarkdown != text {
             context.coordinator.loadMarkdown(text, into: textView, noteId: noteId)
         } else if context.coordinator.lastPreferences != preferences || context.coordinator.lastNoteFontSize != noteFontSize || context.coordinator.lastIsDark != isDark {
+            context.coordinator.attachCodeBlockDelegates(in: textView)
             context.coordinator.applyVisualStyles(to: textView)
         }
     }
@@ -570,12 +560,17 @@ struct EditorTextView: NSViewRepresentable {
         }
 
         fileprivate func attachCodeBlockDelegates(in textView: MarkdownTextView) {
+            let wrapLines = parent.preferences.codeWordWrap
             if let storage = textView.textStorage, storage.length > 0 {
                 let fullRange = NSRange(location: 0, length: storage.length)
                 storage.enumerateAttribute(.attachment, in: fullRange) { value, _, _ in
                     guard let attachment = value as? CodeBlockAttachment else { return }
                     attachment.hostTextView = textView
                     attachment.coordinator = self
+                    if attachment.wrapLines != wrapLines {
+                        attachment.wrapLines = wrapLines
+                        attachment.activeView?.updateWrapMode()
+                    }
                 }
             }
             textView.syncCodeBlockViews()
@@ -640,7 +635,7 @@ struct EditorTextView: NSViewRepresentable {
             defer { textView.undoManager?.enableUndoRegistration() }
             applyingMarkdown = true
 
-            let attachment = CodeBlockAttachment(code: "", language: "text")
+            let attachment = CodeBlockAttachment(code: "", language: "text", wrapLines: parent.preferences.codeWordWrap)
             attachment.hostTextView = textView
             attachment.coordinator = self
 
@@ -2124,11 +2119,21 @@ final class MarkdownTextView: NSTextView {
         }
     }
 
+    /// Cmd+Z reaches this ancestor text view before the focused code block does
+    /// (NSView.performKeyEquivalent walks the hierarchy top-down), so undo must
+    /// target the code block's own stack whenever it holds focus.
+    private var activeUndoManager: UndoManager? {
+        if let codeTextView = window?.firstResponder as? CodeBlockTextView {
+            return codeTextView.undoManager
+        }
+        return undoManager
+    }
+
     private func handleUndoRedoShortcut(_ event: NSEvent, allowCommand: Bool) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let usesUndoModifier = modifiers.contains(.control) || (allowCommand && modifiers.contains(.command))
         guard usesUndoModifier, !modifiers.contains(.option) else { return false }
-        guard let manager = undoManager else { return false }
+        guard let manager = activeUndoManager else { return false }
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "z":
             if modifiers.contains(.shift) {
