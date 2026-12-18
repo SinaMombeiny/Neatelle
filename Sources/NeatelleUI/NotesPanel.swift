@@ -52,6 +52,7 @@ struct NotesPanel: View {
     let onDelete: (String) -> Void
     let onRestore: (String) -> Void
     let onPermanentDelete: (String) -> Void
+    let onEditingChanged: (Bool) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Namespace private var activeNoteGlassNamespace
@@ -131,6 +132,9 @@ struct NotesPanel: View {
             if let noteToPermanentlyDelete {
                 Text("\"\(noteToPermanentlyDelete.title)\" will be permanently deleted from your Mac. This cannot be undone.")
             }
+        }
+        .onChange(of: renamingNoteId) { _, newValue in
+            onEditingChanged(newValue != nil)
         }
     }
 
