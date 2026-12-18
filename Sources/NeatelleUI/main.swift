@@ -73,12 +73,22 @@ final class AppUndoController {
     }
 
     func undo() {
+        if let codeTextView = NSApp.keyWindow?.firstResponder as? CodeBlockTextView,
+           let manager = codeTextView.undoManager {
+            if manager.canUndo { manager.undo() }
+            return
+        }
         guard undoManager.canUndo else { return }
         undoManager.undo()
         sync()
     }
 
     func redo() {
+        if let codeTextView = NSApp.keyWindow?.firstResponder as? CodeBlockTextView,
+           let manager = codeTextView.undoManager {
+            if manager.canRedo { manager.redo() }
+            return
+        }
         guard undoManager.canRedo else { return }
         undoManager.redo()
         sync()
