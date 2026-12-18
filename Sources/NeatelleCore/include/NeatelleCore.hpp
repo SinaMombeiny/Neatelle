@@ -91,6 +91,7 @@ double paragraphSpacing();
 double editorMaxWidth();
 std::string textAlignmentString();
 std::string appearanceString();
+bool edgeRevealNotesEnabled();
 void setFontFamily(const std::string &value);
 void setFontSize(double value);
 void setLineSpacing(double value);
@@ -98,6 +99,7 @@ void setParagraphSpacing(double value);
 void setEditorMaxWidth(double value);
 void setTextAlignment(const std::string &value);
 void setAppearance(const std::string &value);
+void setEdgeRevealNotes(bool value);
 void resetWritingPreferences();
 
 ParsedMarkdown parseMarkdownDoc(const std::string &markdown);
