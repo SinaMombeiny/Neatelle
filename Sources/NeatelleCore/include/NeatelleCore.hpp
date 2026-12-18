@@ -64,6 +64,19 @@ struct CodeBlockSpan {
     std::string language;
 };
 
+struct CodeLanguageItem {
+    std::string id;
+    std::string name;
+};
+
+/// One log line. `level` is 0 debug, 1 info, 2 warning, 3 error.
+struct LogEntry {
+    std::string timestamp;
+    std::int32_t level{};
+    std::string category;
+    std::string message;
+};
+
 enum class UndoCoalesceMode : std::int32_t {
     none,
     typing,
@@ -84,6 +97,8 @@ struct UndoCoalesceDecision {
 
 using LineIndentationVector = std::vector<LineIndentation>;
 using CodeBlockSpanVector = std::vector<CodeBlockSpan>;
+using CodeLanguageVector = std::vector<CodeLanguageItem>;
+using LogEntryVector = std::vector<LogEntry>;
 
 struct NoteSummaryItem {
     std::string id;
@@ -178,6 +193,24 @@ LineRange lineContentRange(const std::string &text, std::int64_t location, std::
 bool slashCodeTrigger(const std::string &text, std::int64_t cursor);
 std::string withWrapOpportunities(const std::string &text, const std::string &following);
 std::string strippingWrapOpportunities(const std::string &text);
+CodeLanguageVector codeLanguageItems();
+std::string codeLanguageDisplayName(const std::string &raw);
+std::string codeLanguageCanonicalId(const std::string &raw);
+
+/// Starts the log file and its writer thread. Idempotent.
+void initializeLogging(const std::string &filePath);
+/// Queues an entry for the UI and (non-debug) the log file. Returns true when
+/// the caller should schedule a drain of the pending batch.
+bool logMessage(std::int32_t level, const std::string &category, const std::string &message);
+/// DEBUG builds only: warns when `key` is hit `threshold` times within a second.
+void trackRate(const std::string &key, const std::string &category, std::int32_t threshold);
+/// Blocks until queued log lines are on disk.
+void flushLogs();
+void clearLogs();
+/// Moves the pending batch out for display and resets the drain flag.
+LogEntryVector drainLogEntries();
+std::string formattedLogText(const LogEntryVector &entries);
+std::uint64_t logFileSize();
 ListNewlineEdit listNewlineEdit(const std::string &lineText, std::int64_t cursorOffsetInLine);
 ListToggleResult toggleListEdits(const std::string &text, std::int64_t location, std::int64_t length,
                                  bool numbered);

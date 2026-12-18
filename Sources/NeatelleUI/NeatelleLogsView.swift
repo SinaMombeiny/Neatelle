@@ -196,7 +196,7 @@ struct NeatelleLogsView: View {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     ForEach(filteredEntries) { entry in
                         HStack(alignment: .top, spacing: 8) {
-                            Text(Self.timeFormatter.string(from: entry.timestamp))
+                            Text(entry.timestamp)
                                 .foregroundStyle(.secondary)
                             Text(entry.level.rawValue)
                                 .foregroundStyle(color(for: entry.level))
@@ -261,10 +261,4 @@ struct NeatelleLogsView: View {
         case .error: return .red
         }
     }
-
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss.SSS"
-        return formatter
-    }()
 }

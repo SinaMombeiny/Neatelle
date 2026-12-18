@@ -1128,6 +1128,111 @@ std::string strippingWrapOpportunities(const std::string &text) {
     return result;
 }
 
+namespace {
+constexpr auto kCodeLanguages = std::to_array<std::pair<std::string_view, std::string_view>>({
+    {"text", "Plain Text"},
+    {"ada", "Ada"},
+    {"apache", "Apache"},
+    {"apex", "Apex"},
+    {"asm", "Assembly language"},
+    {"bash", "Bash"},
+    {"c", "C"},
+    {"csharp", "C#"},
+    {"cpp", "C++"},
+    {"cmake", "CMake"},
+    {"css", "CSS"},
+    {"dart", "Dart"},
+    {"dockerfile", "Dockerfile"},
+    {"elixir", "Elixir"},
+    {"go", "Go"},
+    {"graphql", "GraphQL"},
+    {"html", "HTML"},
+    {"java", "Java"},
+    {"javascript", "JavaScript"},
+    {"json", "JSON"},
+    {"kotlin", "Kotlin"},
+    {"lua", "Lua"},
+    {"markdown", "Markdown"},
+    {"objc", "Objective-C"},
+    {"perl", "Perl"},
+    {"php", "PHP"},
+    {"powershell", "PowerShell"},
+    {"python", "Python"},
+    {"r", "R"},
+    {"ruby", "Ruby"},
+    {"rust", "Rust"},
+    {"scala", "Scala"},
+    {"shell", "Shell"},
+    {"sql", "SQL"},
+    {"swift", "Swift"},
+    {"toml", "TOML"},
+    {"typescript", "TypeScript"},
+    {"yaml", "YAML"},
+    {"zig", "Zig"}
+});
+
+std::string_view codeLanguageName(std::string_view identifier) {
+    for (const auto &[id, name] : kCodeLanguages) {
+        if (id == identifier) return name;
+    }
+    return {};
+}
+} // namespace
+
+CodeLanguageVector codeLanguageItems() {
+    CodeLanguageVector items;
+    items.reserve(kCodeLanguages.size());
+    for (const auto &[id, name] : kCodeLanguages) {
+        items.push_back({std::string(id), std::string(name)});
+    }
+    return items;
+}
+
+std::string codeLanguageCanonicalId(const std::string &raw) {
+    std::string lower = raw;
+    std::size_t begin = 0;
+    std::size_t end = lower.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(lower[begin]))) ++begin;
+    while (end > begin && std::isspace(static_cast<unsigned char>(lower[end - 1]))) --end;
+    lower = lower.substr(begin, end - begin);
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower.empty() || lower == "plain" || lower == "plaintext") return "text";
+    if (lower == "py" || lower == "python3") return "python";
+    if (lower == "js") return "javascript";
+    if (lower == "ts") return "typescript";
+    if (lower == "c#") return "csharp";
+    if (lower == "c++" || lower == "cc" || lower == "cxx") return "cpp";
+    if (lower == "sh" || lower == "zsh") return "bash";
+    if (lower == "yml") return "yaml";
+    if (lower == "md") return "markdown";
+    if (lower == "objective-c" || lower == "objectivec") return "objc";
+    return lower;
+}
+
+std::string codeLanguageDisplayName(const std::string &raw) {
+    std::string lower = raw;
+    std::size_t begin = 0;
+    std::size_t end = lower.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(lower[begin]))) ++begin;
+    while (end > begin && std::isspace(static_cast<unsigned char>(lower[end - 1]))) --end;
+    lower = lower.substr(begin, end - begin);
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower.empty() || lower == "text" || lower == "plain" || lower == "plaintext") return "Plain Text";
+    if (lower == "py" || lower == "python3") return "Python";
+    if (lower == "js") return "JavaScript";
+    if (lower == "ts") return "TypeScript";
+    if (lower == "cs" || lower == "c#") return "C#";
+    if (lower == "c++" || lower == "cc" || lower == "cxx") return "C++";
+    if (lower == "sh" || lower == "zsh") return "Bash";
+    if (lower == "yml") return "YAML";
+    if (lower == "md") return "Markdown";
+    if (lower == "objective-c" || lower == "objectivec") return "Objective-C";
+    if (const auto name = codeLanguageName(lower); !name.empty()) return std::string(name);
+    return raw;
+}
+
 ListNewlineEdit listNewlineEdit(const std::string &lineText, std::int64_t cursorOffsetInLine) {
     std::string content;
     content.reserve(lineText.size());

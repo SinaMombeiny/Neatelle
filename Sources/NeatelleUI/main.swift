@@ -110,6 +110,7 @@ struct NeatelleApp: App {
         ])
         Self.registerBundledFonts()
         NeatelleCore.setLogCallback(neatelleCoreLog)
+        NeatelleCore.initializeLogging(std.string(NeatelleLogger.logFileURL.path))
         NeatelleCore.setUpdateMessageCallback(neatelleUpdateMessage)
         NeatelleCore.setUpdatePromptCallback(neatelleUpdatePrompt)
         _ = NeatelleCore.runInstallerIfNeeded()

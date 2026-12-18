@@ -8,85 +8,16 @@ struct CodeLanguage: Identifiable, Hashable {
 
     static let plainText = CodeLanguage(id: "text", name: "Plain Text")
 
-    static let all: [CodeLanguage] = [
-        plainText,
-        CodeLanguage(id: "ada", name: "Ada"),
-        CodeLanguage(id: "apache", name: "Apache"),
-        CodeLanguage(id: "apex", name: "Apex"),
-        CodeLanguage(id: "asm", name: "Assembly language"),
-        CodeLanguage(id: "bash", name: "Bash"),
-        CodeLanguage(id: "c", name: "C"),
-        CodeLanguage(id: "csharp", name: "C#"),
-        CodeLanguage(id: "cpp", name: "C++"),
-        CodeLanguage(id: "cmake", name: "CMake"),
-        CodeLanguage(id: "css", name: "CSS"),
-        CodeLanguage(id: "dart", name: "Dart"),
-        CodeLanguage(id: "dockerfile", name: "Dockerfile"),
-        CodeLanguage(id: "elixir", name: "Elixir"),
-        CodeLanguage(id: "go", name: "Go"),
-        CodeLanguage(id: "graphql", name: "GraphQL"),
-        CodeLanguage(id: "html", name: "HTML"),
-        CodeLanguage(id: "java", name: "Java"),
-        CodeLanguage(id: "javascript", name: "JavaScript"),
-        CodeLanguage(id: "json", name: "JSON"),
-        CodeLanguage(id: "kotlin", name: "Kotlin"),
-        CodeLanguage(id: "lua", name: "Lua"),
-        CodeLanguage(id: "markdown", name: "Markdown"),
-        CodeLanguage(id: "objc", name: "Objective-C"),
-        CodeLanguage(id: "perl", name: "Perl"),
-        CodeLanguage(id: "php", name: "PHP"),
-        CodeLanguage(id: "powershell", name: "PowerShell"),
-        CodeLanguage(id: "python", name: "Python"),
-        CodeLanguage(id: "r", name: "R"),
-        CodeLanguage(id: "ruby", name: "Ruby"),
-        CodeLanguage(id: "rust", name: "Rust"),
-        CodeLanguage(id: "scala", name: "Scala"),
-        CodeLanguage(id: "shell", name: "Shell"),
-        CodeLanguage(id: "sql", name: "SQL"),
-        CodeLanguage(id: "swift", name: "Swift"),
-        CodeLanguage(id: "toml", name: "TOML"),
-        CodeLanguage(id: "typescript", name: "TypeScript"),
-        CodeLanguage(id: "yaml", name: "YAML"),
-        CodeLanguage(id: "zig", name: "Zig")
-    ]
+    static let all: [CodeLanguage] = NeatelleCore.codeLanguageItems().map {
+        CodeLanguage(id: String($0.id), name: String($0.name))
+    }
 
     static func displayName(for raw: String) -> String {
-        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.isEmpty || lower == "text" || lower == "plain" || lower == "plaintext" {
-            return plainText.name
-        }
-        switch lower {
-        case "py", "python3": return "Python"
-        case "js": return "JavaScript"
-        case "ts": return "TypeScript"
-        case "cs", "c#": return "C#"
-        case "c++", "cc", "cxx": return "C++"
-        case "sh", "zsh": return "Bash"
-        case "yml": return "YAML"
-        case "md": return "Markdown"
-        case "objective-c", "objectivec": return "Objective-C"
-        default:
-            return all.first(where: { $0.id == lower })?.name ?? raw
-        }
+        String(NeatelleCore.codeLanguageDisplayName(std.string(raw)))
     }
 
     static func canonicalId(for raw: String) -> String {
-        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.isEmpty || lower == "plain" || lower == "plaintext" {
-            return "text"
-        }
-        switch lower {
-        case "py", "python3": return "python"
-        case "js": return "javascript"
-        case "ts": return "typescript"
-        case "c#": return "csharp"
-        case "c++", "cc", "cxx": return "cpp"
-        case "sh", "zsh": return "bash"
-        case "yml": return "yaml"
-        case "md": return "markdown"
-        case "objective-c", "objectivec": return "objc"
-        default: return lower
-        }
+        String(NeatelleCore.codeLanguageCanonicalId(std.string(raw)))
     }
 }
 

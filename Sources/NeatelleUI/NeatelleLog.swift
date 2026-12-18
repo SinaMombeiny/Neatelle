@@ -10,11 +10,30 @@ enum NeatelleLogLevel: String, CaseIterable, Sendable {
     case info = "INFO"
     case warning = "WARN"
     case error = "ERROR"
+
+    /// Matches the C++ levels: 0 debug, 1 info, 2 warning, 3 error.
+    var coreValue: Int32 {
+        switch self {
+        case .debug: return 0
+        case .info: return 1
+        case .warning: return 2
+        case .error: return 3
+        }
+    }
+
+    init(coreValue: Int32) {
+        switch coreValue {
+        case 0: self = .debug
+        case 2: self = .warning
+        case 3: self = .error
+        default: self = .info
+        }
+    }
 }
 
 struct NeatelleLogEntry: Identifiable, Sendable {
     let id = UUID()
-    let timestamp: Date
+    let timestamp: String
     let level: NeatelleLogLevel
     let category: String
     let message: String
@@ -65,6 +84,9 @@ struct NeatelleProcessMetrics: Sendable, Equatable {
     }
 }
 
+/// Bridges the C++ logging core into SwiftUI: the core owns buffering, file
+/// writing, rate tracking and formatting; this type mirrors the pending batch
+/// into an observable array for the log inspector.
 @MainActor
 @Observable
 final class NeatelleLogger {
@@ -84,25 +106,8 @@ final class NeatelleLogger {
 
     private nonisolated static let osLogger = Logger(subsystem: "com.sinamombeiny.neatelle", category: "Neatelle")
     private nonisolated static let maxInMemoryEntries = 120
-    private nonisolated static let maxLogFileBytes: UInt64 = 128 * 1024
-    private nonisolated static let trimmedLogFileBytes: Int = 64 * 1024
-    private nonisolated static let fileQueue = DispatchQueue(label: "com.sinamombeiny.neatelle.logger.file", qos: .utility)
 
-    private nonisolated static let pendingLock = NSLock()
-    nonisolated(unsafe) private static var pendingEntries: [NeatelleLogEntry] = []
-    nonisolated(unsafe) private static var flushScheduled = false
-
-    #if DEBUG
-    private nonisolated static let rateLock = NSLock()
-    nonisolated(unsafe) private static var rateCounters: [String: (count: Int, windowStart: CFAbsoluteTime, lastWarned: CFAbsoluteTime)] = [:]
-    #endif
     nonisolated(unsafe) private static var exceptionHandlerInstalled = false
-
-    private nonisolated static let timestampFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss.SSS"
-        return formatter
-    }()
 
     @ObservationIgnored private var monitorTimer: Timer?
     @ObservationIgnored private var lastHighCPULogTime: CFAbsoluteTime = 0
@@ -111,7 +116,6 @@ final class NeatelleLogger {
     private init() {}
 
     func startMonitoring() {
-        Self.trimLogFileIfNeededAsync()
         installCrashCaptureIfNeeded()
         log(.info, category: "Lifecycle", "\(Self.environmentSummary()) | log=\(Self.logFileURL.path)")
     }
@@ -133,10 +137,7 @@ final class NeatelleLogger {
 
     func sampleProcessMetrics() {
         var sampled = NeatelleProcessMetrics(snapshot: NeatelleCore.diagnostics())
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: Self.logFileURL.path),
-           let size = attrs[.size] as? UInt64 {
-            sampled.logFileBytes = size
-        }
+        sampled.logFileBytes = NeatelleCore.logFileSize()
         if sampled != metrics {
             metrics = sampled
         }
@@ -173,22 +174,14 @@ final class NeatelleLogger {
     }
 
     func clear() {
-        Self.pendingLock.lock()
-        Self.pendingEntries.removeAll()
-        Self.pendingLock.unlock()
+        NeatelleCore.clearLogs()
         entries.removeAll()
-        let url = Self.logFileURL
-        Self.fileQueue.async {
-            try? Data().write(to: url, options: .atomic)
-        }
         log(.info, category: "Logger", "Logs cleared")
         sampleProcessMetrics()
     }
 
     func formattedExportText(for targetEntries: [NeatelleLogEntry]? = nil) -> String {
-        (targetEntries ?? entries).map { entry in
-            "[\(Self.timestampFormatter.string(from: entry.timestamp))] [\(entry.level.rawValue)] [\(entry.category)] \(entry.message)"
-        }.joined(separator: "\n")
+        String(NeatelleCore.formattedLogText(Self.cppEntries(targetEntries ?? entries)))
     }
 
     func diagnosticReportText(for targetEntries: [NeatelleLogEntry]? = nil) -> String {
@@ -209,8 +202,21 @@ final class NeatelleLogger {
         return body.isEmpty ? header : "\(header)\n\(body)"
     }
 
+    private static func cppEntries(_ entries: [NeatelleLogEntry]) -> NeatelleCore.LogEntryVector {
+        var vector = NeatelleCore.LogEntryVector()
+        for entry in entries {
+            vector.push_back(NeatelleCore.LogEntry(
+                timestamp: std.string(entry.timestamp),
+                level: entry.level.coreValue,
+                category: std.string(entry.category),
+                message: std.string(entry.message)
+            ))
+        }
+        return vector
+    }
+
+    /// Platform log output plus the portable log core (buffering, file, rate).
     nonisolated static func log(_ level: NeatelleLogLevel, category: String, _ message: String) {
-        let entry = NeatelleLogEntry(timestamp: Date(), level: level, category: category, message: message)
         switch level {
         case .debug: osLogger.debug("[\(category, privacy: .public)] \(message, privacy: .public)")
         case .info: osLogger.info("[\(category, privacy: .public)] \(message, privacy: .public)")
@@ -218,19 +224,7 @@ final class NeatelleLogger {
         case .error: osLogger.error("[\(category, privacy: .public)] \(message, privacy: .public)")
         }
 
-        if level != .debug {
-            let line = "[\(timestampFormatter.string(from: entry.timestamp))] [\(level.rawValue)] [\(category)] \(message)\n"
-            writeLineToDiskAsync(line)
-        }
-
-        pendingLock.lock()
-        pendingEntries.append(entry)
-        let shouldSchedule = !flushScheduled
-        if shouldSchedule {
-            flushScheduled = true
-        }
-        pendingLock.unlock()
-
+        let shouldSchedule = NeatelleCore.logMessage(level.coreValue, std.string(category), std.string(message))
         if shouldSchedule {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 Task { @MainActor in
@@ -241,32 +235,11 @@ final class NeatelleLogger {
     }
 
     nonisolated static func trackRate(_ key: String, category: String = "Performance", threshold: Int = 30) {
-        #if DEBUG
-        let now = CFAbsoluteTimeGetCurrent()
-        var hotCount: Int?
-        rateLock.lock()
-        var state = rateCounters[key] ?? (count: 0, windowStart: now, lastWarned: 0)
-        if now - state.windowStart >= 1.0 {
-            state.count = 1
-            state.windowStart = now
-        } else {
-            state.count += 1
-        }
-        if state.count >= threshold && now - state.lastWarned >= 1.0 {
-            hotCount = state.count
-            state.lastWarned = now
-        }
-        rateCounters[key] = state
-        rateLock.unlock()
-
-        if let hotCount {
-            log(.warning, category: category, "Hot loop detected: '\(key)' called \(hotCount)+ times in 1s")
-        }
-        #endif
+        NeatelleCore.trackRate(std.string(key), std.string(category), Int32(threshold))
     }
 
     nonisolated static func flushSync() {
-        fileQueue.sync {}
+        NeatelleCore.flushLogs()
     }
 
     func log(_ level: NeatelleLogLevel, category: String, _ message: String) {
@@ -274,56 +247,18 @@ final class NeatelleLogger {
     }
 
     private func drainPendingEntries() {
-        Self.pendingLock.lock()
-        let batch = Self.pendingEntries
-        Self.pendingEntries.removeAll(keepingCapacity: true)
-        Self.flushScheduled = false
-        Self.pendingLock.unlock()
-
+        let batch = NeatelleCore.drainLogEntries()
         guard !batch.isEmpty else { return }
-        entries.append(contentsOf: batch)
+        entries.append(contentsOf: batch.map {
+            NeatelleLogEntry(
+                timestamp: String($0.timestamp),
+                level: NeatelleLogLevel(coreValue: $0.level),
+                category: String($0.category),
+                message: String($0.message)
+            )
+        })
         if entries.count > Self.maxInMemoryEntries {
             entries.removeFirst(entries.count - Self.maxInMemoryEntries)
-        }
-    }
-
-    private nonisolated static func trimLogFileIfNeededLocked(at url: URL) {
-        let archiveURL = url.deletingLastPathComponent().appendingPathComponent("neatelle.previous.log")
-        if FileManager.default.fileExists(atPath: archiveURL.path) {
-            try? FileManager.default.removeItem(at: archiveURL)
-        }
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? UInt64,
-              size > maxLogFileBytes,
-              let data = try? Data(contentsOf: url) else { return }
-        let keepStart = max(0, data.count - trimmedLogFileBytes)
-        var slice = data[keepStart...]
-        if let newlineIndex = slice.firstIndex(of: 0x0A), newlineIndex + 1 < slice.endIndex {
-            slice = slice[(newlineIndex + 1)...]
-        }
-        try? Data(slice).write(to: url, options: .atomic)
-    }
-
-    private nonisolated static func trimLogFileIfNeededAsync() {
-        let url = logFileURL
-        fileQueue.async {
-            trimLogFileIfNeededLocked(at: url)
-        }
-    }
-
-    private nonisolated static func writeLineToDiskAsync(_ line: String) {
-        let url = logFileURL
-        fileQueue.async {
-            trimLogFileIfNeededLocked(at: url)
-            guard let data = line.data(using: .utf8) else { return }
-            if FileManager.default.fileExists(atPath: url.path),
-               let handle = try? FileHandle(forWritingTo: url) {
-                defer { try? handle.close() }
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: data)
-            } else {
-                try? data.write(to: url, options: .atomic)
-            }
         }
     }
 

@@ -1,0 +1,280 @@
+#include "NeatelleCore.hpp"
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <ctime>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+
+namespace NeatelleCore {
+namespace {
+
+constexpr std::uintmax_t kMaxLogFileBytes = 128 * 1024;
+constexpr std::uintmax_t kTrimmedLogFileBytes = 64 * 1024;
+
+std::string timestampNow() {
+    using namespace std::chrono;
+    const auto now = system_clock::now();
+    const auto millis = duration_cast<milliseconds>(now.time_since_epoch()) % 1000;
+    const std::time_t seconds = system_clock::to_time_t(now);
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &seconds);
+#else
+    localtime_r(&seconds, &local);
+#endif
+    char buffer[16];
+    std::snprintf(buffer, sizeof(buffer), "%02d:%02d:%02d.%03d",
+                  local.tm_hour, local.tm_min, local.tm_sec, static_cast<int>(millis.count()));
+    return buffer;
+}
+
+const char *levelName(std::int32_t level) {
+    switch (level) {
+    case 0: return "DEBUG";
+    case 2: return "WARN";
+    case 3: return "ERROR";
+    default: return "INFO";
+    }
+}
+
+void writeFileAtomically(const std::string &path, const std::string &contents) {
+    if (path.empty()) return;
+    const std::string temporary = path + ".tmp";
+    {
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (!output) return;
+        output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    }
+    std::error_code error;
+    std::filesystem::rename(temporary, path, error);
+}
+
+void trimLogFileIfNeeded(const std::string &path) {
+    std::error_code error;
+    const auto archive = std::filesystem::path(path).parent_path() / "neatelle.previous.log";
+    if (std::filesystem::exists(archive, error)) {
+        std::filesystem::remove(archive, error);
+    }
+    const auto size = std::filesystem::file_size(path, error);
+    if (error || size <= kMaxLogFileBytes) return;
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return;
+    const std::string data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    input.close();
+    const std::size_t keepStart = data.size() > kTrimmedLogFileBytes ? data.size() - kTrimmedLogFileBytes : 0;
+    std::string slice = data.substr(keepStart);
+    // Start on a whole line so the trimmed file does not open mid-entry.
+    if (const auto newline = slice.find('\n'); newline != std::string::npos && newline + 1 < slice.size()) {
+        slice.erase(0, newline + 1);
+    }
+    writeFileAtomically(path, slice);
+}
+
+struct RateState {
+    int count{};
+    double windowStart{};
+    double lastWarned{};
+};
+
+struct WriterCommand {
+    enum class Kind { append, truncate } kind{Kind::append};
+    std::string line;
+};
+
+/// Shared logging state. The writer thread flushes queued lines to disk so
+/// callers (including the UI) never block on file I/O.
+struct LogState {
+    std::mutex mutex;
+    std::deque<LogEntry> pending;
+    bool flushScheduled{false};
+
+    std::mutex writerMutex;
+    std::condition_variable writerCondition;
+    std::deque<WriterCommand> writerQueue;
+    bool writerActive{false};
+    bool writerStop{false};
+    std::thread writerThread;
+    std::string filePath;
+
+    std::mutex rateMutex;
+    std::unordered_map<std::string, RateState> rateCounters;
+
+    ~LogState() {
+        {
+            std::lock_guard lock(writerMutex);
+            writerStop = true;
+        }
+        writerCondition.notify_all();
+        if (writerThread.joinable()) writerThread.join();
+    }
+
+    void writerLoop() {
+        std::unique_lock lock(writerMutex);
+        while (true) {
+            writerCondition.wait(lock, [this] { return writerStop || !writerQueue.empty(); });
+            if (writerQueue.empty() && writerStop) return;
+            std::deque<WriterCommand> batch;
+            batch.swap(writerQueue);
+            writerActive = true;
+            lock.unlock();
+            for (const auto &command : batch) {
+                if (command.kind == WriterCommand::Kind::truncate) {
+                    writeFileAtomically(filePath, {});
+                } else {
+                    appendLineToFile(command.line);
+                }
+            }
+            lock.lock();
+            writerActive = false;
+            writerCondition.notify_all();
+        }
+    }
+
+    void appendLineToFile(const std::string &line) {
+        trimLogFileIfNeeded(filePath);
+        std::ofstream output(filePath, std::ios::binary | std::ios::app);
+        if (!output) return;
+        output.write(line.data(), static_cast<std::streamsize>(line.size()));
+    }
+
+    void startWriter(const std::string &path) {
+        std::lock_guard lock(writerMutex);
+        if (writerThread.joinable()) return;
+        filePath = path;
+        writerThread = std::thread([this] { writerLoop(); });
+    }
+
+    bool isStarted() {
+        std::lock_guard lock(writerMutex);
+        return writerThread.joinable();
+    }
+
+    void enqueue(WriterCommand command) {
+        {
+            std::lock_guard lock(writerMutex);
+            if (!writerThread.joinable()) return;
+            writerQueue.push_back(std::move(command));
+        }
+        writerCondition.notify_one();
+    }
+
+    void flush() {
+        std::unique_lock lock(writerMutex);
+        if (!writerThread.joinable()) return;
+        writerCondition.wait(lock, [this] { return writerQueue.empty() && !writerActive; });
+    }
+
+    std::string path() {
+        std::lock_guard lock(writerMutex);
+        return filePath;
+    }
+};
+
+LogState &logState() {
+    static LogState instance;
+    return instance;
+}
+
+double monotonicSeconds() {
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
+}
+
+} // namespace
+
+void initializeLogging(const std::string &filePath) {
+    logState().startWriter(filePath);
+}
+
+bool logMessage(std::int32_t level, const std::string &category, const std::string &message) {
+    auto &state = logState();
+    const std::string timestamp = timestampNow();
+    if (level != 0) {
+        state.enqueue({WriterCommand::Kind::append,
+                       "[" + timestamp + "] [" + levelName(level) + "] [" + category + "] " + message + "\n"});
+    }
+    std::lock_guard lock(state.mutex);
+    state.pending.push_back({timestamp, level, category, message});
+    if (state.flushScheduled) return false;
+    state.flushScheduled = true;
+    return true;
+}
+
+void trackRate(const std::string &key, const std::string &category, std::int32_t threshold) {
+#ifdef DEBUG
+    const double now = monotonicSeconds();
+    auto &state = logState();
+    int hotCount = 0;
+    {
+        std::lock_guard lock(state.rateMutex);
+        auto &counter = state.rateCounters[key];
+        if (now - counter.windowStart >= 1.0) {
+            counter.count = 1;
+            counter.windowStart = now;
+        } else {
+            counter.count += 1;
+        }
+        if (counter.count >= threshold && now - counter.lastWarned >= 1.0) {
+            hotCount = counter.count;
+            counter.lastWarned = now;
+        }
+    }
+    if (hotCount > 0) {
+        logMessage(2, category, "Hot loop detected: '" + key + "' called " + std::to_string(hotCount) + "+ times in 1s");
+    }
+#else
+    (void)key;
+    (void)category;
+    (void)threshold;
+#endif
+}
+
+void flushLogs() {
+    logState().flush();
+}
+
+void clearLogs() {
+    auto &state = logState();
+    {
+        std::lock_guard lock(state.mutex);
+        state.pending.clear();
+    }
+    if (state.isStarted()) {
+        state.enqueue({WriterCommand::Kind::truncate, {}});
+    }
+}
+
+LogEntryVector drainLogEntries() {
+    auto &state = logState();
+    std::lock_guard lock(state.mutex);
+    LogEntryVector batch(state.pending.begin(), state.pending.end());
+    state.pending.clear();
+    state.flushScheduled = false;
+    return batch;
+}
+
+std::string formattedLogText(const LogEntryVector &entries) {
+    std::string result;
+    for (const auto &entry : entries) {
+        if (!result.empty()) result += '\n';
+        result += "[" + entry.timestamp + "] [" + levelName(entry.level) + "] [" + entry.category + "] " + entry.message;
+    }
+    return result;
+}
+
+std::uint64_t logFileSize() {
+    std::error_code error;
+    const auto size = std::filesystem::file_size(logState().path(), error);
+    return error ? 0 : static_cast<std::uint64_t>(size);
+}
+
+} // namespace NeatelleCore
