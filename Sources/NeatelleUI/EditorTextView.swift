@@ -243,6 +243,13 @@ final class EditorScrollView: NSScrollView {
         super.scroll(clipView, to: point)
     }
 
+    override func reflectScrolledClipView(_ clipView: NSClipView) {
+        super.reflectScrolledClipView(clipView)
+        // Code block editors are materialized lazily around the viewport, so
+        // scrolling needs to bring newly visible blocks to life.
+        (documentView as? MarkdownTextView)?.scheduleCodeBlockSync()
+    }
+
     override func layout() {
         NeatelleLogger.trackRate("EditorScrollView.layout", category: "Layout", threshold: 150)
         guard let textView = documentView as? NSTextView else {
@@ -530,6 +537,7 @@ struct EditorTextView: NSViewRepresentable {
                     attachment.coordinator = self
                     if attachment.wrapLines != wrapLines {
                         attachment.wrapLines = wrapLines
+                        attachment.invalidateCachedHeight()
                         attachment.activeView?.updateWrapMode()
                     }
                 }
@@ -1564,6 +1572,19 @@ final class MarkdownTextView: NSTextView {
         syncCodeBlockViews()
     }
 
+    private var codeBlockSyncScheduled = false
+
+    /// Scroll events coalesce into one sync per run-loop pass.
+    func scheduleCodeBlockSync() {
+        guard !codeBlockSyncScheduled else { return }
+        codeBlockSyncScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.codeBlockSyncScheduled = false
+            self.syncCodeBlockViews()
+        }
+    }
+
     func syncCodeBlockViews() {
         guard let storage = textStorage, let layoutManager, let textContainer else { return }
         var attachments: [(CodeBlockAttachment, NSRange)] = []
@@ -1576,24 +1597,51 @@ final class MarkdownTextView: NSTextView {
             }
         }
 
-        var activeContainers = Set<ObjectIdentifier>()
-        for (attachment, _) in attachments {
-            activeContainers.insert(ObjectIdentifier(attachment.ensureContainerView()))
+        // Materialize only blocks near the viewport. Off-screen blocks keep
+        // just their code string, so a note with many code blocks no longer
+        // pays for a full AppKit editor per block.
+        let origin = textContainerOrigin
+        let visible = visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
+        let activationMargin = max(400, visible.height)
+        let keepMargin = activationMargin * 2
+        let activationGlyphs = layoutManager.glyphRange(
+            forBoundingRect: visible.insetBy(dx: 0, dy: -activationMargin),
+            in: textContainer
+        )
+        let activationRange = layoutManager.characterRange(forGlyphRange: activationGlyphs, actualGlyphRange: nil)
+        let keepGlyphs = layoutManager.glyphRange(
+            forBoundingRect: visible.insetBy(dx: 0, dy: -keepMargin),
+            in: textContainer
+        )
+        let keepRange = layoutManager.characterRange(forGlyphRange: keepGlyphs, actualGlyphRange: nil)
+
+        var keptContainers = Set<ObjectIdentifier>()
+        var toPosition: [(CodeBlockAttachment, NSRange)] = []
+        for (attachment, range) in attachments {
+            if NSIntersectionRange(range, activationRange).length > 0 {
+                keptContainers.insert(ObjectIdentifier(attachment.ensureContainerView()))
+                toPosition.append((attachment, range))
+            } else if NSIntersectionRange(range, keepRange).length > 0 {
+                if let view = attachment.activeView {
+                    keptContainers.insert(ObjectIdentifier(view))
+                }
+            } else {
+                attachment.disposeActiveView()
+            }
         }
 
         for subview in subviews {
             if let codeView = subview as? CodeBlockContainerView,
-               !activeContainers.contains(ObjectIdentifier(codeView)) {
+               !keptContainers.contains(ObjectIdentifier(codeView)) {
                 codeView.removeFromSuperview()
             }
         }
 
-        guard !attachments.isEmpty else { return }
+        guard !toPosition.isEmpty else { return }
         // `boundingRect` below lays out exactly the attachment's range on demand.
         // Forcing layout of the whole container here defeated non-contiguous
         // layout and allocated glyph storage for the entire note.
-        let origin = textContainerOrigin
-        for (attachment, range) in attachments {
+        for (attachment, range) in toPosition {
             let containerView = attachment.ensureContainerView()
             if containerView.superview !== self {
                 addSubview(containerView)

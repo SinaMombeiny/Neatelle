@@ -35,6 +35,8 @@ final class CodeBlockAttachment: NSTextAttachment, @unchecked Sendable {
     weak var hostTextView: MarkdownTextView?
     weak var coordinator: EditorTextView.Coordinator?
     var activeView: CodeBlockContainerView?
+    private var cachedHeight: CGFloat = 0
+    private var cachedHeightWidth: CGFloat = -1
 
     init(code: String, language: String, wrapLines: Bool = true, isCollapsed: Bool = false) {
         self.code = code
@@ -70,13 +72,62 @@ final class CodeBlockAttachment: NSTextAttachment, @unchecked Sendable {
         return container
     }
 
+    @MainActor
+    var isEditing: Bool {
+        guard let activeView else { return false }
+        return activeView.codeTextView.window?.firstResponder === activeView.codeTextView
+    }
+
+    /// Releases the whole AppKit stack of an off-screen block; `code` keeps the
+    /// content so the view can be rebuilt when it scrolls back in.
+    @MainActor
+    func disposeActiveView() {
+        guard let activeView, !isEditing else { return }
+        let width = max(260, activeView.bounds.width)
+        cachedHeight = activeView.fittingHeight(forWidth: width)
+        cachedHeightWidth = width
+        activeView.removeFromSuperview()
+        self.activeView = nil
+    }
+
+    func invalidateCachedHeight() {
+        cachedHeightWidth = -1
+    }
+
+    @MainActor
+    private func height(forWidth width: CGFloat) -> CGFloat {
+        if let activeView {
+            let height = activeView.fittingHeight(forWidth: width)
+            cachedHeight = height
+            cachedHeightWidth = width
+            return height
+        }
+        if cachedHeightWidth > 0 && abs(cachedHeightWidth - width) <= 0.5 {
+            return cachedHeight
+        }
+        return estimatedHeight(forWidth: width)
+    }
+
+    /// Cheap guess for blocks that were never laid out; the exact height is
+    /// measured as soon as the block scrolls into view.
+    private func estimatedHeight(forWidth width: CGFloat) -> CGFloat {
+        let lineHeight: CGFloat = 17
+        let available = max(40, width - 38 - 16)
+        let charactersPerLine = max(8, Int(available / 7.3))
+        var visualLines = 0
+        for line in code.split(separator: "\n", omittingEmptySubsequences: false) {
+            visualLines += max(1, (line.count + charactersPerLine - 1) / charactersPerLine)
+        }
+        return 36 + max(38, ceil(CGFloat(max(1, visualLines)) * lineHeight + 14))
+    }
+
     func computedBounds(for textContainer: NSTextContainer?, proposedLineFragment: CGRect) -> CGRect {
         let containerWidth = textContainer?.size.width ?? proposedLineFragment.width
         let padding = (textContainer?.lineFragmentPadding ?? 5) * 2
         let width = max(260, floor(containerWidth - padding))
         let box = UncheckedSendableBox(value: self)
         let height: CGFloat = MainActor.assumeIsolated {
-            box.value.ensureContainerView().fittingHeight(forWidth: width)
+            box.value.height(forWidth: width)
         }
         return CGRect(x: 0, y: 0, width: width, height: height)
     }
