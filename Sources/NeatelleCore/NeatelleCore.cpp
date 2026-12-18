@@ -46,6 +46,7 @@ struct WritingPreferences {
     std::string textAlignment = "left";
     std::string appearance = "system";
     bool edgeRevealNotes = true;
+    bool codeWordWrap = true;
 };
 
 Document document;
@@ -471,6 +472,7 @@ void loadPreferencesLocked() {
         preferences.appearance = colorScheme;
     }
     preferences.edgeRevealNotes = jsonNumberValue(stored, "edgeRevealNotes", preferences.edgeRevealNotes ? 1.0 : 0.0) != 0.0;
+    preferences.codeWordWrap = jsonNumberValue(stored, "codeWordWrap", preferences.codeWordWrap ? 1.0 : 0.0) != 0.0;
     preferences.fontSize = std::clamp(jsonNumberValue(stored, "fontSize", preferences.fontSize), 9.0, 48.0);
     preferences.lineSpacing = std::clamp(jsonNumberValue(stored, "lineSpacing", preferences.lineSpacing), 0.0, 16.0);
     preferences.paragraphSpacing = std::clamp(jsonNumberValue(stored, "paragraphSpacing", preferences.paragraphSpacing), 0.0, 40.0);
@@ -531,7 +533,8 @@ bool savePreferencesLocked() {
         ",\"editorMaxWidth\":" + std::to_string(preferences.editorMaxWidth) +
         ",\"textAlignment\":\"" + jsonEscape(preferences.textAlignment) +
         "\",\"appearance\":\"" + jsonEscape(preferences.appearance) +
-        "\",\"edgeRevealNotes\":" + (preferences.edgeRevealNotes ? "1" : "0") + "}";
+        "\",\"edgeRevealNotes\":" + (preferences.edgeRevealNotes ? "1" : "0") +
+        ",\"codeWordWrap\":" + (preferences.codeWordWrap ? "1" : "0") + "}";
     if (!writeAtomically(preferencesFile(), json)) return false;
     preferencesDirty = false;
     return true;
@@ -1117,6 +1120,19 @@ void setEdgeRevealNotes(bool value) {
     scheduleSaveLocked();
 }
 
+bool codeWordWrapEnabled() {
+    std::lock_guard<std::mutex> lock(documentMutex);
+    return preferences.codeWordWrap;
+}
+
+void setCodeWordWrap(bool value) {
+    std::lock_guard<std::mutex> lock(documentMutex);
+    if (preferences.codeWordWrap == value) return;
+    preferences.codeWordWrap = value;
+    preferencesDirty = true;
+    scheduleSaveLocked();
+}
+
 void resetWritingPreferences() {
     std::lock_guard<std::mutex> lock(documentMutex);
     const WritingPreferences defaults;
@@ -1126,7 +1142,8 @@ void resetWritingPreferences() {
         preferences.paragraphSpacing == defaults.paragraphSpacing &&
         preferences.editorMaxWidth == defaults.editorMaxWidth &&
         preferences.textAlignment == defaults.textAlignment &&
-        preferences.appearance == defaults.appearance) return;
+        preferences.appearance == defaults.appearance &&
+        preferences.codeWordWrap == defaults.codeWordWrap) return;
     preferences = defaults;
     preferencesDirty = true;
     scheduleSaveLocked();
