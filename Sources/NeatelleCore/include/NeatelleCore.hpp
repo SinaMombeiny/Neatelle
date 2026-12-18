@@ -175,6 +175,9 @@ std::vector<Span> syntaxSpans(const std::string &code, const std::string &langua
 
 LineRange lineRange(const std::string &text, std::int64_t location, std::int64_t length);
 LineRange lineContentRange(const std::string &text, std::int64_t location, std::int64_t length);
+bool slashCodeTrigger(const std::string &text, std::int64_t cursor);
+std::string withWrapOpportunities(const std::string &text, const std::string &following);
+std::string strippingWrapOpportunities(const std::string &text);
 ListNewlineEdit listNewlineEdit(const std::string &lineText, std::int64_t cursorOffsetInLine);
 ListToggleResult toggleListEdits(const std::string &text, std::int64_t location, std::int64_t length,
                                  bool numbered);

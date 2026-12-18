@@ -576,21 +576,10 @@ struct EditorTextView: NSViewRepresentable {
         private func checkAndInsertSlashCode(in textView: MarkdownTextView) -> Bool {
             guard let storage = textView.textStorage else { return false }
             let selection = textView.selectedRange()
-            guard selection.length == 0, selection.location >= 5 else { return false }
+            guard selection.length == 0,
+                  NeatelleCore.slashCodeTrigger(std.string(storage.string), Int64(selection.location)) else { return false }
             let nsString = storage.string as NSString
             let probeRange = NSRange(location: selection.location - 5, length: 5)
-            guard nsString.substring(with: probeRange) == "/code" else { return false }
-            if probeRange.location > 0 {
-                let prevChar = nsString.character(at: probeRange.location - 1)
-                let isBoundary = prevChar == 10 || prevChar == 13 || prevChar == 32 || prevChar == 9 || prevChar == 0xFFFC
-                guard isBoundary else { return false }
-            }
-            if selection.location < nsString.length {
-                let nextChar = nsString.character(at: selection.location)
-                if let scalar = UnicodeScalar(nextChar), CharacterSet.alphanumerics.contains(scalar) {
-                    return false
-                }
-            }
 
             prepareProgrammaticUndo(in: textView, actionName: "Code Block")
             defer { textView.undoManager?.enableUndoRegistration() }

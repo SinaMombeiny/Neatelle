@@ -1,4 +1,5 @@
 #include "NeatelleCore.hpp"
+#include "UnicodeTables.hpp"
 
 #include <algorithm>
 #include <array>
@@ -524,6 +525,53 @@ bool isMarkerOnlyLine(std::string_view content) {
         std::isspace(static_cast<unsigned char>(content[index + 1]));
 }
 
+/// The UTF-16 code unit at `index`, matching NSString.character(at:): halves of
+/// astral characters come back as surrogate values.
+std::uint32_t utf16UnitAt(std::string_view text, std::int64_t index) {
+    std::int64_t units = 0;
+    for (std::size_t byte = 0; byte < text.size();) {
+        const auto c = static_cast<unsigned char>(text[byte]);
+        std::uint32_t point = c;
+        std::size_t width = 1;
+        if ((c & 0xe0) == 0xc0 && byte + 1 < text.size()) {
+            point = ((c & 0x1f) << 6) | (static_cast<unsigned char>(text[byte + 1]) & 0x3f);
+            width = 2;
+        } else if ((c & 0xf0) == 0xe0 && byte + 2 < text.size()) {
+            point = ((c & 0x0f) << 12) | ((static_cast<unsigned char>(text[byte + 1]) & 0x3f) << 6) |
+                    (static_cast<unsigned char>(text[byte + 2]) & 0x3f);
+            width = 3;
+        } else if ((c & 0xf8) == 0xf0 && byte + 3 < text.size()) {
+            point = ((c & 0x07) << 18) | ((static_cast<unsigned char>(text[byte + 1]) & 0x3f) << 12) |
+                    ((static_cast<unsigned char>(text[byte + 2]) & 0x3f) << 6) |
+                    (static_cast<unsigned char>(text[byte + 3]) & 0x3f);
+            width = 4;
+        }
+        const std::int64_t count = point > 0xffff ? 2 : 1;
+        if (index < units + count) {
+            if (count == 1) return point;
+            const std::uint32_t offset = point - 0x10000;
+            return index == units ? 0xD800 + (offset >> 10) : 0xDC00 + (offset & 0x3FF);
+        }
+        units += count;
+        byte += width;
+    }
+    return 0;
+}
+
+bool isAlphanumericScalar(std::uint32_t value) {
+    if (value > 0x10FFFF) return false;
+    const auto &ranges = Unicode::kAlphanumericRanges;
+    auto low = ranges.begin();
+    auto high = ranges.end();
+    while (low < high) {
+        const auto *mid = low + (high - low) / 2;
+        if (value < mid->first) high = mid;
+        else if (value > mid->second) low = mid + 1;
+        else return true;
+    }
+    return false;
+}
+
 bool numberedLineWithContent(std::string_view content, long long &number) {
     std::size_t index = 0;
     while (index < content.size() && std::isdigit(static_cast<unsigned char>(content[index]))) ++index;
@@ -1022,6 +1070,62 @@ LineRange lineContentRange(const std::string &text, std::int64_t location, std::
     auto [startByte, endByte] = lineByteBounds(view, location, length);
     while (endByte > startByte && (view[endByte - 1] == '\n' || view[endByte - 1] == '\r')) --endByte;
     return {utf16Length(view.substr(0, startByte)), utf16Length(view.substr(startByte, endByte - startByte))};
+}
+
+bool slashCodeTrigger(const std::string &textValue, std::int64_t cursor) {
+    const std::string_view text = textValue;
+    const auto total = utf16Length(text);
+    if (cursor < 5 || cursor > total) return false;
+    const auto startByte = byteOffset(text, cursor - 5);
+    const auto cursorByte = byteOffset(text, cursor);
+    if (text.substr(startByte, cursorByte - startByte) != "/code") return false;
+    if (cursor - 5 > 0) {
+        const auto previous = utf16UnitAt(text, cursor - 5 - 1);
+        const bool isBoundary = previous == 10 || previous == 13 || previous == 32 ||
+            previous == 9 || previous == 0xFFFC;
+        if (!isBoundary) return false;
+    }
+    if (cursor < total) {
+        const auto next = utf16UnitAt(text, cursor);
+        // Matches UnicodeScalar(UTF-16 unit): surrogate halves classify nothing.
+        if (next < 0xD800 || next > 0xDFFF) {
+            if (isAlphanumericScalar(next)) return false;
+        }
+    }
+    return true;
+}
+
+namespace {
+constexpr std::string_view kWrapOpportunity = "\xe2\x80\x8b"; // U+200B zero-width space
+}
+
+std::string withWrapOpportunities(const std::string &text, const std::string &following) {
+    const std::string_view view = text;
+    const std::string_view next = following;
+    std::string result;
+    result.reserve(view.size() + 16);
+    for (std::size_t index = 0; index < view.size(); ++index) {
+        result += view[index];
+        if (view[index] != ',') continue;
+        const bool alreadyFollowed = index + 1 < view.size()
+            ? view.substr(index + 1).starts_with(kWrapOpportunity)
+            : next.starts_with(kWrapOpportunity);
+        if (!alreadyFollowed) result += kWrapOpportunity;
+    }
+    return result;
+}
+
+std::string strippingWrapOpportunities(const std::string &text) {
+    std::string result;
+    result.reserve(text.size());
+    for (std::size_t index = 0; index < text.size();) {
+        if (text.compare(index, kWrapOpportunity.size(), kWrapOpportunity) == 0) {
+            index += kWrapOpportunity.size();
+            continue;
+        }
+        result += text[index++];
+    }
+    return result;
 }
 
 ListNewlineEdit listNewlineEdit(const std::string &lineText, std::int64_t cursorOffsetInLine) {

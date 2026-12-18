@@ -185,9 +185,18 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
     private weak var attachment: CodeBlockAttachment?
 
     private let headerHeight: CGFloat = 36
-    private let gutterWidth: CGFloat = 38
     private let bodyTopPadding: CGFloat = 6
     private let bodyBottomPadding: CGFloat = 8
+    private let measurementSettleDelay: Duration = .milliseconds(120)
+
+    /// Grows with the line count so 3-4 digit numbers are never clipped.
+    private var gutterWidth: CGFloat {
+        var lines = 1
+        for byte in codeTextView.string.utf8 where byte == 10 { lines += 1 }
+        let digits = String(lines).count
+        let digitWidth = ("0" as NSString).size(withAttributes: [.font: Self.vsCodeFont]).width
+        return max(38, ceil(digitWidth * CGFloat(digits)) + 20)
+    }
 
     private let headerView = NSView()
     private let languageButton = NSButton()
@@ -205,6 +214,8 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
     private var cachedFittingWidth: CGFloat = -1
     private var cachedHeightDirty = true
     private var lastGutterBoundsSize: CGSize = .zero
+    private var isMeasurementPending = false
+    private var pendingMeasurement: Task<Void, Never>?
     private var copyResetTask: Task<Void, Never>?
     private var languagePopover: NSPopover?
     private var hoverTrackingArea: NSTrackingArea?
@@ -229,6 +240,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         if let scrollObserver {
             NotificationCenter.default.removeObserver(scrollObserver)
         }
+        pendingMeasurement?.cancel()
     }
 
     override var isFlipped: Bool { true }
@@ -351,7 +363,10 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
     private func loadFromAttachment() {
         guard let attachment else { return }
         isUpdatingText = true
-        codeTextView.string = attachment.code
+        codeTextView.insertsWrapOpportunities = attachment.wrapLines
+        codeTextView.string = attachment.wrapLines
+            ? String(NeatelleCore.withWrapOpportunities(std.string(attachment.code), std.string("")))
+            : attachment.code
         isUpdatingText = false
         cachedHeightDirty = true
         updateHeaderControls()
@@ -428,6 +443,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
     }
 
     func updateWrapMode() {
+        codeTextView.insertsWrapOpportunities = attachment?.wrapLines ?? true
         applyWrapMode()
         applySyntaxHighlighting()
         needsLayout = true
@@ -442,12 +458,40 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         if !cachedHeightDirty && (!attachment.wrapLines || abs(width - cachedFittingWidth) <= 0.5) {
             return cachedFittingHeight
         }
+        // During window/notes-panel animations the width changes every frame.
+        // Re-laying out the whole code text per frame is what made the panel
+        // toggle stutter, so keep the last height and re-measure once the
+        // width stops moving.
+        if attachment.wrapLines, cachedFittingWidth > 0, abs(width - cachedFittingWidth) > 0.5 {
+            scheduleMeasurement(forWidth: width)
+            return cachedFittingHeight
+        }
+        pendingMeasurement?.cancel()
+        isMeasurementPending = false
+        return measureAndCache(forWidth: width)
+    }
+
+    @discardableResult
+    private func measureAndCache(forWidth width: CGFloat) -> CGFloat {
         let bodyHeight = measuredBodyHeight(forWidth: width)
         let total = headerHeight + bodyHeight
         cachedFittingHeight = total
         cachedFittingWidth = width
         cachedHeightDirty = false
         return total
+    }
+
+    private func scheduleMeasurement(forWidth width: CGFloat) {
+        pendingMeasurement?.cancel()
+        isMeasurementPending = true
+        pendingMeasurement = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: self?.measurementSettleDelay ?? .milliseconds(120))
+            guard !Task.isCancelled, let self, let attachment = self.attachment else { return }
+            self.isMeasurementPending = false
+            self.measureAndCache(forWidth: width)
+            self.needsLayout = true
+            attachment.coordinator?.invalidateAttachmentLayout(for: attachment)
+        }
     }
 
     private func measuredBodyHeight(forWidth width: CGFloat) -> CGFloat {
@@ -502,10 +546,14 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
 
         let bodyHeight = max(38, bounds.height - headerHeight)
         bodyContainer.frame = NSRect(x: 0, y: headerHeight, width: width, height: bodyHeight)
+        let gutterWidth = self.gutterWidth
         gutterView.frame = NSRect(x: 0, y: 0, width: gutterWidth, height: bodyHeight)
         codeScrollView.frame = NSRect(x: gutterWidth, y: 0, width: max(100, width - gutterWidth - 8), height: bodyHeight)
 
-        if attachment?.wrapLines == true {
+        // While the width is settling, leave the code text container alone:
+        // each change invalidates the whole text layout and is the cost that
+        // made animated resizes stutter. The pending measurement reapplies it.
+        if attachment?.wrapLines == true, !isMeasurementPending {
             let textWidth = max(120, codeScrollView.contentSize.width)
             if abs(codeTextView.frame.width - textWidth) > 0.5 {
                 codeTextView.frame.size.width = textWidth
@@ -596,7 +644,8 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         let targetAlpha: CGFloat = shouldShow ? 1.0 : 0.0
         if animated {
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.14
+                context.duration = 0.22
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 headerView.animator().alphaValue = targetAlpha
                 gutterView.animator().alphaValue = targetAlpha
             }
@@ -634,9 +683,11 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
 
     func textDidChange(_ notification: Notification) {
         guard !isUpdatingText, let attachment else { return }
-        attachment.code = codeTextView.string
+        attachment.code = codeTextView.codeContent
         cachedHeightDirty = true
         applySyntaxHighlighting()
+        // The gutter width follows the digit count of the line numbers.
+        needsLayout = true
         gutterView.needsDisplay = true
         notifyLayoutHeightChanged()
         attachment.coordinator?.codeBlockDidChange(attachment)
@@ -828,7 +879,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
     @objc private func copyCode() {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(codeTextView.string, forType: .string)
+        pasteboard.setString(codeTextView.codeContent, forType: .string)
         setCopyButtonCopied(true)
         copyResetTask?.cancel()
         copyResetTask = Task { @MainActor [weak self] in
@@ -888,6 +939,9 @@ final class HorizontalCodeScrollView: NSScrollView {
 
 final class CodeBlockTextView: NSTextView {
     var onExitBlock: ((Int) -> Void)?
+    /// Whether typed text gets zero-width spaces after commas so wrapped lines
+    /// can break between tokens instead of inside them.
+    var insertsWrapOpportunities = true
 
     // Code block text views are created/destroyed frequently; a per-instance
     // undo manager keeps automatic registrations from outliving this view
@@ -899,6 +953,91 @@ final class CodeBlockTextView: NSTextView {
     }()
 
     override var undoManager: UndoManager? { codeBlockUndoManager }
+
+    /// The code without the invisible wrap opportunities, for saving and copying.
+    var codeContent: String {
+        String(NeatelleCore.strippingWrapOpportunities(std.string(string)))
+    }
+
+    private static let wrapOpportunity: unichar = 0x200B
+
+    private func isWrapOpportunity(at index: Int) -> Bool {
+        index >= 0 && index < (string as NSString).length && (string as NSString).character(at: index) == Self.wrapOpportunity
+    }
+
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        guard insertsWrapOpportunities else {
+            super.insertText(string, replacementRange: replacementRange)
+            return
+        }
+        let replacement: String
+        switch string {
+        case let value as String: replacement = value
+        case let value as NSAttributedString: replacement = value.string
+        default: replacement = String(describing: string)
+        }
+        let source = self.string as NSString
+        let range = replacementRange.location == NSNotFound ? selectedRange() : replacementRange
+        let safeEnd = min(NSMaxRange(range), source.length)
+        let following = source.substring(from: safeEnd).prefix(8)
+        let transformed = String(NeatelleCore.withWrapOpportunities(std.string(replacement), std.string(String(following))))
+        super.insertText(transformed, replacementRange: range)
+    }
+
+    override func deleteBackward(_ sender: Any?) {
+        let selection = selectedRange()
+        if selection.length == 0, selection.location > 0, isWrapOpportunity(at: selection.location - 1) {
+            var start = selection.location - 1
+            while start > 0 && isWrapOpportunity(at: start - 1) { start -= 1 }
+            if start > 0 { start -= 1 }
+            setSelectedRange(NSRange(location: start, length: selection.location - start))
+        }
+        super.deleteBackward(sender)
+    }
+
+    override func deleteForward(_ sender: Any?) {
+        let selection = selectedRange()
+        if selection.length == 0, isWrapOpportunity(at: selection.location) {
+            var end = selection.location
+            let length = (string as NSString).length
+            while end < length && isWrapOpportunity(at: end) { end += 1 }
+            if end < length { end += 1 }
+            setSelectedRange(NSRange(location: selection.location, length: end - selection.location))
+        }
+        super.deleteForward(sender)
+    }
+
+    override func moveLeft(_ sender: Any?) {
+        let selection = selectedRange()
+        if selection.length == 0, isWrapOpportunity(at: selection.location - 1) {
+            setSelectedRange(NSRange(location: selection.location - 1, length: 0))
+            return
+        }
+        super.moveLeft(sender)
+    }
+
+    override func moveRight(_ sender: Any?) {
+        let selection = selectedRange()
+        if selection.length == 0, isWrapOpportunity(at: selection.location) {
+            setSelectedRange(NSRange(location: selection.location + 1, length: 0))
+            return
+        }
+        super.moveRight(sender)
+    }
+
+    override func copy(_ sender: Any?) {
+        let selection = selectedRange()
+        guard selection.length > 0 else { return }
+        let selected = (string as NSString).substring(with: selection)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(String(NeatelleCore.strippingWrapOpportunities(std.string(selected))), forType: .string)
+    }
+
+    override func cut(_ sender: Any?) {
+        copy(sender)
+        deleteBackward(sender)
+    }
 
     override func insertTab(_ sender: Any?) {
         insertText("    ", replacementRange: selectedRange())
@@ -985,7 +1124,7 @@ final class CodeLineNumberGutterView: NSView {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let attrs: [NSAttributedString.Key: Any] = [
             .font: codeFont,
-            .foregroundColor: isDark ? NSColor(calibratedWhite: 0.45, alpha: 1) : NSColor(calibratedWhite: 0.55, alpha: 1)
+            .foregroundColor: isDark ? NSColor(calibratedWhite: 0.34, alpha: 1) : NSColor(calibratedWhite: 0.45, alpha: 1)
         ]
 
         let source = textView.string as NSString
