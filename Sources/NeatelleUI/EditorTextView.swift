@@ -249,8 +249,19 @@ final class EditorScrollView: NSScrollView {
     private var lastLayoutBoundsWidth: CGFloat = -1
     private var lastAppliedMaxWidth: CGFloat = -1
     private var lastAppliedVerticalInset: CGFloat = -1
+    private var lastCursorInvalidatedY: CGFloat = -1
     private var isSuppressingAutoScroll = false
     private var pendingScrollOrigin: NSPoint?
+
+    override func reflectScrolledClipView(_ clipView: NSClipView) {
+        super.reflectScrolledClipView(clipView)
+        guard let textView = documentView as? MarkdownTextView else { return }
+        let y = clipView.bounds.origin.y
+        if abs(y - lastCursorInvalidatedY) > 1 {
+            lastCursorInvalidatedY = y
+            window?.invalidateCursorRects(for: textView)
+        }
+    }
 
     /// NSTextView reveals its insertion point as soon as its width changes, which
     /// can move the clip view before `layout()` runs. Capture the pre-resize
@@ -353,6 +364,7 @@ struct EditorTextView: NSViewRepresentable {
     let noteFontSize: Double
     let isDark: Bool
     var topContentInset: CGFloat = 104
+    var topSafeZoneHeight: CGFloat = 58
     var bottomContentInset: CGFloat = 56
     var isEditorHidden: Bool = false
     @Binding var linkRequest: LinkRequest?
@@ -380,6 +392,7 @@ struct EditorTextView: NSViewRepresentable {
 
         let textView = MarkdownTextView(frame: .zero)
         textView.sharedUndoManager = undoManager
+        textView.topSafeZoneHeight = topSafeZoneHeight
         textView.isRichText = true
         // Custom snapshot undo (registered on the shared manager) is the sole
         // mechanism; automatic text undo registrations on that app-lifetime
@@ -474,6 +487,7 @@ struct EditorTextView: NSViewRepresentable {
         commandRelay.coordinator = context.coordinator
         commandRelay.textView = textView
         textView.sharedUndoManager = undoManager
+        textView.topSafeZoneHeight = topSafeZoneHeight
         scrollView.editorMaxWidth = CGFloat(preferences.editorMaxWidth)
         scrollView.verticalInset = topContentInset
 
@@ -1650,6 +1664,7 @@ final class MarkdownTextView: NSTextView {
     var toggleListAction: ((Bool) -> Void)?
     var requestLink: (() -> Void)?
     var toggleNotes: (() -> Void)?
+    var topSafeZoneHeight: CGFloat = 58
     var isSuppressingAutoScroll = false
 
     private let fallbackUndoManager: UndoManager = {
@@ -1779,35 +1794,65 @@ final class MarkdownTextView: NSTextView {
         }
     }
 
-    override func cursorUpdate(with event: NSEvent) {
-        if isHidden || enclosingScrollView?.isHidden == true {
+    private var cursorTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let cursorTrackingArea {
+            removeTrackingArea(cursorTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .cursorUpdate, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        cursorTrackingArea = area
+    }
+
+    private func updateCursor(at windowPoint: NSPoint) {
+        guard !isHidden, enclosingScrollView?.isHidden != true else {
             NSCursor.arrow.set()
             return
         }
-        let localPoint = convert(event.locationInWindow, from: nil)
-        if !visibleRect.contains(localPoint) {
+        let point = convert(windowPoint, from: nil)
+        guard visibleRect.contains(point) else {
             NSCursor.arrow.set()
             return
         }
-        for subview in subviews where subview is CodeBlockContainerView {
-            if subview.frame.contains(localPoint) {
+        for subview in subviews {
+            guard let codeView = subview as? CodeBlockContainerView else { continue }
+            if codeView.frame.contains(point) {
+                (codeView.cursor(at: windowPoint) ?? .arrow).set()
                 return
             }
         }
-        super.cursorUpdate(with: event)
+        if isInTextColumn(point) {
+            if isOverLink(at: point) {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.iBeam.set()
+            }
+            return
+        }
+        NSCursor.arrow.set()
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        updateCursor(at: event.locationInWindow)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        updateCursor(at: event.locationInWindow)
     }
 
     override func mouseMoved(with event: NSEvent) {
-        if isHidden || enclosingScrollView?.isHidden == true {
-            return
-        }
-        let localPoint = convert(event.locationInWindow, from: nil)
-        for subview in subviews where subview is CodeBlockContainerView {
-            if subview.frame.contains(localPoint) {
-                return
-            }
-        }
-        super.mouseMoved(with: event)
+        // Do NOT call super.mouseMoved(with:): NSTextView unconditionally sets
+        // the I-beam across its entire bounds (margins and titlebar included),
+        // which forced the user to click to restore the arrow cursor.
+        updateCursor(at: event.locationInWindow)
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -1815,13 +1860,72 @@ final class MarkdownTextView: NSTextView {
         NSCursor.arrow.set()
     }
 
+    private func minEditableY(for origin: NSPoint) -> CGFloat {
+        max(origin.y, visibleRect.minY + topSafeZoneHeight)
+    }
+
+    private func textColumnRect(for origin: NSPoint, topBoundary: CGFloat) -> NSRect {
+        guard let textContainer else { return .zero }
+        let slop: CGFloat = 24
+        let minX = max(24, origin.x - slop)
+        let maxX = min(bounds.width - 24, origin.x + textContainer.size.width + slop)
+        return NSRect(
+            x: minX,
+            y: topBoundary,
+            width: max(0, maxX - minX),
+            height: max(0, bounds.height - topBoundary)
+        )
+    }
+
+    private func isInTextColumn(_ point: NSPoint) -> Bool {
+        let origin = textContainerOrigin
+        let topBoundary = minEditableY(for: origin)
+        return textColumnRect(for: origin, topBoundary: topBoundary).contains(point)
+    }
+
+    private func isOverLink(at point: NSPoint) -> Bool {
+        guard let storage = textStorage, let layoutManager, let textContainer, storage.length > 0 else {
+            return false
+        }
+        let origin = textContainerOrigin
+        let containerPoint = NSPoint(x: point.x - origin.x, y: point.y - origin.y)
+        let glyphIndex = layoutManager.glyphIndex(for: containerPoint, in: textContainer)
+        guard glyphIndex < layoutManager.numberOfGlyphs else { return false }
+        let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
+        guard charIndex < storage.length,
+              storage.attribute(.link, at: charIndex, effectiveRange: nil) != nil else {
+            return false
+        }
+        let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 1), in: textContainer)
+        return glyphRect.contains(containerPoint)
+    }
+
     override func mouseDown(with event: NSEvent) {
         let localPoint = convert(event.locationInWindow, from: nil)
+        let origin = textContainerOrigin
+        let topBoundary = minEditableY(for: origin)
         let insideCodeBlock = subviews.contains { $0 is CodeBlockContainerView && $0.frame.contains(localPoint) }
+        if !insideCodeBlock, localPoint.y < topBoundary {
+            // Only the top titlebar strip drags the window.
+            NSCursor.arrow.set()
+            window?.performDrag(with: event)
+            return
+        }
+        if !insideCodeBlock, !isInTextColumn(localPoint) {
+            // Side margins and corners should not move the window.
+            NSCursor.arrow.set()
+            return
+        }
         if !insideCodeBlock, let storage = textStorage, let layoutManager, let textContainer {
-            layoutManager.ensureLayout(for: textContainer)
-            let usedBottom = layoutManager.usedRect(for: textContainer).maxY + textContainerOrigin.y
-            if localPoint.y > usedBottom {
+            let pointInContainer = NSPoint(x: localPoint.x - textContainerOrigin.x,
+                                           y: localPoint.y - textContainerOrigin.y)
+            let glyphCount = layoutManager.numberOfGlyphs
+            let glyphIndex = layoutManager.glyphIndex(for: pointInContainer, in: textContainer)
+            let probe = min(glyphIndex, max(0, glyphCount - 1))
+            let line = glyphCount > 0
+                ? layoutManager.lineFragmentRect(forGlyphAt: probe, effectiveRange: nil)
+                : .zero
+            if localPoint.y > line.maxY + textContainerOrigin.y {
                 if storage.length > 0,
                    storage.attribute(.attachment, at: storage.length - 1, effectiveRange: nil) is CodeBlockAttachment {
                     storage.append(NSAttributedString(string: "\n"))
@@ -1839,9 +1943,32 @@ final class MarkdownTextView: NSTextView {
         if isHidden || enclosingScrollView?.isHidden == true {
             return
         }
-        super.resetCursorRects()
-        guard let storage = textStorage, let layoutManager, let textContainer, storage.length > 0 else { return }
+        discardCursorRects()
+        guard let storage = textStorage, let layoutManager, let textContainer else { return }
         let origin = textContainerOrigin
+        let topBoundary = minEditableY(for: origin)
+        let textRect = textColumnRect(for: origin, topBoundary: topBoundary)
+        if !textRect.isEmpty {
+            // Code block chrome (header, gutter, buttons) manages its own
+            // cursors, so carve those rects out of the I-beam zone instead of
+            // hoping subview rects win the overlap.
+            let codeBlockRects = subviews.filter { $0 is CodeBlockContainerView }.map(\.frame)
+            for band in Self.subtract(codeBlockRects, from: textRect) {
+                addCursorRect(band, cursor: .iBeam)
+            }
+        }
+        // Without an explicit rect the last cursor simply lingers in the
+        // margins (e.g. an I-beam left over near the titlebar), so cover the
+        // rest of the view with the arrow.
+        let topRect = NSRect(x: 0, y: 0, width: bounds.width, height: topBoundary)
+        let leftRect = NSRect(x: 0, y: topBoundary, width: textRect.minX, height: max(0, bounds.height - topBoundary))
+        let rightRect = NSRect(x: textRect.maxX, y: topBoundary,
+                               width: max(0, bounds.width - textRect.maxX),
+                               height: max(0, bounds.height - topBoundary))
+        for rect in [topRect, leftRect, rightRect] where !rect.isEmpty {
+            addCursorRect(rect, cursor: .arrow)
+        }
+        guard storage.length > 0 else { return }
         let containerRect = visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
         let visibleGlyphs = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
         let visibleRange = layoutManager.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
@@ -1854,9 +1981,34 @@ final class MarkdownTextView: NSTextView {
                 guard visibleGlyphs.length > 0 else { return }
                 let linkRect = layoutManager.boundingRect(forGlyphRange: visibleGlyphs, in: textContainer)
                     .offsetBy(dx: origin.x, dy: origin.y)
-                self.addCursorRect(linkRect, cursor: .pointingHand)
+                let clippedLinkRect = NSIntersectionRect(linkRect, textRect)
+                if !clippedLinkRect.isEmpty {
+                    self.addCursorRect(clippedLinkRect, cursor: .pointingHand)
+                }
             }
         }
+    }
+
+    /// Splits `rect` into vertical bands, skipping everything covered by
+    /// `excluded`. Rect coordinates are flipped, so minY is the top edge.
+    private static func subtract(_ excluded: [NSRect], from rect: NSRect) -> [NSRect] {
+        let clipped = excluded
+            .map { NSIntersectionRect($0, rect) }
+            .filter { $0.height > 0.5 }
+            .sorted { $0.minY < $1.minY }
+        guard !clipped.isEmpty else { return [rect] }
+        var bands: [NSRect] = []
+        var cursorY = rect.minY
+        for exclusion in clipped {
+            if exclusion.minY > cursorY {
+                bands.append(NSRect(x: rect.minX, y: cursorY, width: rect.width, height: exclusion.minY - cursorY))
+            }
+            cursorY = max(cursorY, exclusion.maxY)
+        }
+        if cursorY < rect.maxY {
+            bands.append(NSRect(x: rect.minX, y: cursorY, width: rect.width, height: rect.maxY - cursorY))
+        }
+        return bands
     }
 
     override func paste(_ sender: Any?) {
