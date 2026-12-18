@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace NeatelleCore {
@@ -448,6 +450,89 @@ constexpr auto kBuiltinWords = std::to_array<std::string_view>({
     "Future","Stream","Widget","COUNT","SUM","AVG","MIN","MAX","pairs","ipairs","table","math"
 });
 
+/// Byte length of the line terminator starting at `index`, matching CFString:
+/// LF, CR, CRLF, NEL, LINE SEPARATOR and PARAGRAPH SEPARATOR.
+std::size_t lineTerminatorLength(std::string_view text, std::size_t index) {
+    const auto c = static_cast<unsigned char>(text[index]);
+    if (c == '\n') return 1;
+    if (c == '\r') return index + 1 < text.size() && text[index + 1] == '\n' ? 2 : 1;
+    if (c == 0xc2 && index + 1 < text.size() && static_cast<unsigned char>(text[index + 1]) == 0x85) return 2;
+    if (c == 0xe2 && index + 2 < text.size() && static_cast<unsigned char>(text[index + 1]) == 0x80) {
+        const auto last = static_cast<unsigned char>(text[index + 2]);
+        if (last == 0xa8 || last == 0xa9) return 3;
+    }
+    return 0;
+}
+
+std::size_t lineStartBefore(std::string_view text, std::size_t position) {
+    while (position > 0) {
+        std::size_t previous = position - 1;
+        while (previous > 0 && (static_cast<unsigned char>(text[previous]) & 0xc0) == 0x80) --previous;
+        if (lineTerminatorLength(text, previous) == position - previous) return position;
+        position = previous;
+    }
+    return 0;
+}
+
+std::size_t lineEndAfter(std::string_view text, std::size_t position) {
+    while (position < text.size()) {
+        const auto terminator = lineTerminatorLength(text, position);
+        if (terminator > 0) return position + terminator;
+        const auto c = static_cast<unsigned char>(text[position]);
+        const std::size_t width = c < 0x80 ? 1 : ((c & 0xe0) == 0xc0 ? 2 : ((c & 0xf0) == 0xe0 ? 3 : 4));
+        position += std::min(width, text.size() - position);
+    }
+    return text.size();
+}
+
+/// Byte bounds of the line range covering `location`/`length`, mirroring
+/// NSString's `lineRange(for:)`: whole lines, trailing terminator included.
+std::pair<std::size_t, std::size_t> lineByteBounds(std::string_view text, std::int64_t location, std::int64_t length) {
+    const auto total = utf16Length(text);
+    const auto safeLocation = std::clamp<std::int64_t>(location, 0, total);
+    const auto safeLength = std::clamp<std::int64_t>(length, 0, total - safeLocation);
+    const auto startByte = byteOffset(text, safeLocation);
+    const auto probeByte = safeLength > 0 ? byteOffset(text, safeLocation + safeLength - 1) : startByte;
+    const auto lineStart = lineStartBefore(text, startByte);
+    const auto lineEnd = lineEndAfter(text, probeByte);
+    return {lineStart, lineEnd};
+}
+
+std::int64_t bulletPrefixLength(std::string_view line) {
+    if (line.size() < 2 || (line[0] != '-' && line[0] != '*') ||
+        !std::isspace(static_cast<unsigned char>(line[1]))) return 0;
+    std::size_t index = 2;
+    while (index < line.size() && std::isspace(static_cast<unsigned char>(line[index]))) ++index;
+    return static_cast<std::int64_t>(index);
+}
+
+std::int64_t numberedPrefixLength(std::string_view line) {
+    std::size_t index = 0;
+    while (index < line.size() && std::isdigit(static_cast<unsigned char>(line[index]))) ++index;
+    if (index == 0 || index >= line.size() || line[index] != '.') return 0;
+    ++index;
+    if (index >= line.size() || !std::isspace(static_cast<unsigned char>(line[index]))) return 0;
+    while (index < line.size() && std::isspace(static_cast<unsigned char>(line[index]))) ++index;
+    return static_cast<std::int64_t>(index);
+}
+
+bool isMarkerOnlyLine(std::string_view content) {
+    if (content == "- " || content == "* ") return true;
+    std::size_t index = 0;
+    while (index < content.size() && std::isdigit(static_cast<unsigned char>(content[index]))) ++index;
+    return index > 0 && index + 2 == content.size() && content[index] == '.' &&
+        std::isspace(static_cast<unsigned char>(content[index + 1]));
+}
+
+bool numberedLineWithContent(std::string_view content, long long &number) {
+    std::size_t index = 0;
+    while (index < content.size() && std::isdigit(static_cast<unsigned char>(content[index]))) ++index;
+    if (index == 0 || index + 2 >= content.size() || content[index] != '.' ||
+        !std::isspace(static_cast<unsigned char>(content[index + 1]))) return false;
+    const auto parsed = std::from_chars(content.data(), content.data() + index, number);
+    return parsed.ec == std::errc{};
+}
+
 } // namespace
 
 ParsedMarkdown parseMarkdownDoc(const std::string &markdownValue) {
@@ -599,6 +684,60 @@ std::string serializeMarkdownDoc(const std::string &plainText, const std::vector
         if (linkSpan) segment = "[" + segment + "](" + linkSpan->value + ")";
         result += segment;
         cursor = next;
+    }
+    return result;
+}
+
+std::string serializeMarkdownDocWithCodeBlocks(const std::string &plainText, const std::vector<Span> &spans,
+                                               const std::vector<CodeBlockSpan> &codeBlocks) {
+    if (codeBlocks.empty()) return serializeMarkdownDoc(plainText, spans);
+    const std::string_view text = plainText;
+    const auto textLength = utf16Length(text);
+
+    std::vector<CodeBlockSpan> blocks = codeBlocks;
+    std::ranges::stable_sort(blocks, [](const CodeBlockSpan &a, const CodeBlockSpan &b) { return a.start < b.start; });
+
+    std::string result;
+    const auto serializeSegment = [&](std::int64_t start, std::int64_t end) {
+        if (end <= start) return std::string();
+        const auto startByte = byteOffset(text, start);
+        const auto endByte = byteOffset(text, end);
+        std::vector<Span> segmentSpans;
+        for (const auto &span : spans) {
+            const auto spanStart = span.start;
+            const auto spanEnd = span.start + span.length;
+            if (spanEnd <= start || spanStart >= end) continue;
+            const auto clippedStart = std::max(spanStart, start);
+            const auto clippedEnd = std::min(spanEnd, end);
+            if (clippedEnd <= clippedStart) continue;
+            segmentSpans.push_back({clippedStart - start, clippedEnd - clippedStart, span.kind, span.value});
+        }
+        // Clipping can create new ties; the segment re-sorts like the
+        // attributed substring it replaces.
+        std::ranges::stable_sort(segmentSpans, [](const Span &a, const Span &b) {
+            return a.start == b.start ? a.kind < b.kind : a.start < b.start;
+        });
+        return serializeMarkdownDoc(std::string(text.substr(startByte, endByte - startByte)), segmentSpans);
+    };
+
+    std::int64_t cursor = 0;
+    for (const auto &block : blocks) {
+        const auto blockStart = std::clamp<std::int64_t>(block.start, cursor, textLength);
+        const auto blockEnd = std::clamp<std::int64_t>(block.start + block.length, blockStart, textLength);
+        result += serializeSegment(cursor, blockStart);
+        if (!result.empty() && result.back() != '\n') result += '\n';
+        result += "```";
+        if (!block.language.empty() && block.language != "text") result += block.language;
+        result += '\n';
+        result += block.code;
+        if (block.code.empty() || block.code.back() != '\n') result += '\n';
+        result += "```";
+        cursor = blockEnd;
+    }
+    if (cursor < textLength) {
+        const std::string tail = serializeSegment(cursor, textLength);
+        if (!tail.empty() && tail.front() != '\n' && (result.empty() || result.back() != '\n')) result += '\n';
+        result += tail;
     }
     return result;
 }
@@ -870,6 +1009,237 @@ std::vector<Span> syntaxSpans(const std::string &codeValue, const std::string &l
         }
     }
     return spans;
+}
+
+LineRange lineRange(const std::string &text, std::int64_t location, std::int64_t length) {
+    const std::string_view view = text;
+    const auto [startByte, endByte] = lineByteBounds(view, location, length);
+    return {utf16Length(view.substr(0, startByte)), utf16Length(view.substr(startByte, endByte - startByte))};
+}
+
+LineRange lineContentRange(const std::string &text, std::int64_t location, std::int64_t length) {
+    const std::string_view view = text;
+    auto [startByte, endByte] = lineByteBounds(view, location, length);
+    while (endByte > startByte && (view[endByte - 1] == '\n' || view[endByte - 1] == '\r')) --endByte;
+    return {utf16Length(view.substr(0, startByte)), utf16Length(view.substr(startByte, endByte - startByte))};
+}
+
+ListNewlineEdit listNewlineEdit(const std::string &lineText, std::int64_t cursorOffsetInLine) {
+    std::string content;
+    content.reserve(lineText.size());
+    for (const char c : lineText) {
+        if (c != '\n' && c != '\r') content += c;
+    }
+    const auto contentLength = utf16Length(content);
+    // Only continue the list when the caret sits at the end of the line.
+    if (cursorOffsetInLine != contentLength) return {};
+    if (isMarkerOnlyLine(content)) return {true, 0, contentLength, {}};
+    if (std::string_view(content).starts_with("- ")) return {true, cursorOffsetInLine, 0, "\n- "};
+    if (std::string_view(content).starts_with("* ")) return {true, cursorOffsetInLine, 0, "\n* "};
+    long long number = 0;
+    if (numberedLineWithContent(content, number)) {
+        return {true, cursorOffsetInLine, 0, "\n" + std::to_string(number + 1) + ". "};
+    }
+    return {};
+}
+
+ListToggleResult toggleListEdits(const std::string &textValue, std::int64_t location, std::int64_t length,
+                                 bool numbered) {
+    const std::string_view text = textValue;
+    const auto total = utf16Length(text);
+    const auto safeLocation = std::clamp<std::int64_t>(location, 0, total);
+    const auto safeLength = std::clamp<std::int64_t>(length, 0, total - safeLocation);
+    const auto blockRange = lineRange(textValue, safeLocation, safeLength);
+    const auto blockStartByte = byteOffset(text, blockRange.start);
+    const auto blockEndByte = byteOffset(text, blockRange.start + blockRange.length);
+    const std::string_view block = text.substr(blockStartByte, blockEndByte - blockStartByte);
+    const bool hasTrailingNewline = block.ends_with('\n');
+
+    std::vector<std::string_view> lines;
+    for (std::size_t start = 0;;) {
+        const auto newline = block.find('\n', start);
+        if (newline == std::string_view::npos) {
+            lines.push_back(block.substr(start));
+            break;
+        }
+        lines.push_back(block.substr(start, newline - start));
+        start = newline + 1;
+    }
+    if (hasTrailingNewline && !lines.empty() && lines.back().empty()) lines.pop_back();
+    if (lines.empty()) lines.emplace_back();
+
+    struct LineInfo {
+        std::int64_t start;
+        std::string_view text;
+    };
+    std::vector<LineInfo> lineInfos;
+    lineInfos.reserve(lines.size());
+    std::int64_t cursorOffset = blockRange.start;
+    for (const auto line : lines) {
+        lineInfos.push_back({cursorOffset, line});
+        cursorOffset += utf16Length(line) + 1;
+    }
+
+    bool allAlreadyTarget = true;
+    for (const auto &info : lineInfos) {
+        const bool hasPrefix = numbered ? numberedPrefixLength(info.text) > 0 : bulletPrefixLength(info.text) > 0;
+        if (!hasPrefix) {
+            allAlreadyTarget = false;
+            break;
+        }
+    }
+
+    ListToggleResult result;
+    result.edits.reserve(lineInfos.size());
+    std::int64_t cursorDelta = 0;
+    for (std::size_t index = lineInfos.size(); index-- > 0;) {
+        const auto &info = lineInfos[index];
+        std::int64_t existingPrefixLength = bulletPrefixLength(info.text);
+        if (existingPrefixLength == 0) existingPrefixLength = numberedPrefixLength(info.text);
+        const std::string newPrefix = allAlreadyTarget
+            ? std::string()
+            : (numbered ? std::to_string(index + 1) + ". " : std::string("- "));
+        result.edits.push_back({info.start, existingPrefixLength, newPrefix});
+        if (info.start <= safeLocation) {
+            cursorDelta += static_cast<std::int64_t>(newPrefix.size()) - existingPrefixLength;
+        }
+    }
+    result.cursor = std::clamp<std::int64_t>(safeLocation + cursorDelta, blockRange.start, total);
+    return result;
+}
+
+SpanVector remapSpansAfterEdit(const std::vector<Span> &spans, std::int64_t location, std::int64_t length,
+                               std::int64_t replacementLength) {
+    const auto changeStart = location;
+    const auto changeEnd = location + length;
+    const auto delta = replacementLength - length;
+    std::vector<Span> mapped;
+    mapped.reserve(spans.size() + 2);
+    for (const auto &span : spans) {
+        const auto spanStart = span.start;
+        const auto spanEnd = span.start + span.length;
+        if (spanEnd <= changeStart) {
+            mapped.push_back(span);
+            continue;
+        }
+        if (spanStart >= changeEnd) {
+            mapped.push_back({spanStart + delta, span.length, span.kind, span.value});
+            continue;
+        }
+        if (changeStart >= spanStart && changeEnd <= spanEnd) {
+            const auto newLength = span.length + delta;
+            if (newLength > 0) mapped.push_back({spanStart, newLength, span.kind, span.value});
+            continue;
+        }
+        if (spanStart < changeStart) {
+            const auto leftEnd = std::min(spanEnd, changeStart);
+            if (leftEnd > spanStart) {
+                const bool includesReplacement = changeStart < spanEnd && replacementLength > 0;
+                const auto leftLength = leftEnd - spanStart + (includesReplacement ? replacementLength : 0);
+                mapped.push_back({spanStart, leftLength, span.kind, span.value});
+            }
+        } else if (changeStart >= spanStart && changeStart < spanEnd && replacementLength > 0) {
+            mapped.push_back({spanStart, changeStart - spanStart + replacementLength, span.kind, span.value});
+        }
+        if (spanEnd > changeEnd) {
+            const auto rightStart = changeStart + replacementLength;
+            const auto rightEnd = spanEnd + delta;
+            if (rightEnd > rightStart) mapped.push_back({rightStart, rightEnd - rightStart, span.kind, span.value});
+        }
+    }
+    return mapped;
+}
+
+bool linkSpansMatch(std::vector<Span> expected, const std::vector<Span> &actual) {
+    std::ranges::stable_sort(expected, [](const Span &a, const Span &b) { return a.start < b.start; });
+    std::vector<Span> merged;
+    merged.reserve(expected.size());
+    for (const auto &span : expected) {
+        if (!merged.empty()) {
+            auto &last = merged.back();
+            if (span.start < last.start + last.length) return false;
+            // Attribute runs coalesce equal neighbours, so merge them here too.
+            if (span.start == last.start + last.length && span.value == last.value) {
+                last.length += span.length;
+                continue;
+            }
+        }
+        merged.push_back(span);
+    }
+    if (merged.size() != actual.size()) return false;
+    for (std::size_t index = 0; index < merged.size(); ++index) {
+        if (merged[index].start != actual[index].start || merged[index].length != actual[index].length ||
+            merged[index].value != actual[index].value) return false;
+    }
+    return true;
+}
+
+LineIndentationVector lineIndentationColumns(const std::string &textValue, std::int32_t tabWidth) {
+    const std::string_view text = textValue;
+    tabWidth = std::max<std::int32_t>(1, tabWidth);
+    LineIndentationVector result;
+    std::int64_t utf16Offset = 0;
+    std::size_t cursor = 0;
+    while (cursor < text.size()) {
+        const auto newline = text.find('\n', cursor);
+        const auto end = newline == std::string_view::npos ? text.size() : newline;
+        std::int32_t columns = 0;
+        for (std::size_t index = cursor; index < end; ++index) {
+            if (text[index] == ' ') ++columns;
+            else if (text[index] == '\t') columns += tabWidth - (columns % tabWidth);
+            else break;
+        }
+        const auto lineLength = utf16Length(text.substr(cursor, end - cursor)) +
+            (newline == std::string_view::npos ? 0 : 1);
+        result.push_back({utf16Offset, lineLength, columns});
+        utf16Offset += lineLength;
+        cursor = newline == std::string_view::npos ? text.size() : newline + 1;
+    }
+    return result;
+}
+
+UndoCoalesceDecision undoCoalesceDecision(const UndoCoalesceState &previous, std::int64_t location,
+                                          std::int64_t length, std::int64_t replacementLength,
+                                          bool replacementHasNewline, double now, double window) {
+    const bool isSingleInsert = length == 0 && replacementLength == 1 && !replacementHasNewline;
+    const bool isSingleDelete = replacementLength == 0 && length == 1;
+    UndoCoalesceMode mode = UndoCoalesceMode::none;
+    if (isSingleInsert) mode = UndoCoalesceMode::typing;
+    else if (isSingleDelete) mode = UndoCoalesceMode::deleting;
+
+    const bool withinWindow = now - previous.timestamp <= window;
+    bool canCoalesce = false;
+    switch (mode) {
+    case UndoCoalesceMode::typing:
+        canCoalesce = previous.mode == UndoCoalesceMode::typing && withinWindow &&
+            location == previous.point;
+        break;
+    case UndoCoalesceMode::deleting:
+        canCoalesce = previous.mode == UndoCoalesceMode::deleting && withinWindow &&
+            (location + length == previous.point || location == previous.point);
+        break;
+    case UndoCoalesceMode::none:
+        break;
+    }
+
+    UndoCoalesceDecision decision;
+    decision.registerSnapshot = !canCoalesce;
+    decision.actionName = mode == UndoCoalesceMode::deleting ? "Delete" : "Typing";
+    decision.state = previous;
+    switch (mode) {
+    case UndoCoalesceMode::typing:
+        decision.state.point = location + replacementLength;
+        break;
+    case UndoCoalesceMode::deleting:
+        decision.state.point = location;
+        break;
+    case UndoCoalesceMode::none:
+        decision.state.point = location + replacementLength;
+        break;
+    }
+    decision.state.mode = mode;
+    decision.state.timestamp = now;
+    return decision;
 }
 
 } // namespace NeatelleCore

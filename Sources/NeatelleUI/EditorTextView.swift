@@ -181,49 +181,18 @@ private enum MarkdownPresentationAdapter {
 
     static func serialize(_ text: NSAttributedString) -> String {
         guard text.length > 0 else { return "" }
-        var hasCodeAttachment = false
-        let fullRange = NSRange(location: 0, length: text.length)
-        text.enumerateAttribute(.attachment, in: fullRange) { value, _, stop in
-            if value is CodeBlockAttachment {
-                hasCodeAttachment = true
-                stop.pointee = true
-            }
-        }
-        if !hasCodeAttachment {
-            let cppSpans = toCppSpans(spans(from: text))
-            return String(NeatelleCore.serializeMarkdownDoc(std.string(text.string), cppSpans))
-        }
-
-        var result = ""
-        var cursor = 0
-        text.enumerateAttribute(.attachment, in: fullRange) { value, range, _ in
+        var codeBlocks = NeatelleCore.CodeBlockSpanVector()
+        text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: text.length)) { value, range, _ in
             guard let codeAttachment = value as? CodeBlockAttachment else { return }
-            if range.location > cursor {
-                let sub = text.attributedSubstring(from: NSRange(location: cursor, length: range.location - cursor))
-                let cppSpans = toCppSpans(spans(from: sub))
-                result += String(NeatelleCore.serializeMarkdownDoc(std.string(sub.string), cppSpans))
-            }
-            if !result.isEmpty && !result.hasSuffix("\n") {
-                result += "\n"
-            }
-            let lang = codeAttachment.language == "text" ? "" : codeAttachment.language
-            result += "```\(lang)\n\(codeAttachment.code)"
-            if !codeAttachment.code.hasSuffix("\n") {
-                result += "\n"
-            }
-            result += "```"
-            cursor = NSMaxRange(range)
+            codeBlocks.push_back(NeatelleCore.CodeBlockSpan(
+                start: Int64(range.location),
+                length: Int64(range.length),
+                code: std.string(codeAttachment.code),
+                language: std.string(codeAttachment.language)
+            ))
         }
-        if cursor < text.length {
-            let sub = text.attributedSubstring(from: NSRange(location: cursor, length: text.length - cursor))
-            let cppSpans = toCppSpans(spans(from: sub))
-            let tail = String(NeatelleCore.serializeMarkdownDoc(std.string(sub.string), cppSpans))
-            if !tail.isEmpty && !tail.hasPrefix("\n") && !result.hasSuffix("\n") {
-                result += "\n"
-            }
-            result += tail
-        }
-        return result
+        let cppSpans = toCppSpans(spans(from: text))
+        return String(NeatelleCore.serializeMarkdownDocWithCodeBlocks(std.string(text.string), cppSpans, codeBlocks))
     }
 }
 
@@ -525,16 +494,8 @@ struct EditorTextView: NSViewRepresentable {
         private var pastedLinkSpans: [CoreMarkdownSpan] = []
         private var pendingTypingAttributes: [NSAttributedString.Key: Any]?
         fileprivate var needsFullStylePass = false
-        private var undoCoalesceMode: UndoCoalesceMode = .none
-        private var undoCoalescePoint = 0
-        private var undoCoalesceTime = Date.distantPast
+        private var undoCoalesceState = NeatelleCore.UndoCoalesceState()
         private let undoCoalesceWindow: TimeInterval = 1.0
-
-        private enum UndoCoalesceMode {
-            case none
-            case typing
-            case deleting
-        }
 
         init(parent: EditorTextView) {
             self.parent = parent
@@ -542,7 +503,7 @@ struct EditorTextView: NSViewRepresentable {
 
         fileprivate func loadMarkdown(_ markdown: String, into textView: MarkdownTextView, noteId: String) {
             applyingMarkdown = true
-            undoCoalesceMode = .none
+            undoCoalesceState = NeatelleCore.UndoCoalesceState()
             pendingUserUndoRegistration = false
             pendingLinkSpansAfterEdit = nil
             pendingTypingAttributes = nil
@@ -781,7 +742,7 @@ struct EditorTextView: NSViewRepresentable {
 
         func textViewDidChangeSelection(_ notification: Notification) {
             if !applyingMarkdown && !pendingUserUndoRegistration {
-                undoCoalesceMode = .none
+                undoCoalesceState = NeatelleCore.UndoCoalesceState()
                 pendingTypingAttributes = nil
             }
             guard !applyingMarkdown,
@@ -832,37 +793,19 @@ struct EditorTextView: NSViewRepresentable {
             let nsString = storage.string as NSString
             let lineRange = nsString.lineRange(for: selection)
             let line = nsString.substring(with: lineRange)
-            let lineWithoutNewline = line.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "\r", with: "")
-
-            // Only continue list if cursor is at the end of the line content
-            let lineContentEnd = lineRange.location + (lineWithoutNewline as NSString).length
-            guard selection.location == lineContentEnd else { return false }
-
-            if lineWithoutNewline == "- " || lineWithoutNewline == "* " {
-                textView.insertText("", replacementRange: NSRange(location: lineRange.location, length: (lineWithoutNewline as NSString).length))
-                return true
-            }
-            if let regex = try? NSRegularExpression(pattern: #"^(\d+)\.\s$"#),
-               regex.firstMatch(in: lineWithoutNewline, range: NSRange(location: 0, length: (lineWithoutNewline as NSString).length)) != nil {
-                textView.insertText("", replacementRange: NSRange(location: lineRange.location, length: (lineWithoutNewline as NSString).length))
-                return true
-            }
-            if lineWithoutNewline.hasPrefix("- ") {
-                textView.insertText("\n- ", replacementRange: selection)
-                return true
-            }
-            if lineWithoutNewline.hasPrefix("* ") {
-                textView.insertText("\n* ", replacementRange: selection)
-                return true
-            }
-            if let regex = try? NSRegularExpression(pattern: #"^(\d+)\.\s.+$"#),
-               let match = regex.firstMatch(in: lineWithoutNewline, range: NSRange(location: 0, length: (lineWithoutNewline as NSString).length)),
-               let numRange = Range(match.range(at: 1), in: lineWithoutNewline),
-               let num = Int(lineWithoutNewline[numRange]) {
-                textView.insertText("\n\(num + 1). ", replacementRange: selection)
-                return true
-            }
-            return false
+            let edit = NeatelleCore.listNewlineEdit(
+                std.string(line),
+                Int64(selection.location - lineRange.location)
+            )
+            guard edit.handled else { return false }
+            textView.insertText(
+                String(edit.replacement),
+                replacementRange: NSRange(
+                    location: lineRange.location + Int(edit.location),
+                    length: Int(edit.length)
+                )
+            )
+            return true
         }
 
         func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange,
@@ -875,49 +818,14 @@ struct EditorTextView: NSViewRepresentable {
             guard oldValue != (replacementString ?? "") else { return true }
             let replacementLength = ((replacementString ?? "") as NSString).length
             let changeStart = affectedCharRange.location
-            let changeEnd = NSMaxRange(affectedCharRange)
-            let delta = replacementLength - affectedCharRange.length
-            pendingLinkSpansAfterEdit = MarkdownPresentationAdapter.linkSpans(from: storage).flatMap { span -> [CoreMarkdownSpan] in
-                let spanStart = span.start
-                let spanEnd = span.start + span.length
-                if spanEnd <= changeStart { return [span] }
-                if spanStart >= changeEnd {
-                    return [CoreMarkdownSpan(start: spanStart + delta, length: span.length,
-                                             kind: span.kind, value: span.value)]
-                }
-
-                if changeStart >= spanStart && changeEnd <= spanEnd {
-                    let newLength = span.length + delta
-                    return newLength > 0
-                        ? [CoreMarkdownSpan(start: spanStart, length: newLength,
-                                            kind: span.kind, value: span.value)]
-                        : []
-                }
-
-                var mapped: [CoreMarkdownSpan] = []
-                if spanStart < changeStart {
-                    let leftEnd = min(spanEnd, changeStart)
-                    if leftEnd > spanStart {
-                        let includesReplacement = changeStart < spanEnd && replacementLength > 0
-                        let leftLength = leftEnd - spanStart + (includesReplacement ? replacementLength : 0)
-                        mapped.append(CoreMarkdownSpan(start: spanStart, length: leftLength,
-                                                       kind: span.kind, value: span.value))
-                    }
-                } else if changeStart >= spanStart && changeStart < spanEnd && replacementLength > 0 {
-                    mapped.append(CoreMarkdownSpan(start: spanStart,
-                                                   length: changeStart - spanStart + replacementLength,
-                                                   kind: span.kind, value: span.value))
-                }
-                if spanEnd > changeEnd {
-                    let rightStart = changeStart + replacementLength
-                    let rightEnd = spanEnd + delta
-                    if rightEnd > rightStart {
-                        mapped.append(CoreMarkdownSpan(start: rightStart, length: rightEnd - rightStart,
-                                                       kind: span.kind, value: span.value))
-                    }
-                }
-                return mapped
-            }
+            pendingLinkSpansAfterEdit = MarkdownPresentationAdapter.fromCppSpans(
+                NeatelleCore.remapSpansAfterEdit(
+                    MarkdownPresentationAdapter.toCppSpans(MarkdownPresentationAdapter.linkSpans(from: storage)),
+                    Int64(changeStart),
+                    Int64(affectedCharRange.length),
+                    Int64(replacementLength)
+                )
+            )
             if affectedCharRange.length > 0 || replacementLength > 1 || (replacementString?.contains(where: { $0 == "\n" || $0 == "\r" }) == true) {
                 needsFullStylePass = true
             }
@@ -1011,18 +919,13 @@ struct EditorTextView: NSViewRepresentable {
 
         func setHeading(_ level: Int, in textView: NSTextView) {
             guard let storage = textView.textStorage else { return }
-            let nsString = storage.string as NSString
             let selection = textView.selectedRange()
-            let safeLoc = min(max(selection.location, 0), nsString.length)
-            let safeLen = min(max(selection.length, 0), nsString.length - safeLoc)
-            let lineRange = nsString.lineRange(for: NSRange(location: safeLoc, length: safeLen))
-
-            var contentLength = lineRange.length
-            while contentLength > 0 {
-                let ch = nsString.character(at: lineRange.location + contentLength - 1)
-                if ch == 10 || ch == 13 { contentLength -= 1 } else { break }
-            }
-            let target = NSRange(location: lineRange.location, length: contentLength)
+            let content = NeatelleCore.lineContentRange(
+                std.string(storage.string),
+                Int64(selection.location),
+                Int64(selection.length)
+            )
+            let target = NSRange(location: Int(content.start), length: Int(content.length))
             guard target.length > 0 else { return }
 
             prepareProgrammaticUndo(in: textView, actionName: level == 0 ? "Body" : "Heading \(level)")
@@ -1057,37 +960,13 @@ struct EditorTextView: NSViewRepresentable {
 
         func toggleList(numbered: Bool, in textView: NSTextView) {
             guard let storage = textView.textStorage else { return }
-            let nsString = storage.string as NSString
             let selection = textView.selectedRange()
-            let safeLoc = min(max(selection.location, 0), nsString.length)
-            let safeLen = min(max(selection.length, 0), nsString.length - safeLoc)
-            let lineRange = nsString.lineRange(for: NSRange(location: safeLoc, length: safeLen))
-
-            let blockText = nsString.substring(with: lineRange)
-            let hasTrailingNewline = blockText.hasSuffix("\n")
-            var lineInfos: [(start: Int, text: String)] = []
-            var cursorOffset = lineRange.location
-            var lines = blockText.components(separatedBy: "\n")
-            if hasTrailingNewline && lines.last == "" {
-                lines.removeLast()
-            }
-            if lines.isEmpty { lines = [""] }
-            for line in lines {
-                lineInfos.append((start: cursorOffset, text: line))
-                cursorOffset += (line as NSString).length + 1
-            }
-
-            let bulletRegex = try? NSRegularExpression(pattern: #"^([-*])\s+"#)
-            let numberRegex = try? NSRegularExpression(pattern: #"^\d+\.\s+"#)
-
-            let allAlreadyTarget = lineInfos.allSatisfy { info in
-                let full = NSRange(location: 0, length: (info.text as NSString).length)
-                if numbered {
-                    return numberRegex?.firstMatch(in: info.text, range: full) != nil
-                } else {
-                    return bulletRegex?.firstMatch(in: info.text, range: full) != nil
-                }
-            }
+            let result = NeatelleCore.toggleListEdits(
+                std.string(storage.string),
+                Int64(selection.location),
+                Int64(selection.length),
+                numbered
+            )
 
             prepareProgrammaticUndo(in: textView, actionName: numbered ? "Numbered List" : "Bulleted List")
             defer { textView.undoManager?.enableUndoRegistration() }
@@ -1098,35 +977,25 @@ struct EditorTextView: NSViewRepresentable {
                 .neatelleBold, .neatelleItalic, .neatelleUnderline,
                 .neatelleStrike, .neatelleInlineCode, .link
             ]
-            var cursorDelta = 0
-            for (index, info) in lineInfos.enumerated().reversed() {
-                let nsLine = info.text as NSString
-                let full = NSRange(location: 0, length: nsLine.length)
-                var existingPrefixLen = 0
-                if let bulletRegex, let match = bulletRegex.firstMatch(in: info.text, range: full) {
-                    existingPrefixLen = match.range.length
-                } else if let numberRegex, let match = numberRegex.firstMatch(in: info.text, range: full) {
-                    existingPrefixLen = match.range.length
-                }
-
-                let newPrefix = allAlreadyTarget ? "" : (numbered ? "\(index + 1). " : "- ")
-                let prefixRange = NSRange(location: info.start, length: existingPrefixLen)
-                storage.replaceCharacters(in: prefixRange, with: newPrefix)
-                let newPrefixLen = (newPrefix as NSString).length
-                if newPrefixLen > 0 {
-                    let insertedRange = NSRange(location: info.start, length: newPrefixLen)
+            // Edits arrive in application order (descending location) so each
+            // replacement keeps the remaining ranges valid.
+            for edit in result.edits {
+                let replacement = String(edit.replacement)
+                storage.replaceCharacters(
+                    in: NSRange(location: Int(edit.location), length: Int(edit.length)),
+                    with: replacement
+                )
+                let insertedLength = (replacement as NSString).length
+                if insertedLength > 0 {
+                    let insertedRange = NSRange(location: Int(edit.location), length: insertedLength)
                     for key in inlineKeys {
                         storage.removeAttribute(key, range: insertedRange)
                     }
                 }
-                if info.start <= safeLoc {
-                    cursorDelta += newPrefixLen - existingPrefixLen
-                }
             }
 
             storage.endEditing()
-            let newCursor = min(max(safeLoc + cursorDelta, lineRange.location), storage.length)
-            textView.setSelectedRange(NSRange(location: newCursor, length: 0))
+            textView.setSelectedRange(NSRange(location: Int(result.cursor), length: 0))
 
             publishDocument(from: textView)
             applyVisualStyles(to: textView)
@@ -1496,31 +1365,21 @@ struct EditorTextView: NSViewRepresentable {
         /// a link-free copy would leave it. Overlapping links return false so the
         /// caller rebuilds them in order.
         private func hasExactLinks(_ links: [(range: NSRange, url: URL)], in storage: NSTextStorage) -> Bool {
-            var expected: [(range: NSRange, url: URL)] = []
-            for link in links.sorted(by: { $0.range.location < $1.range.location }) {
-                if let last = expected.last {
-                    if link.range.location < NSMaxRange(last.range) { return false }
-                    // Attribute runs coalesce equal neighbours, so merge them here too.
-                    if link.range.location == NSMaxRange(last.range), link.url == last.url {
-                        expected[expected.count - 1].range.length += link.range.length
-                        continue
-                    }
-                }
-                expected.append(link)
+            let expected = links.map {
+                CoreMarkdownSpan(start: $0.range.location, length: $0.range.length,
+                                 kind: "link", value: $0.url.absoluteString)
             }
-            var index = 0
-            var matches = true
-            storage.enumerateAttribute(.link, in: NSRange(location: 0, length: storage.length)) { value, range, stop in
+            var actual: [CoreMarkdownSpan] = []
+            storage.enumerateAttribute(.link, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
                 guard let value else { return }
-                guard index < expected.count, expected[index].range == range,
-                      (value as? URL) == expected[index].url else {
-                    matches = false
-                    stop.pointee = true
-                    return
-                }
-                index += 1
+                let destination = (value as? URL)?.absoluteString ?? String(describing: value)
+                actual.append(CoreMarkdownSpan(start: range.location, length: range.length,
+                                               kind: "link", value: destination))
             }
-            return matches && index == expected.count
+            return NeatelleCore.linkSpansMatch(
+                MarkdownPresentationAdapter.toCppSpans(expected),
+                MarkdownPresentationAdapter.toCppSpans(actual)
+            )
         }
 
         private func publishDocument(from textView: NSTextView, markdown serializedMarkdown: String? = nil) {
@@ -1533,57 +1392,26 @@ struct EditorTextView: NSViewRepresentable {
         private func registerUserEditUndo(for textView: NSTextView, affectedCharRange: NSRange,
                                           replacementString: String?) {
             let replacement = replacementString ?? ""
-            let replacementLength = (replacement as NSString).length
             let hasNewline = replacement.contains { $0 == "\n" || $0 == "\r" }
-            let isSingleInsert = affectedCharRange.length == 0 && replacementLength == 1 && !hasNewline
-            let isSingleDelete = replacementLength == 0 && affectedCharRange.length == 1
-            let mode: UndoCoalesceMode
-            if isSingleInsert {
-                mode = .typing
-            } else if isSingleDelete {
-                mode = .deleting
-            } else {
-                mode = .none
-            }
+            let decision = NeatelleCore.undoCoalesceDecision(
+                undoCoalesceState,
+                Int64(affectedCharRange.location),
+                Int64(affectedCharRange.length),
+                Int64((replacement as NSString).length),
+                hasNewline,
+                Date().timeIntervalSinceReferenceDate,
+                undoCoalesceWindow
+            )
+            undoCoalesceState = decision.state
 
-            let now = Date()
-            let withinWindow = now.timeIntervalSince(undoCoalesceTime) <= undoCoalesceWindow
-            let canCoalesce: Bool
-            switch mode {
-            case .typing:
-                canCoalesce = undoCoalesceMode == .typing
-                    && withinWindow
-                    && affectedCharRange.location == undoCoalescePoint
-            case .deleting:
-                canCoalesce = undoCoalesceMode == .deleting
-                    && withinWindow
-                    && (NSMaxRange(affectedCharRange) == undoCoalescePoint
-                        || affectedCharRange.location == undoCoalescePoint)
-            case .none:
-                canCoalesce = false
-            }
-
-            if !canCoalesce {
+            if decision.registerSnapshot {
                 let snapshot = lastSerializedMarkdown ?? textView.textStorage.map(MarkdownPresentationAdapter.serialize) ?? textView.string
                 registerUndoSnapshot(snapshot,
                                      selectedRange: textView.selectedRange(),
                                      noteId: currentNoteId,
-                                     actionName: mode == .deleting ? "Delete" : "Typing",
+                                     actionName: String(decision.actionName),
                                      for: textView)
             }
-
-            switch mode {
-            case .typing:
-                undoCoalescePoint = affectedCharRange.location + replacementLength
-                undoCoalesceMode = .typing
-            case .deleting:
-                undoCoalescePoint = affectedCharRange.location
-                undoCoalesceMode = .deleting
-            case .none:
-                undoCoalesceMode = .none
-                undoCoalescePoint = affectedCharRange.location + replacementLength
-            }
-            undoCoalesceTime = now
 
             if !pendingUserUndoRegistration {
                 textView.undoManager?.disableUndoRegistration()
@@ -1592,7 +1420,7 @@ struct EditorTextView: NSViewRepresentable {
         }
 
         private func prepareProgrammaticUndo(in textView: NSTextView, actionName: String) {
-            undoCoalesceMode = .none
+            undoCoalesceState = NeatelleCore.UndoCoalesceState()
             let snapshot = lastSerializedMarkdown ?? textView.textStorage.map(MarkdownPresentationAdapter.serialize) ?? textView.string
             registerUndoSnapshot(snapshot,
                                  selectedRange: textView.selectedRange(),
@@ -1618,7 +1446,7 @@ struct EditorTextView: NSViewRepresentable {
                     let currentRange = target.selectedRange()
                     self.registerUndoSnapshot(current, selectedRange: currentRange,
                                               noteId: noteId, actionName: actionName, for: target)
-                    self.undoCoalesceMode = .none
+                    self.undoCoalesceState = NeatelleCore.UndoCoalesceState()
                     self.applyingMarkdown = true
                     let scrollView = target.enclosingScrollView
                     let savedOrigin = scrollView?.contentView.bounds.origin

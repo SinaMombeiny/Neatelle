@@ -803,45 +803,24 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         guard attachment?.wrapLines == true else { return }
         let spaceWidth = (" " as NSString).size(withAttributes: [.font: font]).width
         guard spaceWidth > 0 else { return }
-        let text = storage.string as NSString
-        var cursor = 0
-        var styles: [Int: NSParagraphStyle] = [:]
-        while cursor < text.length {
-            let lineRange = text.lineRange(for: NSRange(location: cursor, length: 0))
-            let columns = Self.indentationColumns(of: text, in: lineRange)
-            if columns > 0 {
-                let style: NSParagraphStyle
-                if let cached = styles[columns] {
-                    style = cached
-                } else {
-                    let paragraph = NSMutableParagraphStyle()
-                    paragraph.lineSpacing = lineSpacing
-                    paragraph.headIndent = CGFloat(columns) * spaceWidth
-                    styles[columns] = paragraph
-                    style = paragraph
-                }
-                storage.addAttribute(.paragraphStyle, value: style, range: lineRange)
+        var styles: [Int32: NSParagraphStyle] = [:]
+        for line in NeatelleCore.lineIndentationColumns(std.string(storage.string), 4) where line.columns > 0 {
+            let style: NSParagraphStyle
+            if let cached = styles[line.columns] {
+                style = cached
+            } else {
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.lineSpacing = lineSpacing
+                paragraph.headIndent = CGFloat(line.columns) * spaceWidth
+                styles[line.columns] = paragraph
+                style = paragraph
             }
-            cursor = NSMaxRange(lineRange)
+            storage.addAttribute(
+                .paragraphStyle,
+                value: style,
+                range: NSRange(location: Int(line.start), length: Int(line.length))
+            )
         }
-    }
-
-    private static func indentationColumns(of text: NSString, in lineRange: NSRange, tabWidth: Int = 4) -> Int {
-        var columns = 0
-        var index = lineRange.location
-        let end = NSMaxRange(lineRange)
-        while index < end {
-            switch text.character(at: index) {
-            case 0x20:
-                columns += 1
-            case 0x09:
-                columns += tabWidth - (columns % tabWidth)
-            default:
-                return columns
-            }
-            index += 1
-        }
-        return columns
     }
 
     // MARK: - Actions

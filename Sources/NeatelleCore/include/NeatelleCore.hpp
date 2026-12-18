@@ -26,6 +26,65 @@ struct WordRange {
     std::int64_t length{};
 };
 
+struct LineRange {
+    std::int64_t start{};
+    std::int64_t length{};
+};
+
+/// A replacement of `length` UTF-16 units at `location` with `replacement`.
+struct TextEdit {
+    std::int64_t location{};
+    std::int64_t length{};
+    std::string replacement;
+};
+
+struct ListNewlineEdit {
+    bool handled{};
+    std::int64_t location{};
+    std::int64_t length{};
+    std::string replacement;
+};
+
+struct ListToggleResult {
+    /// Edits in application order (descending location) so ranges stay valid.
+    std::vector<TextEdit> edits;
+    std::int64_t cursor{};
+};
+
+struct LineIndentation {
+    std::int64_t start{};
+    std::int64_t length{};
+    std::int32_t columns{};
+};
+
+struct CodeBlockSpan {
+    std::int64_t start{};
+    std::int64_t length{};
+    std::string code;
+    std::string language;
+};
+
+enum class UndoCoalesceMode : std::int32_t {
+    none,
+    typing,
+    deleting,
+};
+
+struct UndoCoalesceState {
+    UndoCoalesceMode mode{UndoCoalesceMode::none};
+    std::int64_t point{};
+    double timestamp{-1e300};
+};
+
+struct UndoCoalesceDecision {
+    bool registerSnapshot{};
+    std::string actionName;
+    UndoCoalesceState state;
+};
+
+using LineIndentationVector = std::vector<LineIndentation>;
+using CodeBlockSpanVector = std::vector<CodeBlockSpan>;
+
 struct NoteSummaryItem {
     std::string id;
     std::string title;
@@ -106,11 +165,26 @@ void resetWritingPreferences();
 
 ParsedMarkdown parseMarkdownDoc(const std::string &markdown);
 std::string serializeMarkdownDoc(const std::string &plainText, const std::vector<Span> &spans);
+std::string serializeMarkdownDocWithCodeBlocks(const std::string &plainText, const std::vector<Span> &spans,
+                                               const std::vector<CodeBlockSpan> &codeBlocks);
 std::vector<Span> toggleSpanList(std::vector<Span> spans, std::int64_t location, std::int64_t length,
                                  const std::string &kind);
 WordRange wordRange(const std::string &plainText, std::int64_t cursor);
 std::string normalizedURL(const std::string &value);
 std::vector<Span> syntaxSpans(const std::string &code, const std::string &language);
+
+LineRange lineRange(const std::string &text, std::int64_t location, std::int64_t length);
+LineRange lineContentRange(const std::string &text, std::int64_t location, std::int64_t length);
+ListNewlineEdit listNewlineEdit(const std::string &lineText, std::int64_t cursorOffsetInLine);
+ListToggleResult toggleListEdits(const std::string &text, std::int64_t location, std::int64_t length,
+                                 bool numbered);
+SpanVector remapSpansAfterEdit(const std::vector<Span> &spans, std::int64_t location, std::int64_t length,
+                               std::int64_t replacementLength);
+bool linkSpansMatch(std::vector<Span> expected, const std::vector<Span> &actual);
+LineIndentationVector lineIndentationColumns(const std::string &text, std::int32_t tabWidth);
+UndoCoalesceDecision undoCoalesceDecision(const UndoCoalesceState &previous, std::int64_t location,
+                                          std::int64_t length, std::int64_t replacementLength,
+                                          bool replacementHasNewline, double now, double window = 1.0);
 
 DiagnosticsSnapshot diagnostics();
 
