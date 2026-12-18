@@ -551,14 +551,25 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
         applyCursor(for: event.locationInWindow)
     }
 
-    private func applyCursor(for windowPoint: NSPoint) {
+    func cursor(at windowPoint: NSPoint) -> NSCursor? {
         let localPoint = convert(windowPoint, from: nil)
-        if languageButton.frame.contains(localPoint) || copyButton.frame.contains(localPoint) {
-            NSCursor.pointingHand.set()
-        } else if headerView.frame.contains(localPoint)
-            || gutterView.convert(gutterView.bounds, to: self).contains(localPoint) {
-            NSCursor.arrow.set()
+        guard bounds.contains(localPoint) else { return nil }
+        if languageButton.convert(languageButton.bounds, to: self).contains(localPoint)
+            || copyButton.convert(copyButton.bounds, to: self).contains(localPoint) {
+            return .pointingHand
         }
+        if headerView.frame.contains(localPoint)
+            || gutterView.convert(gutterView.bounds, to: self).contains(localPoint) {
+            return .arrow
+        }
+        if codeScrollView.frame.contains(localPoint) {
+            return .iBeam
+        }
+        return .arrow
+    }
+
+    private func applyCursor(for windowPoint: NSPoint) {
+        cursor(at: windowPoint)?.set()
     }
 
     private func updateHeaderVisibility(animated: Bool) {
@@ -583,8 +594,11 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, NSPopoverDelegat
             addCursorRect(gutterRect, cursor: .arrow)
         }
         addCursorRect(headerView.frame, cursor: .arrow)
-        addCursorRect(languageButton.frame, cursor: .pointingHand)
-        addCursorRect(copyButton.frame, cursor: .pointingHand)
+        addCursorRect(languageButton.convert(languageButton.bounds, to: self), cursor: .pointingHand)
+        addCursorRect(copyButton.convert(copyButton.bounds, to: self), cursor: .pointingHand)
+        if !codeScrollView.frame.isEmpty {
+            addCursorRect(codeScrollView.frame, cursor: .iBeam)
+        }
     }
 
     func focusEditor() {
@@ -898,6 +912,15 @@ final class CodeLineNumberGutterView: NSView {
     var topInset: CGFloat = 6
 
     override var isFlipped: Bool { true }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .arrow)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        NSCursor.arrow.set()
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
