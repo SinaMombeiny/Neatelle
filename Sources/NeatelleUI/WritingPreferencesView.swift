@@ -12,6 +12,7 @@ struct WritingPreferences: Equatable {
     var textAlignment: String
     var appearance: String
     var edgeRevealNotes: Bool
+    var codeWordWrap: Bool
 
     static let defaults = WritingPreferences(
         fontFamily: "STIX Two Text",
@@ -21,7 +22,8 @@ struct WritingPreferences: Equatable {
         editorMaxWidth: 760,
         textAlignment: "left",
         appearance: "system",
-        edgeRevealNotes: true
+        edgeRevealNotes: true,
+        codeWordWrap: true
     )
 
     static func load() -> WritingPreferences {
@@ -33,7 +35,8 @@ struct WritingPreferences: Equatable {
             editorMaxWidth: NeatelleCore.editorMaxWidth(),
             textAlignment: String(NeatelleCore.textAlignmentString()),
             appearance: String(NeatelleCore.appearanceString()),
-            edgeRevealNotes: NeatelleCore.edgeRevealNotesEnabled()
+            edgeRevealNotes: NeatelleCore.edgeRevealNotesEnabled(),
+            codeWordWrap: NeatelleCore.codeWordWrapEnabled()
         )
     }
 
@@ -54,6 +57,7 @@ struct WritingPreferences: Equatable {
         NeatelleCore.setTextAlignment(std.string(textAlignment))
         NeatelleCore.setAppearance(std.string(appearance))
         NeatelleCore.setEdgeRevealNotes(edgeRevealNotes)
+        NeatelleCore.setCodeWordWrap(codeWordWrap)
     }
 }
 
@@ -170,6 +174,20 @@ struct WritingPreferencesView: View {
                         onReset: { preferences.edgeRevealNotes = WritingPreferences.defaults.edgeRevealNotes }
                     ) {
                         Toggle("", isOn: $preferences.edgeRevealNotes)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+
+                    SettingsDivider(colorScheme: colorScheme)
+
+                    SettingsRow(
+                        title: "Wrap Code Lines",
+                        subtitle: "Wrap long lines in code blocks to fit the editor width",
+                        isModified: preferences.codeWordWrap != WritingPreferences.defaults.codeWordWrap,
+                        onReset: { preferences.codeWordWrap = WritingPreferences.defaults.codeWordWrap }
+                    ) {
+                        Toggle("", isOn: $preferences.codeWordWrap)
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.small)
