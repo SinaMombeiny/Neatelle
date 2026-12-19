@@ -60,6 +60,17 @@ let package = Package(
             swiftSettings: [
                 .interoperabilityMode(.Cxx)
             ]
+        ),
+        .executableTarget(
+            name: "NeatelleCoreCppTests",
+            dependencies: ["NeatelleCore"],
+            path: "Tests/NeatelleCoreCppTests",
+            cxxSettings: [
+                .unsafeFlags(["-std=c++23"])
+            ],
+            linkerSettings: [
+                .linkedFramework("CoreFoundation", .when(platforms: [.macOS]))
+            ]
         )
     ],
     swiftLanguageModes: [.v6]

@@ -81,11 +81,18 @@ final class CodeBlockAttachment: NSTextAttachment, @unchecked Sendable {
     /// Releases the whole AppKit stack of an off-screen block; `code` keeps the
     /// content so the view can be rebuilt when it scrolls back in.
     @MainActor
-    func disposeActiveView() {
-        guard let activeView, !isEditing else { return }
+    func disposeActiveView(force: Bool = false) {
+        guard let activeView else { return }
+        if !force && isEditing { return }
+        if force && activeView.codeTextView.window?.firstResponder === activeView.codeTextView {
+            activeView.codeTextView.window?.makeFirstResponder(hostTextView)
+        }
         let width = max(260, activeView.bounds.width)
-        cachedHeight = activeView.fittingHeight(forWidth: width)
-        cachedHeightWidth = width
+        if !force {
+            cachedHeight = activeView.fittingHeight(forWidth: width)
+            cachedHeightWidth = width
+        }
+        activeView.prepareForRemoval()
         activeView.removeFromSuperview()
         self.activeView = nil
     }
@@ -118,16 +125,14 @@ final class CodeBlockAttachment: NSTextAttachment, @unchecked Sendable {
         let font = NSFont(name: "Menlo", size: 13.5) ?? NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
         let lineHeight = ceil(font.ascender - font.descender + font.leading + 3)
         let spaceWidth = (" " as NSString).size(withAttributes: [.font: font]).width
-        let lines = code.split(separator: "\n", omittingEmptySubsequences: false)
         let digitWidth = ("0" as NSString).size(withAttributes: [.font: font]).width
-        let gutter = max(38, ceil(digitWidth * CGFloat(String(lines.count).count)) + 20)
-        let available = max(40, width - gutter - 8 - 16 - 6)
-        let charactersPerLine = max(8, Int(available / max(1, spaceWidth)))
-        var visualLines = 0
-        for line in lines {
-            visualLines += max(1, (line.count + charactersPerLine - 1) / charactersPerLine)
-        }
-        return 36 + max(38, ceil(CGFloat(max(1, visualLines)) * lineHeight + 14))
+        return CGFloat(NeatelleCore.estimateCodeBlockHeight(
+            std.string(code),
+            Double(width),
+            Double(lineHeight),
+            Double(spaceWidth),
+            Double(digitWidth)
+        ))
     }
 
     func computedBounds(for textContainer: NSTextContainer?, proposedLineFragment: CGRect) -> CGRect {
@@ -219,9 +224,8 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
     private let warningPill = PassthroughView()
     private let warningLabel = WarningPillLabelView()
 
-    private static var vsCodeFont: NSFont {
-        NSFont(name: "Menlo", size: 13.5) ?? NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
-    }
+    private static let vsCodeFont: NSFont = NSFont(name: "Menlo", size: 13.5)
+        ?? NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
 
     init(attachment: CodeBlockAttachment) {
         self.attachment = attachment
@@ -240,7 +244,40 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         }
         pendingMeasurement?.cancel()
         fullRecolorTask?.cancel()
+        copyResetTask?.cancel()
         warningDismissTask?.cancel()
+    }
+
+    /// Explicitly releases observers, tasks, delegates, undo history, and text
+    /// backing storage before the container is detached from the editor.
+    func prepareForRemoval() {
+        if let scrollObserver {
+            NotificationCenter.default.removeObserver(scrollObserver)
+            self.scrollObserver = nil
+        }
+        pendingMeasurement?.cancel()
+        pendingMeasurement = nil
+        isMeasurementPending = false
+        fullRecolorTask?.cancel()
+        fullRecolorTask = nil
+        copyResetTask?.cancel()
+        copyResetTask = nil
+        warningDismissTask?.cancel()
+        warningDismissTask = nil
+        languagePopover?.close()
+        languagePopover = nil
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+            self.hoverTrackingArea = nil
+        }
+        isUpdatingText = true
+        codeTextView.delegate = nil
+        codeTextView.textStorage?.delegate = nil
+        codeTextView.undoManager?.removeAllActions()
+        codeTextView.textStorage?.setAttributedString(NSAttributedString())
+        gutterView.codeTextView = nil
+        codeScrollView.contentView.postsBoundsChangedNotifications = false
+        isUpdatingText = false
     }
 
     override var isFlipped: Bool { true }
@@ -254,19 +291,16 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         applyThemeColors()
     }
 
-    private func applyThemeColors() {
+    private func applyThemeColors(highlightSyntax: Bool = true) {
         let dark = isDarkAppearance
-        layer?.backgroundColor = dark
-            ? NSColor(calibratedRed: 0.055, green: 0.055, blue: 0.065, alpha: 1).cgColor
-            : NSColor(calibratedRed: 0.945, green: 0.948, blue: 0.960, alpha: 1).cgColor
-        codeTextView.textColor = dark
-            ? NSColor(calibratedWhite: 0.86, alpha: 1)
-            : NSColor(calibratedWhite: 0.14, alpha: 1)
-        codeTextView.insertionPointColor = dark
-            ? NSColor(calibratedWhite: 0.90, alpha: 1)
-            : NSColor(calibratedWhite: 0.14, alpha: 1)
-        updateHeaderControls()
-        applySyntaxHighlighting()
+        let chrome = NeatelleCore.codeBlockChromeColors(dark)
+        layer?.backgroundColor = NSColor(calibratedRed: chrome.background.r, green: chrome.background.g, blue: chrome.background.b, alpha: 1).cgColor
+        codeTextView.textColor = NSColor(calibratedRed: chrome.text.r, green: chrome.text.g, blue: chrome.text.b, alpha: 1)
+        codeTextView.insertionPointColor = NSColor(calibratedRed: chrome.insertionPoint.r, green: chrome.insertionPoint.g, blue: chrome.insertionPoint.b, alpha: 1)
+        if highlightSyntax {
+            updateHeaderControls()
+            applySyntaxHighlighting()
+        }
         cachedHeightDirty = true
         gutterView.needsDisplay = true
     }
@@ -277,7 +311,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         layer?.masksToBounds = true
         setupHeader()
         setupBody()
-        applyThemeColors()
+        applyThemeColors(highlightSyntax: false)
     }
 
     private func setupHeader() {
@@ -366,9 +400,6 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         }
         bodyContainer.addSubview(codeScrollView)
 
-        warningPill.wantsLayer = true
-        warningPill.layer?.cornerRadius = 13
-        warningPill.layer?.masksToBounds = true
         warningPill.isHidden = true
         addSubview(warningPill)
 
@@ -397,7 +428,8 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
     private func updateHeaderControls() {
         guard let attachment else { return }
         let dark = isDarkAppearance
-        let primaryColor = dark ? NSColor(calibratedWhite: 0.88, alpha: 1) : NSColor(calibratedWhite: 0.18, alpha: 1)
+        let chrome = NeatelleCore.codeBlockChromeColors(dark)
+        let primaryColor = NSColor(calibratedRed: chrome.headerPrimary.r, green: chrome.headerPrimary.g, blue: chrome.headerPrimary.b, alpha: 1)
 
         let langName = CodeLanguage.displayName(for: attachment.language)
         languageButton.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
@@ -418,8 +450,9 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
 
     private func setCopyButtonCopied(_ copied: Bool) {
         let dark = isDarkAppearance
-        let copiedGreen = dark ? NSColor(calibratedRed: 0.36, green: 0.82, blue: 0.56, alpha: 1) : NSColor(calibratedRed: 0.12, green: 0.58, blue: 0.32, alpha: 1)
-        let controlColor = dark ? NSColor(calibratedWhite: 0.62, alpha: 1) : NSColor(calibratedWhite: 0.38, alpha: 1)
+        let chrome = NeatelleCore.codeBlockChromeColors(dark)
+        let copiedGreen = NSColor(calibratedRed: chrome.copiedGreen.r, green: chrome.copiedGreen.g, blue: chrome.copiedGreen.b, alpha: 1)
+        let controlColor = NSColor(calibratedRed: chrome.control.r, green: chrome.control.g, blue: chrome.control.b, alpha: 1)
         let color = copied ? copiedGreen : controlColor
         copyButton.image = NSImage(systemSymbolName: copied ? "checkmark" : "doc.on.doc", accessibilityDescription: "Copy")?
             .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
@@ -715,7 +748,13 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         gutterView.needsDisplay = true
         attachment.coordinator?.codeBlockDidChange(attachment)
 
-        if isLargeBlock, let editedRange, editedRange.location != NSNotFound {
+        let highlightDecision = NeatelleCore.syntaxHighlightDecision(
+            Int64(cachedLineCount),
+            Int64(codeTextView.textStorage?.length ?? 0),
+            0,
+            editRisky
+        )
+        if highlightDecision.shouldDefer, let editedRange, editedRange.location != NSNotFound {
             // Update font/indent on the touched paragraphs immediately, but
             // defer the syntax scan for a large block until typing pauses.
             // A full restyle took ~170 ms; scanning on every keystroke still
@@ -727,10 +766,6 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         }
         notifyLayoutHeightChanged()
         revealSelectionInOuterEditor()
-    }
-
-    private var isLargeBlock: Bool {
-        cachedLineCount > 200 || (codeTextView.textStorage?.length ?? 0) > 12_000
     }
 
     func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange,
@@ -757,7 +792,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         // `<!--`, ...) also trigger a full recolour.
         let beforeContext = prefix + oldText + suffix
         let afterContext = prefix + replacement + suffix
-        pendingEditRisky = Self.editAffectsTokenState(beforeContext: beforeContext, afterContext: afterContext)
+        pendingEditRisky = NeatelleCore.editAffectsTokenState(std.string(beforeContext), std.string(afterContext))
         return true
     }
 
@@ -773,7 +808,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         let windowEnd = min(length, end + 3)
         if windowStart < windowEnd {
             let window = ns.substring(with: NSRange(location: windowStart, length: windowEnd - windowStart))
-            if Self.containsTokenDelimiter(window) {
+            if NeatelleCore.containsTokenDelimiter(std.string(window)) {
                 pendingEditRisky = true
             }
         }
@@ -838,22 +873,24 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         }
 
         fullRecolorTask?.cancel()
+        let decision = NeatelleCore.syntaxHighlightDecision(
+            Int64(cachedLineCount),
+            Int64(codeTextView.textStorage?.length ?? 0),
+            Int32(pendingColorRanges.count),
+            pendingFullRecolor
+        )
         fullRecolorTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(220))
+            try? await Task.sleep(for: .milliseconds(Int(decision.debounceMilliseconds)))
             guard !Task.isCancelled, let self else { return }
-            if self.pendingFullRecolor {
+            if decision.fullRecolor {
                 self.pendingFullRecolor = false
                 self.pendingColorRanges.removeAll()
                 self.applySyntaxColorsOnly()
             } else {
                 let ranges = self.pendingColorRanges
                 self.pendingColorRanges.removeAll()
-                if ranges.count > 2 {
-                    self.applySyntaxColorsOnly()
-                } else {
-                    for range in ranges {
-                        self.applySyntaxColors(in: range)
-                    }
+                for range in ranges {
+                    self.applySyntaxColors(in: range)
                 }
             }
         }
@@ -861,15 +898,16 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
 
     private func mergePendingColorRange(_ range: NSRange) {
         guard range.length > 0 else { return }
-        for index in pendingColorRanges.indices {
-            if NSIntersectionRange(pendingColorRanges[index], range).length > 0
-                || NSMaxRange(pendingColorRanges[index]) == range.location
-                || NSMaxRange(range) == pendingColorRanges[index].location {
-                pendingColorRanges[index] = NSUnionRange(pendingColorRanges[index], range)
-                return
-            }
+        var cppRanges = NeatelleCore.RangeSpanVector()
+        cppRanges.reserve(pendingColorRanges.count)
+        for existing in pendingColorRanges {
+            cppRanges.push_back(NeatelleCore.RangeSpan(start: Int64(existing.location), length: Int64(existing.length)))
         }
-        pendingColorRanges.append(range)
+        let merged = NeatelleCore.mergeRangeSpan(
+            cppRanges,
+            NeatelleCore.RangeSpan(start: Int64(range.location), length: Int64(range.length))
+        )
+        pendingColorRanges = merged.map { NSRange(location: Int($0.start), length: Int($0.length)) }
     }
 
     /// Wrapped-line hanging indent for a subrange of the storage, avoiding a
@@ -878,63 +916,29 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         guard attachment?.wrapLines == true else { return }
         let spaceWidth = (" " as NSString).size(withAttributes: [.font: font]).width
         guard spaceWidth > 0 else { return }
-        let ns = storage.string as NSString
-        let end = NSMaxRange(range)
-        var cursor = range.location
-        var styles: [Int: NSParagraphStyle] = [:]
-        while cursor < end {
-            let lineRange = ns.lineRange(for: NSRange(location: cursor, length: 0))
-            let lineEnd = NSMaxRange(lineRange)
-            var columns = 0
-            var index = lineRange.location
-            while index < lineEnd {
-                let ch = ns.character(at: index)
-                if ch == 32 {
-                    columns += 1
-                } else if ch == 9 {
-                    columns += 4 - (columns % 4)
-                } else {
-                    break
-                }
-                index += 1
+        var styles: [Int32: NSParagraphStyle] = [:]
+        for line in NeatelleCore.lineIndentationColumnsInRange(
+            std.string(storage.string),
+            Int64(range.location),
+            Int64(range.length),
+            4
+        ) {
+            let style: NSParagraphStyle
+            if let cached = styles[line.columns] {
+                style = cached
+            } else {
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.lineSpacing = lineSpacing
+                paragraph.headIndent = CGFloat(line.columns) * spaceWidth
+                styles[line.columns] = paragraph
+                style = paragraph
             }
-            if columns > 0 {
-                let style: NSParagraphStyle
-                if let cached = styles[columns] {
-                    style = cached
-                } else {
-                    let paragraph = NSMutableParagraphStyle()
-                    paragraph.lineSpacing = lineSpacing
-                    paragraph.headIndent = CGFloat(columns) * spaceWidth
-                    styles[columns] = paragraph
-                    style = paragraph
-                }
-                let target = NSIntersectionRange(lineRange, range)
-                if target.length > 0 {
-                    storage.addAttribute(.paragraphStyle, value: style, range: target)
-                }
-            }
-            if lineEnd <= cursor { break }
-            cursor = lineEnd
+            storage.addAttribute(
+                .paragraphStyle,
+                value: style,
+                range: NSRange(location: Int(line.start), length: Int(line.length))
+            )
         }
-    }
-
-    private static func containsTokenDelimiter(_ text: String) -> Bool {
-        containsQuoteDelimiter(text) || text.contains("\\") ||
-            text.contains("/*") || text.contains("*/") ||
-            text.contains("<!--") || text.contains("-->")
-    }
-
-    private static func containsQuoteDelimiter(_ text: String) -> Bool {
-        text.contains("\"") || text.contains("'") || text.contains("`")
-    }
-
-    /// Whether an edit can change a token that affects colours beyond the
-    /// edited paragraph: string delimiters/escapes and block comments. Both
-    /// the before and after context catch delimiters removed or completed
-    /// across the edit boundary and escape edits that move where a string closes.
-    private static func editAffectsTokenState(beforeContext: String, afterContext: String) -> Bool {
-        containsTokenDelimiter(beforeContext) || containsTokenDelimiter(afterContext)
     }
 
     private func applySyntaxColors(in range: NSRange) {
@@ -1071,19 +1075,18 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
 
     /// VS Code-style warning pill that slides up from the bottom edge.
     private func showLineLimitWarning() {
-        let limit = NumberFormatter.localizedString(from: NSNumber(value: NeatelleCore.codeBlockLineLimit()), number: .decimal)
-        let messageText = "You can't add more than \(limit) lines in a code block"
+        if !warningPill.wantsLayer {
+            warningPill.wantsLayer = true
+            warningPill.layer?.cornerRadius = 13
+            warningPill.layer?.masksToBounds = true
+        }
+        let messageText = String(NeatelleCore.codeBlockLineLimitWarningText())
         let dark = isDarkAppearance
-        let textColor = dark
-            ? NSColor(calibratedRed: 1.0, green: 0.44, blue: 0.44, alpha: 1)
-            : NSColor(calibratedRed: 0.74, green: 0.10, blue: 0.10, alpha: 1)
-        warningPill.layer?.backgroundColor = (dark
-            ? NSColor(calibratedRed: 0.17, green: 0.06, blue: 0.06, alpha: 1)
-            : NSColor(calibratedRed: 1.0, green: 0.93, blue: 0.93, alpha: 1)).cgColor
+        let chrome = NeatelleCore.codeBlockChromeColors(dark)
+        let textColor = NSColor(calibratedRed: chrome.warningText.r, green: chrome.warningText.g, blue: chrome.warningText.b, alpha: 1)
+        warningPill.layer?.backgroundColor = NSColor(calibratedRed: chrome.warningBackground.r, green: chrome.warningBackground.g, blue: chrome.warningBackground.b, alpha: 1).cgColor
         warningPill.layer?.borderWidth = 1
-        warningPill.layer?.borderColor = (dark
-            ? NSColor(calibratedRed: 0.50, green: 0.18, blue: 0.18, alpha: 1)
-            : NSColor(calibratedRed: 0.85, green: 0.52, blue: 0.52, alpha: 1)).cgColor
+        warningPill.layer?.borderColor = NSColor(calibratedRed: chrome.warningBorder.r, green: chrome.warningBorder.g, blue: chrome.warningBorder.b, alpha: 1).cgColor
 
         warningDismissTask?.cancel()
         warningPill.isHidden = false
@@ -1145,107 +1148,23 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         }
     }
 
+    private static var syntaxPaletteCache: [String: [String: NSColor]] = [:]
+
     private static func syntaxPalette(for language: String, dark: Bool) -> [String: NSColor] {
-        switch language {
-        case "typescript", "javascript":
-            return dark ? [
-                "keyword": NSColor(calibratedRed: 0.34, green: 0.61, blue: 0.84, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.31, green: 0.79, blue: 0.69, alpha: 1),
-                "string": NSColor(calibratedRed: 0.81, green: 0.57, blue: 0.47, alpha: 1),
-                "comment": NSColor(calibratedRed: 0.42, green: 0.60, blue: 0.33, alpha: 1),
-                "number": NSColor(calibratedRed: 0.71, green: 0.81, blue: 0.66, alpha: 1)
-            ] : [
-                "keyword": NSColor(calibratedRed: 0.00, green: 0.20, blue: 0.70, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.15, green: 0.50, blue: 0.60, alpha: 1),
-                "string": NSColor(calibratedRed: 0.64, green: 0.08, blue: 0.08, alpha: 1),
-                "comment": NSColor(calibratedRed: 0.00, green: 0.50, blue: 0.00, alpha: 1),
-                "number": NSColor(calibratedRed: 0.04, green: 0.52, blue: 0.34, alpha: 1)
-            ]
-        case "python":
-            return dark ? [
-                "keyword": NSColor(calibratedRed: 0.77, green: 0.53, blue: 0.75, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.86, green: 0.86, blue: 0.67, alpha: 1),
-                "string": NSColor(calibratedRed: 0.60, green: 0.76, blue: 0.47, alpha: 1),
-                "comment": NSColor(calibratedWhite: 0.50, alpha: 1),
-                "number": NSColor(calibratedRed: 0.82, green: 0.60, blue: 0.40, alpha: 1)
-            ] : [
-                "keyword": NSColor(calibratedRed: 0.69, green: 0.00, blue: 0.86, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.47, green: 0.37, blue: 0.15, alpha: 1),
-                "string": NSColor(calibratedRed: 0.00, green: 0.48, blue: 0.24, alpha: 1),
-                "comment": NSColor(calibratedWhite: 0.44, alpha: 1),
-                "number": NSColor(calibratedRed: 0.70, green: 0.35, blue: 0.00, alpha: 1)
-            ]
-        case "swift", "objc":
-            return dark ? [
-                "keyword": NSColor(calibratedRed: 0.99, green: 0.37, blue: 0.64, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.36, green: 0.85, blue: 1.00, alpha: 1),
-                "string": NSColor(calibratedRed: 0.99, green: 0.42, blue: 0.36, alpha: 1),
-                "comment": NSColor(calibratedRed: 0.42, green: 0.47, blue: 0.53, alpha: 1),
-                "number": NSColor(calibratedRed: 0.82, green: 0.75, blue: 0.41, alpha: 1)
-            ] : [
-                "keyword": NSColor(calibratedRed: 0.61, green: 0.14, blue: 0.58, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.06, green: 0.41, blue: 0.63, alpha: 1),
-                "string": NSColor(calibratedRed: 0.77, green: 0.10, blue: 0.09, alpha: 1),
-                "comment": NSColor(calibratedRed: 0.36, green: 0.42, blue: 0.47, alpha: 1),
-                "number": NSColor(calibratedRed: 0.11, green: 0.00, blue: 0.81, alpha: 1)
-            ]
-        case "html", "css":
-            return dark ? [
-                "keyword": NSColor(calibratedRed: 0.34, green: 0.61, blue: 0.84, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.61, green: 0.86, blue: 1.00, alpha: 1),
-                "string": NSColor(calibratedRed: 0.81, green: 0.57, blue: 0.47, alpha: 1),
-                "comment": NSColor(calibratedRed: 0.42, green: 0.60, blue: 0.33, alpha: 1),
-                "number": NSColor(calibratedRed: 0.71, green: 0.81, blue: 0.66, alpha: 1)
-            ] : [
-                "keyword": NSColor(calibratedRed: 0.50, green: 0.00, blue: 0.00, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.90, green: 0.00, blue: 0.00, alpha: 1),
-                "string": NSColor(calibratedRed: 0.00, green: 0.00, blue: 0.85, alpha: 1),
-                "comment": NSColor(calibratedRed: 0.00, green: 0.50, blue: 0.00, alpha: 1),
-                "number": NSColor(calibratedRed: 0.04, green: 0.52, blue: 0.34, alpha: 1)
-            ]
-        case "rust", "go":
-            return dark ? [
-                "keyword": NSColor(calibratedRed: 0.94, green: 0.52, blue: 0.38, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.38, green: 0.82, blue: 0.78, alpha: 1),
-                "string": NSColor(calibratedRed: 0.64, green: 0.82, blue: 0.52, alpha: 1),
-                "comment": NSColor(calibratedWhite: 0.50, alpha: 1),
-                "number": NSColor(calibratedRed: 0.82, green: 0.68, blue: 0.96, alpha: 1)
-            ] : [
-                "keyword": NSColor(calibratedRed: 0.74, green: 0.24, blue: 0.12, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.05, green: 0.46, blue: 0.48, alpha: 1),
-                "string": NSColor(calibratedRed: 0.16, green: 0.52, blue: 0.18, alpha: 1),
-                "comment": NSColor(calibratedWhite: 0.45, alpha: 1),
-                "number": NSColor(calibratedRed: 0.48, green: 0.20, blue: 0.76, alpha: 1)
-            ]
-        case "json", "yaml", "toml", "sql":
-            return dark ? [
-                "keyword": NSColor(calibratedRed: 0.34, green: 0.64, blue: 0.98, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.56, green: 0.84, blue: 0.98, alpha: 1),
-                "string": NSColor(calibratedRed: 0.84, green: 0.62, blue: 0.46, alpha: 1),
-                "comment": NSColor(calibratedWhite: 0.50, alpha: 1),
-                "number": NSColor(calibratedRed: 0.71, green: 0.84, blue: 0.60, alpha: 1)
-            ] : [
-                "keyword": NSColor(calibratedRed: 0.02, green: 0.32, blue: 0.78, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.02, green: 0.32, blue: 0.65, alpha: 1),
-                "string": NSColor(calibratedRed: 0.64, green: 0.10, blue: 0.10, alpha: 1),
-                "comment": NSColor(calibratedWhite: 0.45, alpha: 1),
-                "number": NSColor(calibratedRed: 0.04, green: 0.52, blue: 0.34, alpha: 1)
-            ]
-        default:
-            return dark ? [
-                "keyword": NSColor(calibratedRed: 0.78, green: 0.58, blue: 1.0, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.50, green: 0.76, blue: 1.0, alpha: 1),
-                "string": NSColor(calibratedRed: 0.88, green: 0.68, blue: 0.48, alpha: 1),
-                "comment": NSColor(calibratedWhite: 0.48, alpha: 1),
-                "number": NSColor(calibratedRed: 0.72, green: 0.82, blue: 0.56, alpha: 1)
-            ] : [
-                "keyword": NSColor(calibratedRed: 0.56, green: 0.22, blue: 0.78, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.08, green: 0.42, blue: 0.82, alpha: 1),
-                "string": NSColor(calibratedRed: 0.72, green: 0.34, blue: 0.12, alpha: 1),
-                "comment": NSColor(calibratedWhite: 0.46, alpha: 1),
-                "number": NSColor(calibratedRed: 0.14, green: 0.52, blue: 0.26, alpha: 1)
-            ]
+        let key = "\(dark ? "d" : "l"):\(language)"
+        if let cached = syntaxPaletteCache[key] {
+            return cached
         }
+        let p = NeatelleCore.syntaxPalette(std.string(language), dark)
+        let palette: [String: NSColor] = [
+            "keyword": NSColor(calibratedRed: p.keyword.r, green: p.keyword.g, blue: p.keyword.b, alpha: 1),
+            "builtin": NSColor(calibratedRed: p.builtin.r, green: p.builtin.g, blue: p.builtin.b, alpha: 1),
+            "string": NSColor(calibratedRed: p.string.r, green: p.string.g, blue: p.string.b, alpha: 1),
+            "comment": NSColor(calibratedRed: p.comment.r, green: p.comment.g, blue: p.comment.b, alpha: 1),
+            "number": NSColor(calibratedRed: p.number.r, green: p.number.g, blue: p.number.b, alpha: 1)
+        ]
+        syntaxPaletteCache[key] = palette
+        return palette
     }
 
     private func applySyntaxHighlighting() {
@@ -1431,12 +1350,6 @@ final class CodeBlockTextView: NSTextView {
         String(NeatelleCore.strippingWrapOpportunities(std.string(string)))
     }
 
-    private static let wrapOpportunity: unichar = 0x200B
-
-    private func isWrapOpportunity(at index: Int) -> Bool {
-        index >= 0 && index < (string as NSString).length && (string as NSString).character(at: index) == Self.wrapOpportunity
-    }
-
     override func insertText(_ string: Any, replacementRange: NSRange) {
         let replacement: String
         switch string {
@@ -1477,30 +1390,30 @@ final class CodeBlockTextView: NSTextView {
 
     override func deleteBackward(_ sender: Any?) {
         let selection = selectedRange()
-        if selection.length == 0, selection.location > 0, isWrapOpportunity(at: selection.location - 1) {
-            var start = selection.location - 1
-            while start > 0 && isWrapOpportunity(at: start - 1) { start -= 1 }
-            if start > 0 { start -= 1 }
-            setSelectedRange(NSRange(location: start, length: selection.location - start))
+        if selection.length == 0 {
+            let range = NeatelleCore.backspaceWrapRange(std.string(string), Int64(selection.location))
+            if range.length > 0 {
+                setSelectedRange(NSRange(location: Int(range.start), length: Int(range.length)))
+            }
         }
         super.deleteBackward(sender)
     }
 
     override func deleteForward(_ sender: Any?) {
         let selection = selectedRange()
-        if selection.length == 0, isWrapOpportunity(at: selection.location) {
-            var end = selection.location
-            let length = (string as NSString).length
-            while end < length && isWrapOpportunity(at: end) { end += 1 }
-            if end < length { end += 1 }
-            setSelectedRange(NSRange(location: selection.location, length: end - selection.location))
+        if selection.length == 0 {
+            let range = NeatelleCore.deleteForwardWrapRange(std.string(string), Int64(selection.location))
+            if range.length > 0 {
+                setSelectedRange(NSRange(location: Int(range.start), length: Int(range.length)))
+            }
         }
         super.deleteForward(sender)
     }
 
     override func moveLeft(_ sender: Any?) {
         let selection = selectedRange()
-        if selection.length == 0, isWrapOpportunity(at: selection.location - 1) {
+        if selection.length == 0, selection.location > 0,
+           NeatelleCore.isWrapOpportunityAt(std.string(string), Int64(selection.location - 1)) {
             setSelectedRange(NSRange(location: selection.location - 1, length: 0))
             return
         }
@@ -1509,7 +1422,8 @@ final class CodeBlockTextView: NSTextView {
 
     override func moveRight(_ sender: Any?) {
         let selection = selectedRange()
-        if selection.length == 0, isWrapOpportunity(at: selection.location) {
+        if selection.length == 0,
+           NeatelleCore.isWrapOpportunityAt(std.string(string), Int64(selection.location)) {
             setSelectedRange(NSRange(location: selection.location + 1, length: 0))
             return
         }
@@ -1583,15 +1497,22 @@ final class CodeBlockTextView: NSTextView {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if modifiers.contains(.command), !modifiers.contains(.option), !modifiers.contains(.control),
-           event.charactersIgnoringModifiers?.lowercased() == "z",
-           let manager = undoManager {
-            if modifiers.contains(.shift) {
+        if let key = event.charactersIgnoringModifiers, let manager = undoManager {
+            let action = NeatelleCore.undoRedoShortcutAction(
+                std.string(key),
+                modifiers.contains(.command),
+                modifiers.contains(.shift),
+                modifiers.contains(.option),
+                false
+            )
+            if action == .redo {
                 if manager.canRedo { manager.redo() }
-            } else if manager.canUndo {
-                manager.undo()
+                return true
             }
-            return true
+            if action == .undo {
+                if manager.canUndo { manager.undo() }
+                return true
+            }
         }
         return super.performKeyEquivalent(with: event)
     }
@@ -1743,13 +1664,8 @@ private final class LanguagePickerViewController: NSViewController, NSSearchFiel
     }
 
     func controlTextDidChange(_ obj: Notification) {
-        let trimmed = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if trimmed.isEmpty {
-            filteredLanguages = CodeLanguage.all
-        } else {
-            filteredLanguages = CodeLanguage.all.filter {
-                $0.name.lowercased().contains(trimmed) || $0.id.lowercased().contains(trimmed)
-            }
+        filteredLanguages = NeatelleCore.filterCodeLanguages(std.string(searchField.stringValue)).map {
+            CodeLanguage(id: String($0.id), name: String($0.name))
         }
         tableView.reloadData()
     }

@@ -507,7 +507,7 @@ struct NotesPanel: View {
     }
 
     private func deletedNoteRow(_ note: DeletedNoteSummary) -> some View {
-        let daysLeft = remainingDays(from: note.deletedAt)
+        let daysLeft = Int(NeatelleCore.trashDaysRemaining(note.deletedAt, Int64(Date().timeIntervalSince1970)))
         let isExpiringSoon = daysLeft <= 3
         let isSelected = selectedDeletedNoteId == note.id
         let isHovered = hoveredDeletedNoteId == note.id && !isSelected
@@ -556,14 +556,6 @@ struct NotesPanel: View {
         renameFocused = false
         guard !trimmed.isEmpty else { return }
         onRename(identifier, trimmed)
-    }
-
-    private func remainingDays(from deletedTimestamp: Int64) -> Int {
-        guard deletedTimestamp > 0 else { return 30 }
-        let elapsed = max(0, Int64(Date().timeIntervalSince1970) - deletedTimestamp)
-        let totalSeconds: Int64 = 30 * 24 * 60 * 60
-        let remaining = max(0, totalSeconds - elapsed)
-        return min(30, max(1, Int(ceil(Double(remaining) / 86400.0))))
     }
 }
 

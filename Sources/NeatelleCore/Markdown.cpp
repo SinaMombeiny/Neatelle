@@ -5,8 +5,11 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <mutex>
 #include <ranges>
 #include <span>
 #include <string>
@@ -1151,6 +1154,68 @@ std::string strippingWrapOpportunities(const std::string &text) {
     return result;
 }
 
+bool isWrapOpportunityAt(const std::string &text, std::int64_t utf16Offset) {
+    if (utf16Offset < 0) return false;
+    const std::string_view view = text;
+    if (utf16Offset >= utf16Length(view)) return false;
+    return view.substr(byteOffset(view, utf16Offset)).starts_with(kWrapOpportunity);
+}
+
+LineRange backspaceWrapRange(const std::string &text, std::int64_t cursor) {
+    const std::string_view view = text;
+    const auto safeCursor = std::clamp<std::int64_t>(cursor, 0, utf16Length(view));
+    const auto cursorByte = byteOffset(view, safeCursor);
+    std::size_t start = cursorByte;
+    while (start >= kWrapOpportunity.size() &&
+           view.substr(start - kWrapOpportunity.size(), kWrapOpportunity.size()) == kWrapOpportunity) {
+        start -= kWrapOpportunity.size();
+    }
+    if (start == cursorByte) return {safeCursor, 0};
+    if (start > 0) {
+        --start;
+        while (start > 0 && (static_cast<unsigned char>(view[start]) & 0xc0) == 0x80) --start;
+    }
+    const auto units = utf16Length(view.substr(start, cursorByte - start));
+    return {safeCursor - units, units};
+}
+
+LineRange deleteForwardWrapRange(const std::string &text, std::int64_t cursor) {
+    const std::string_view view = text;
+    const auto safeCursor = std::clamp<std::int64_t>(cursor, 0, utf16Length(view));
+    const auto cursorByte = byteOffset(view, safeCursor);
+    std::size_t end = cursorByte;
+    while (view.substr(end).starts_with(kWrapOpportunity)) end += kWrapOpportunity.size();
+    if (end == cursorByte) return {safeCursor, 0};
+    if (end < view.size()) {
+        ++end;
+        while (end < view.size() && (static_cast<unsigned char>(view[end]) & 0xc0) == 0x80) ++end;
+    }
+    return {safeCursor, utf16Length(view.substr(cursorByte, end - cursorByte))};
+}
+
+bool containsQuoteDelimiter(const std::string &text) {
+    return text.find_first_of("\"'`") != std::string::npos;
+}
+
+bool containsTokenDelimiter(const std::string &text) {
+    return containsQuoteDelimiter(text) || text.find('\\') != std::string::npos ||
+           text.find("/*") != std::string::npos || text.find("*/") != std::string::npos ||
+           text.find("<!--") != std::string::npos || text.find("-->") != std::string::npos;
+}
+
+bool editAffectsTokenState(const std::string &beforeContext, const std::string &afterContext) {
+    return containsTokenDelimiter(beforeContext) || containsTokenDelimiter(afterContext);
+}
+
+HighlightDecision syntaxHighlightDecision(std::int64_t lineCountValue, std::int64_t textLength,
+                                          std::int32_t pendingRangeCount, bool tokenStateDirty) {
+    HighlightDecision decision;
+    decision.shouldDefer = lineCountValue > 200 || textLength > 12'000;
+    decision.fullRecolor = tokenStateDirty || pendingRangeCount > 2;
+    decision.debounceMilliseconds = 220;
+    return decision;
+}
+
 std::int64_t codeBlockLineLimit() {
     return 10'000;
 }
@@ -1526,6 +1591,539 @@ UndoCoalesceDecision undoCoalesceDecision(const UndoCoalesceState &previous, std
     decision.state.mode = mode;
     decision.state.timestamp = now;
     return decision;
+}
+
+namespace {
+
+constexpr RgbColor rgb(double r, double g, double b) {
+    return {r, g, b};
+}
+
+constexpr RgbColor gray(double w) {
+    return {w, w, w};
+}
+
+std::string lowercaseAscii(std::string_view value) {
+    std::string out;
+    out.reserve(value.size());
+    for (unsigned char ch : value) {
+        out.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    return out;
+}
+
+} // namespace
+
+SyntaxPalette syntaxPalette(const std::string &language, bool dark) {
+    if (language == "typescript" || language == "javascript") {
+        return dark
+            ? SyntaxPalette{rgb(0.34, 0.61, 0.84), rgb(0.31, 0.79, 0.69), rgb(0.81, 0.57, 0.47),
+                            rgb(0.42, 0.60, 0.33), rgb(0.71, 0.81, 0.66)}
+            : SyntaxPalette{rgb(0.00, 0.20, 0.70), rgb(0.15, 0.50, 0.60), rgb(0.64, 0.08, 0.08),
+                            rgb(0.00, 0.50, 0.00), rgb(0.04, 0.52, 0.34)};
+    }
+    if (language == "python") {
+        return dark
+            ? SyntaxPalette{rgb(0.77, 0.53, 0.75), rgb(0.86, 0.86, 0.67), rgb(0.60, 0.76, 0.47),
+                            gray(0.50), rgb(0.82, 0.60, 0.40)}
+            : SyntaxPalette{rgb(0.69, 0.00, 0.86), rgb(0.47, 0.37, 0.15), rgb(0.00, 0.48, 0.24),
+                            gray(0.44), rgb(0.70, 0.35, 0.00)};
+    }
+    if (language == "swift" || language == "objc") {
+        return dark
+            ? SyntaxPalette{rgb(0.99, 0.37, 0.64), rgb(0.36, 0.85, 1.00), rgb(0.99, 0.42, 0.36),
+                            rgb(0.42, 0.47, 0.53), rgb(0.82, 0.75, 0.41)}
+            : SyntaxPalette{rgb(0.61, 0.14, 0.58), rgb(0.06, 0.41, 0.63), rgb(0.77, 0.10, 0.09),
+                            rgb(0.36, 0.42, 0.47), rgb(0.11, 0.00, 0.81)};
+    }
+    if (language == "html" || language == "css") {
+        return dark
+            ? SyntaxPalette{rgb(0.34, 0.61, 0.84), rgb(0.61, 0.86, 1.00), rgb(0.81, 0.57, 0.47),
+                            rgb(0.42, 0.60, 0.33), rgb(0.71, 0.81, 0.66)}
+            : SyntaxPalette{rgb(0.50, 0.00, 0.00), rgb(0.90, 0.00, 0.00), rgb(0.00, 0.00, 0.85),
+                            rgb(0.00, 0.50, 0.00), rgb(0.04, 0.52, 0.34)};
+    }
+    if (language == "rust" || language == "go") {
+        return dark
+            ? SyntaxPalette{rgb(0.94, 0.52, 0.38), rgb(0.38, 0.82, 0.78), rgb(0.64, 0.82, 0.52),
+                            gray(0.50), rgb(0.82, 0.68, 0.96)}
+            : SyntaxPalette{rgb(0.74, 0.24, 0.12), rgb(0.05, 0.46, 0.48), rgb(0.16, 0.52, 0.18),
+                            gray(0.45), rgb(0.48, 0.20, 0.76)};
+    }
+    if (language == "json" || language == "yaml" || language == "toml" || language == "sql") {
+        return dark
+            ? SyntaxPalette{rgb(0.34, 0.64, 0.98), rgb(0.56, 0.84, 0.98), rgb(0.84, 0.62, 0.46),
+                            gray(0.50), rgb(0.71, 0.84, 0.60)}
+            : SyntaxPalette{rgb(0.02, 0.32, 0.78), rgb(0.02, 0.32, 0.65), rgb(0.64, 0.10, 0.10),
+                            gray(0.45), rgb(0.04, 0.52, 0.34)};
+    }
+    return dark
+        ? SyntaxPalette{rgb(0.78, 0.58, 1.00), rgb(0.50, 0.76, 1.00), rgb(0.88, 0.68, 0.48),
+                        gray(0.48), rgb(0.72, 0.82, 0.56)}
+        : SyntaxPalette{rgb(0.56, 0.22, 0.78), rgb(0.08, 0.42, 0.82), rgb(0.72, 0.34, 0.12),
+                        gray(0.46), rgb(0.14, 0.52, 0.26)};
+}
+
+ShortcutAction formattingShortcutAction(const std::string &key, bool primary, bool shift, bool option,
+                                        bool control) {
+    if (!primary || option || control) {
+        return ShortcutAction::none;
+    }
+    const std::string k = lowercaseAscii(key);
+    if (k.size() != 1) {
+        return ShortcutAction::none;
+    }
+    switch (k[0]) {
+    case 'b': return shift ? ShortcutAction::none : ShortcutAction::toggleBold;
+    case 'i': return shift ? ShortcutAction::none : ShortcutAction::toggleItalic;
+    case 'u': return shift ? ShortcutAction::none : ShortcutAction::toggleUnderline;
+    case 'x': return shift ? ShortcutAction::toggleStrike : ShortcutAction::none;
+    case 'e': return shift ? ShortcutAction::none : ShortcutAction::toggleInlineCode;
+    case 'k': return shift ? ShortcutAction::none : ShortcutAction::requestLink;
+    case '1': return shift ? ShortcutAction::none : ShortcutAction::heading1;
+    case '2': return shift ? ShortcutAction::none : ShortcutAction::heading2;
+    case '3': return shift ? ShortcutAction::none : ShortcutAction::heading3;
+    case '0': return shift ? ShortcutAction::none : ShortcutAction::heading0;
+    case 'l': return shift ? ShortcutAction::toggleBulletList : ShortcutAction::none;
+    case 'o': return shift ? ShortcutAction::toggleNumberedList : ShortcutAction::none;
+    case 'p': return shift ? ShortcutAction::none : ShortcutAction::toggleNotes;
+    default:  return ShortcutAction::none;
+    }
+}
+
+ShortcutAction undoRedoShortcutAction(const std::string &key, bool primary, bool shift, bool option,
+                                      bool control) {
+    if ((!control && !primary) || option) {
+        return ShortcutAction::none;
+    }
+    const std::string k = lowercaseAscii(key);
+    if (k == "z") {
+        return shift ? ShortcutAction::redo : ShortcutAction::undo;
+    }
+    if (k == "y" && !shift) {
+        return ShortcutAction::redo;
+    }
+    return ShortcutAction::none;
+}
+
+CodeBlockChromeColors codeBlockChromeColors(bool dark) {
+    auto rgb = [](double r, double g, double b) { return RgbColor{r, g, b}; };
+    auto gray = [](double w) { return RgbColor{w, w, w}; };
+    if (dark) {
+        return CodeBlockChromeColors{
+            rgb(0.055, 0.055, 0.065),
+            gray(0.86),
+            gray(0.90),
+            gray(0.88),
+            gray(0.62),
+            rgb(0.36, 0.82, 0.56),
+            gray(0.34),
+            rgb(1.0, 0.44, 0.44),
+            rgb(0.17, 0.06, 0.06),
+            rgb(0.50, 0.18, 0.18),
+        };
+    }
+    return CodeBlockChromeColors{
+        rgb(0.945, 0.948, 0.960),
+        gray(0.14),
+        gray(0.14),
+        gray(0.18),
+        gray(0.38),
+        rgb(0.12, 0.58, 0.32),
+        gray(0.45),
+        rgb(0.74, 0.10, 0.10),
+        rgb(1.0, 0.93, 0.93),
+        rgb(0.85, 0.52, 0.52),
+    };
+}
+
+WritingPreferencesDefaults defaultWritingPreferences() {
+    return WritingPreferencesDefaults{
+        "STIX Two Text",
+        24.0,
+        6.0,
+        3.0,
+        760.0,
+        "left",
+        "system",
+        true,
+        true,
+    };
+}
+
+std::string formatBytes(std::int64_t bytes) {
+    if (bytes < 0) bytes = 0;
+    char buf[64];
+    if (bytes < 1024) {
+        std::snprintf(buf, sizeof(buf), "%lld B", static_cast<long long>(bytes));
+    } else if (bytes < 1024 * 1024) {
+        std::snprintf(buf, sizeof(buf), "%.1f KB", static_cast<double>(bytes) / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.2f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    }
+    return std::string(buf);
+}
+
+LineIndentationVector lineIndentationColumnsInRange(const std::string &text, std::int64_t startUtf16,
+                                                    std::int64_t lengthUtf16, std::int32_t tabWidth) {
+    LineIndentationVector result;
+    if (lengthUtf16 <= 0) return result;
+    const std::int64_t endUtf16 = startUtf16 + lengthUtf16;
+    for (const auto &line : lineIndentationColumns(text, tabWidth)) {
+        if (line.columns <= 0) continue;
+        const std::int64_t lineStart = line.start;
+        const std::int64_t lineEnd = line.start + line.length;
+        const std::int64_t interStart = std::max(lineStart, startUtf16);
+        const std::int64_t interEnd = std::min(lineEnd, endUtf16);
+        if (interEnd > interStart) {
+            result.push_back(LineIndentation{interStart, interEnd - interStart, line.columns});
+        }
+    }
+    return result;
+}
+
+double estimateCodeBlockHeight(const std::string &code, double width, double fontLineHeight,
+                               double spaceWidth, double digitWidth) {
+    std::vector<std::size_t> lineLengths;
+    std::size_t currentLen = 0;
+    for (char ch : code) {
+        if (ch == '\n') {
+            lineLengths.push_back(currentLen);
+            currentLen = 0;
+        } else {
+            ++currentLen;
+        }
+    }
+    lineLengths.push_back(currentLen);
+    const std::size_t count = std::max<std::size_t>(1, lineLengths.size());
+    const std::size_t digits = std::to_string(count).size();
+    const double gutter = std::max(38.0, std::ceil(digitWidth * static_cast<double>(digits)) + 20.0);
+    const double available = std::max(40.0, width - gutter - 8.0 - 16.0 - 6.0);
+    const std::size_t charsPerLine = std::max<std::size_t>(
+        8, static_cast<std::size_t>(available / std::max(1.0, spaceWidth)));
+    std::size_t visualLines = 0;
+    for (const std::size_t len : lineLengths) {
+        visualLines += std::max<std::size_t>(1, (len + charsPerLine - 1) / charsPerLine);
+    }
+    return 36.0 + std::max(38.0, std::ceil(static_cast<double>(std::max<std::size_t>(1, visualLines)) * fontLineHeight + 14.0));
+}
+
+RangeSpanVector mergeRangeSpan(RangeSpanVector ranges, RangeSpan incoming) {
+    if (incoming.length <= 0) return ranges;
+    const std::int64_t incEnd = incoming.start + incoming.length;
+    for (auto &existing : ranges) {
+        const std::int64_t exEnd = existing.start + existing.length;
+        if (incoming.start <= exEnd && incEnd >= existing.start) {
+            const std::int64_t newStart = std::min(existing.start, incoming.start);
+            const std::int64_t newEnd = std::max(exEnd, incEnd);
+            existing.start = newStart;
+            existing.length = newEnd - newStart;
+            return ranges;
+        }
+    }
+    ranges.push_back(incoming);
+    return ranges;
+}
+
+BandSpanVector subtractVerticalBands(const BandSpanVector &excluded, double minY, double maxY) {
+    if (maxY <= minY) return {};
+    BandSpanVector clipped;
+    clipped.reserve(excluded.size());
+    for (const auto &ex : excluded) {
+        const double start = std::max(ex.minY, minY);
+        const double end = std::min(ex.maxY, maxY);
+        if (end - start > 0.5) {
+            clipped.push_back(BandSpan{start, end});
+        }
+    }
+    if (clipped.empty()) {
+        return {BandSpan{minY, maxY}};
+    }
+    std::ranges::sort(clipped, [](const BandSpan &a, const BandSpan &b) {
+        return a.minY < b.minY;
+    });
+    BandSpanVector bands;
+    double cursorY = minY;
+    for (const auto &ex : clipped) {
+        if (ex.minY > cursorY) {
+            bands.push_back(BandSpan{cursorY, ex.minY});
+        }
+        cursorY = std::max(cursorY, ex.maxY);
+    }
+    if (cursorY < maxY) {
+        bands.push_back(BandSpan{cursorY, maxY});
+    }
+    return bands;
+}
+
+SpanVector normalizePastedSpans(const RawPastedSpanVector &rawSpans) {
+    SpanVector out;
+    out.reserve(rawSpans.size());
+    for (const auto &raw : rawSpans) {
+        if (raw.length <= 0) continue;
+        bool hasLink = false;
+        if (!raw.link.empty()) {
+            const std::string normalized = normalizedURL(raw.link);
+            if (!normalized.empty()) {
+                out.push_back(Span{raw.start, raw.length, "link", normalized});
+                hasLink = true;
+            }
+        }
+        if (raw.isBold) {
+            out.push_back(Span{raw.start, raw.length, "bold", ""});
+        }
+        if (raw.isItalic) {
+            out.push_back(Span{raw.start, raw.length, "italic", ""});
+        }
+        if (!hasLink && raw.isUnderline) {
+            out.push_back(Span{raw.start, raw.length, "underline", ""});
+        }
+        if (raw.isStrike) {
+            out.push_back(Span{raw.start, raw.length, "strike", ""});
+        }
+    }
+    return out;
+}
+
+namespace {
+
+struct TextUndoDiff {
+    std::size_t prefixBytes{};
+    std::string beforeMiddle;
+    std::string afterMiddle;
+    std::int64_t beforeSelStart{};
+    std::int64_t beforeSelLength{};
+    std::int64_t afterSelStart{};
+    std::int64_t afterSelLength{};
+    std::string actionName;
+
+    std::size_t memoryBytes() const {
+        return beforeMiddle.size() + afterMiddle.size() + actionName.size() + sizeof(TextUndoDiff);
+    }
+};
+
+constexpr std::size_t kMaxUndoEntries = 50;
+constexpr std::size_t kMaxUndoTotalBytes = 2 * 1024 * 1024;
+
+std::mutex undoMutex;
+std::string undoNoteId;
+std::vector<TextUndoDiff> undoStack;
+std::vector<TextUndoDiff> redoStack;
+
+void ensureUndoNoteLocked(const std::string &noteId) {
+    if (undoNoteId != noteId) {
+        undoNoteId = noteId;
+        undoStack.clear();
+        redoStack.clear();
+    }
+}
+
+void trimUndoStackLocked() {
+    while (undoStack.size() > kMaxUndoEntries) {
+        undoStack.erase(undoStack.begin());
+    }
+    std::size_t totalBytes = 0;
+    for (const auto &entry : undoStack) {
+        totalBytes += entry.memoryBytes();
+    }
+    while (totalBytes > kMaxUndoTotalBytes && undoStack.size() > 1) {
+        totalBytes -= undoStack.front().memoryBytes();
+        undoStack.erase(undoStack.begin());
+    }
+}
+
+TextUndoDiff makeDiff(const std::string &beforeText, const std::string &afterText,
+                      std::int64_t beforeSelStart, std::int64_t beforeSelLength,
+                      std::int64_t afterSelStart, std::int64_t afterSelLength,
+                      const std::string &actionName) {
+    std::size_t prefix = 0;
+    const std::size_t minLen = std::min(beforeText.size(), afterText.size());
+    while (prefix < minLen && beforeText[prefix] == afterText[prefix]) {
+        ++prefix;
+    }
+    std::size_t suffix = 0;
+    while (suffix < minLen - prefix &&
+           beforeText[beforeText.size() - 1 - suffix] == afterText[afterText.size() - 1 - suffix]) {
+        ++suffix;
+    }
+    return TextUndoDiff{
+        prefix,
+        beforeText.substr(prefix, beforeText.size() - prefix - suffix),
+        afterText.substr(prefix, afterText.size() - prefix - suffix),
+        beforeSelStart,
+        beforeSelLength,
+        afterSelStart,
+        afterSelLength,
+        actionName,
+    };
+}
+
+} // namespace
+
+void clearTextUndoHistory(const std::string &noteId) {
+    std::scoped_lock lock(undoMutex);
+    undoNoteId = noteId;
+    undoStack.clear();
+    redoStack.clear();
+}
+
+void recordTextUndo(const std::string &noteId, const std::string &beforeText,
+                    const std::string &afterText, std::int64_t beforeSelectionStart,
+                    std::int64_t beforeSelectionLength, std::int64_t afterSelectionStart,
+                    std::int64_t afterSelectionLength, const std::string &actionName) {
+    std::scoped_lock lock(undoMutex);
+    ensureUndoNoteLocked(noteId);
+    if (beforeText == afterText) return;
+    undoStack.push_back(makeDiff(beforeText, afterText,
+                                 beforeSelectionStart, beforeSelectionLength,
+                                 afterSelectionStart, afterSelectionLength,
+                                 actionName));
+    redoStack.clear();
+    trimUndoStackLocked();
+}
+
+bool canUndoText(const std::string &noteId) {
+    std::scoped_lock lock(undoMutex);
+    return undoNoteId == noteId && !undoStack.empty();
+}
+
+bool canRedoText(const std::string &noteId) {
+    std::scoped_lock lock(undoMutex);
+    return undoNoteId == noteId && !redoStack.empty();
+}
+
+std::string textUndoActionName(const std::string &noteId) {
+    std::scoped_lock lock(undoMutex);
+    if (undoNoteId != noteId || undoStack.empty()) return "";
+    return undoStack.back().actionName;
+}
+
+std::string textRedoActionName(const std::string &noteId) {
+    std::scoped_lock lock(undoMutex);
+    if (undoNoteId != noteId || redoStack.empty()) return "";
+    return redoStack.back().actionName;
+}
+
+TextUndoResult undoText(const std::string &noteId, const std::string &currentText) {
+    std::scoped_lock lock(undoMutex);
+    if (undoNoteId != noteId || undoStack.empty()) return {};
+    TextUndoDiff diff = std::move(undoStack.back());
+    undoStack.pop_back();
+    if (diff.prefixBytes + diff.afterMiddle.size() > currentText.size()) {
+        return {};
+    }
+    std::string restored = currentText;
+    restored.replace(diff.prefixBytes, diff.afterMiddle.size(), diff.beforeMiddle);
+    TextUndoResult result{
+        true,
+        std::move(restored),
+        diff.beforeSelStart,
+        diff.beforeSelLength,
+        diff.actionName,
+    };
+    redoStack.push_back(std::move(diff));
+    return result;
+}
+
+TextUndoResult redoText(const std::string &noteId, const std::string &currentText) {
+    std::scoped_lock lock(undoMutex);
+    if (undoNoteId != noteId || redoStack.empty()) return {};
+    TextUndoDiff diff = std::move(redoStack.back());
+    redoStack.pop_back();
+    if (diff.prefixBytes + diff.beforeMiddle.size() > currentText.size()) {
+        return {};
+    }
+    std::string restored = currentText;
+    restored.replace(diff.prefixBytes, diff.beforeMiddle.size(), diff.afterMiddle);
+    TextUndoResult result{
+        true,
+        std::move(restored),
+        diff.afterSelStart,
+        diff.afterSelLength,
+        diff.actionName,
+    };
+    undoStack.push_back(std::move(diff));
+    return result;
+}
+
+EditorThemeColors editorThemeColors(bool dark) {
+    auto rgb = [](double r, double g, double b) { return RgbColor{r, g, b}; };
+    auto gray = [](double w) { return RgbColor{w, w, w}; };
+    if (dark) {
+        return EditorThemeColors{
+            gray(0.0),
+            gray(0.82),
+            gray(0.16),
+            rgb(0.36, 0.70, 1.0),
+        };
+    }
+    return EditorThemeColors{
+        gray(1.0),
+        gray(0.14),
+        gray(0.92),
+        rgb(0.08, 0.44, 0.88),
+    };
+}
+
+CodeLanguageVector filterCodeLanguages(const std::string &query) {
+    auto all = codeLanguageItems();
+    const std::string trimmed = [&] {
+        std::size_t start = 0;
+        while (start < query.size() && std::isspace(static_cast<unsigned char>(query[start]))) ++start;
+        std::size_t end = query.size();
+        while (end > start && std::isspace(static_cast<unsigned char>(query[end - 1]))) --end;
+        return lowercaseAscii(query.substr(start, end - start));
+    }();
+    if (trimmed.empty()) return all;
+    CodeLanguageVector filtered;
+    filtered.reserve(all.size());
+    for (auto &item : all) {
+        if (lowercaseAscii(item.name).find(trimmed) != std::string::npos ||
+            lowercaseAscii(item.id).find(trimmed) != std::string::npos) {
+            filtered.push_back(std::move(item));
+        }
+    }
+    return filtered;
+}
+
+std::string codeBlockLineLimitWarningText() {
+    const std::string digits = std::to_string(codeBlockLineLimit());
+    std::string grouped;
+    grouped.reserve(digits.size() + digits.size() / 3);
+    for (std::size_t i = 0; i < digits.size(); ++i) {
+        if (i > 0 && (digits.size() - i) % 3 == 0) {
+            grouped.push_back(',');
+        }
+        grouped.push_back(digits[i]);
+    }
+    return "You can't add more than " + grouped + " lines in a code block";
+}
+
+bool logEntryMatchesFilter(std::int32_t entryLevel, const std::string &entryCategory,
+                           const std::string &entryMessage, bool showDebug,
+                           std::int32_t levelFilter, const std::string &selectedCategory,
+                           const std::string &searchQuery) {
+    if (!showDebug && entryLevel == 0) return false;
+    switch (levelFilter) {
+    case 1: // info (includes debug when showDebug is true)
+        if (entryLevel != 1 && entryLevel != 0) return false;
+        break;
+    case 2: // warning
+        if (entryLevel != 2) return false;
+        break;
+    case 3: // error
+        if (entryLevel != 3) return false;
+        break;
+    default: // all
+        break;
+    }
+    if (selectedCategory != "All Categories" && entryCategory != selectedCategory) {
+        return false;
+    }
+    if (searchQuery.empty()) return true;
+    const std::string needle = lowercaseAscii(searchQuery);
+    return lowercaseAscii(entryMessage).find(needle) != std::string::npos ||
+           lowercaseAscii(entryCategory).find(needle) != std::string::npos;
 }
 
 } // namespace NeatelleCore

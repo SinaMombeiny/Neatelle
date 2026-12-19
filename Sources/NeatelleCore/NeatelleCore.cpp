@@ -946,6 +946,15 @@ bool permanentlyDeleteNote(const std::string &identifier) {
     return std::filesystem::remove(trashedPath, error) && !error;
 }
 
+std::int32_t trashDaysRemaining(std::int64_t deletedAt, std::int64_t now) {
+    if (deletedAt <= 0) return 30;
+    const std::int64_t elapsed = std::max<std::int64_t>(0, now - deletedAt);
+    constexpr std::int64_t retentionSeconds = 30 * 24 * 60 * 60;
+    const std::int64_t remaining = std::max<std::int64_t>(0, retentionSeconds - elapsed);
+    const auto days = static_cast<std::int32_t>((remaining + 86'399) / 86'400); // ceil
+    return std::clamp<std::int32_t>(days, 1, 30);
+}
+
 void setTitle(const std::string &value) {
     std::lock_guard<std::mutex> lock(documentMutex);
     if (document.title == value) return;

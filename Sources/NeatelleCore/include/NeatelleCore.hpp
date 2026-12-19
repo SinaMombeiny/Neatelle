@@ -77,6 +77,26 @@ struct LogEntry {
     std::string message;
 };
 
+/// One line produced by a metrics poll.
+struct MetricsLogEvent {
+    std::int32_t level{};
+    std::string category;
+    std::string message;
+};
+
+struct MetricsLogResult {
+    std::vector<MetricsLogEvent> events;
+    double lastFootprintMB{};
+    double lastHighCPUTime{};
+};
+
+/// How the code-block editor should schedule its next syntax pass.
+struct HighlightDecision {
+    bool shouldDefer{};
+    bool fullRecolor{};
+    std::int32_t debounceMilliseconds{};
+};
+
 enum class UndoCoalesceMode : std::int32_t {
     none,
     typing,
@@ -93,6 +113,39 @@ struct UndoCoalesceDecision {
     bool registerSnapshot{};
     std::string actionName;
     UndoCoalesceState state;
+};
+
+struct RgbColor {
+    double r{};
+    double g{};
+    double b{};
+};
+
+struct SyntaxPalette {
+    RgbColor keyword;
+    RgbColor builtin;
+    RgbColor string;
+    RgbColor comment;
+    RgbColor number;
+};
+
+enum class ShortcutAction : std::int32_t {
+    none,
+    toggleBold,
+    toggleItalic,
+    toggleUnderline,
+    toggleStrike,
+    toggleInlineCode,
+    requestLink,
+    heading0,
+    heading1,
+    heading2,
+    heading3,
+    toggleBulletList,
+    toggleNumberedList,
+    toggleNotes,
+    undo,
+    redo,
 };
 
 using LineIndentationVector = std::vector<LineIndentation>;
@@ -151,6 +204,8 @@ bool renameNote(const std::string &identifier, const std::string &newTitle);
 bool deleteNote(const std::string &identifier);
 bool restoreNote(const std::string &identifier);
 bool permanentlyDeleteNote(const std::string &identifier);
+/// Days left before a trashed note expires (30-day retention), 1...30.
+std::int32_t trashDaysRemaining(std::int64_t deletedAt, std::int64_t now);
 void setTitle(const std::string &value);
 void setBody(const std::string &value);
 double noteFontSize();
@@ -198,6 +253,23 @@ LineRange lineContentRange(const std::string &text, std::int64_t location, std::
 bool slashCodeTrigger(const std::string &text, std::int64_t cursor);
 std::string withWrapOpportunities(const std::string &text, const std::string &following);
 std::string strippingWrapOpportunities(const std::string &text);
+/// Whether the UTF-16 offset points at an invisible wrap opportunity (U+200B).
+bool isWrapOpportunityAt(const std::string &text, std::int64_t utf16Offset);
+/// UTF-16 range a backspace at `cursor` should delete: the run of wrap
+/// opportunities before it plus the character before that run. Empty when
+/// there is no wrap opportunity.
+LineRange backspaceWrapRange(const std::string &text, std::int64_t cursor);
+/// Forward-delete counterpart of `backspaceWrapRange`.
+LineRange deleteForwardWrapRange(const std::string &text, std::int64_t cursor);
+bool containsQuoteDelimiter(const std::string &text);
+bool containsTokenDelimiter(const std::string &text);
+/// Whether an edit can change a token that affects colours beyond the edited
+/// paragraph (string delimiters, escapes, block comments).
+bool editAffectsTokenState(const std::string &beforeContext, const std::string &afterContext);
+/// Whether to defer syntax highlighting for a large block and whether the
+/// pending pass must recolour the whole block.
+HighlightDecision syntaxHighlightDecision(std::int64_t lineCountValue, std::int64_t textLength,
+                                          std::int32_t pendingRangeCount, bool tokenStateDirty);
 /// Lines a single code block may hold.
 std::int64_t codeBlockLineLimit();
 /// Whether replacing `length` units at `location` with `replacement` would
@@ -227,6 +299,15 @@ void clearLogs();
 LogEntryVector drainLogEntries();
 std::string formattedLogText(const LogEntryVector &entries);
 std::uint64_t logFileSize();
+/// Decides which memory/CPU lines a metrics poll should log. `lastFootprintMB`
+/// is negative before the first sample; `now` is a monotonic timestamp in
+/// seconds. The returned state replaces the previous one.
+MetricsLogResult metricsLogEvents(const DiagnosticsSnapshot &snapshot, double lastFootprintMB,
+                                  double lastHighCPUTime, double now);
+/// Report header (environment, CPU, memory, storage) plus the formatted entries.
+std::string diagnosticReportText(const LogEntryVector &entries, const std::string &environmentSummary,
+                                 const std::string &logFilePath, const DiagnosticsSnapshot &snapshot,
+                                 std::uint64_t logFileBytes);
 ListNewlineEdit listNewlineEdit(const std::string &lineText, std::int64_t cursorOffsetInLine);
 ListToggleResult toggleListEdits(const std::string &text, std::int64_t location, std::int64_t length,
                                  bool numbered);
@@ -240,6 +321,107 @@ std::int32_t undoLevelLimit(std::int64_t snapshotBytes);
 UndoCoalesceDecision undoCoalesceDecision(const UndoCoalesceState &previous, std::int64_t location,
                                           std::int64_t length, std::int64_t replacementLength,
                                           bool replacementHasNewline, double now, double window = 1.0);
+struct CodeBlockChromeColors {
+    RgbColor background;
+    RgbColor text;
+    RgbColor insertionPoint;
+    RgbColor headerPrimary;
+    RgbColor control;
+    RgbColor copiedGreen;
+    RgbColor gutterText;
+    RgbColor warningText;
+    RgbColor warningBackground;
+    RgbColor warningBorder;
+};
+
+struct WritingPreferencesDefaults {
+    std::string fontFamily;
+    double fontSize{};
+    double lineSpacing{};
+    double paragraphSpacing{};
+    double editorMaxWidth{};
+    std::string textAlignment;
+    std::string appearance;
+    bool edgeRevealNotes{};
+    bool codeWordWrap{};
+};
+
+struct TextUndoResult {
+    bool applied{};
+    std::string text;
+    std::int64_t selectionStart{};
+    std::int64_t selectionLength{};
+    std::string actionName;
+};
+
+struct RangeSpan {
+    std::int64_t start{};
+    std::int64_t length{};
+};
+
+using RangeSpanVector = std::vector<RangeSpan>;
+
+struct BandSpan {
+    double minY{};
+    double maxY{};
+};
+
+using BandSpanVector = std::vector<BandSpan>;
+
+struct RawPastedSpan {
+    std::int64_t start{};
+    std::int64_t length{};
+    bool isBold{};
+    bool isItalic{};
+    bool isUnderline{};
+    bool isStrike{};
+    std::string link;
+};
+
+using RawPastedSpanVector = std::vector<RawPastedSpan>;
+
+struct EditorThemeColors {
+    RgbColor background;
+    RgbColor ink;
+    RgbColor inlineCodeBackground;
+    RgbColor link;
+};
+
+SyntaxPalette syntaxPalette(const std::string &language, bool dark);
+CodeBlockChromeColors codeBlockChromeColors(bool dark);
+EditorThemeColors editorThemeColors(bool dark);
+CodeLanguageVector filterCodeLanguages(const std::string &query);
+std::string codeBlockLineLimitWarningText();
+bool logEntryMatchesFilter(std::int32_t entryLevel, const std::string &entryCategory,
+                           const std::string &entryMessage, bool showDebug,
+                           std::int32_t levelFilter, const std::string &selectedCategory,
+                           const std::string &searchQuery);
+WritingPreferencesDefaults defaultWritingPreferences();
+std::string formatBytes(std::int64_t bytes);
+LineIndentationVector lineIndentationColumnsInRange(const std::string &text, std::int64_t startUtf16,
+                                                    std::int64_t lengthUtf16, std::int32_t tabWidth);
+double estimateCodeBlockHeight(const std::string &code, double width, double fontLineHeight,
+                               double spaceWidth, double digitWidth);
+RangeSpanVector mergeRangeSpan(RangeSpanVector ranges, RangeSpan incoming);
+BandSpanVector subtractVerticalBands(const BandSpanVector &excluded, double minY, double maxY);
+SpanVector normalizePastedSpans(const RawPastedSpanVector &rawSpans);
+
+void clearTextUndoHistory(const std::string &noteId);
+void recordTextUndo(const std::string &noteId, const std::string &beforeText,
+                    const std::string &afterText, std::int64_t beforeSelectionStart,
+                    std::int64_t beforeSelectionLength, std::int64_t afterSelectionStart,
+                    std::int64_t afterSelectionLength, const std::string &actionName);
+bool canUndoText(const std::string &noteId);
+bool canRedoText(const std::string &noteId);
+std::string textUndoActionName(const std::string &noteId);
+std::string textRedoActionName(const std::string &noteId);
+TextUndoResult undoText(const std::string &noteId, const std::string &currentText);
+TextUndoResult redoText(const std::string &noteId, const std::string &currentText);
+
+ShortcutAction formattingShortcutAction(const std::string &key, bool primary, bool shift, bool option,
+                                        bool control);
+ShortcutAction undoRedoShortcutAction(const std::string &key, bool primary, bool shift, bool option,
+                                      bool control);
 
 DiagnosticsSnapshot diagnostics();
 

@@ -1,4 +1,6 @@
 import AppKit
+import CxxStdlib
+import NeatelleCore
 import SwiftUI
 
 struct NeatelleLogsView: View {
@@ -26,25 +28,25 @@ struct NeatelleLogsView: View {
     }
 
     private var filteredEntries: [NeatelleLogEntry] {
-        logger.entries.filter { entry in
-            if !showDebug && entry.level == .debug {
-                return false
-            }
-            switch selectedLevel {
-            case .all: break
-            case .info:
-                if entry.level != .info && entry.level != .debug { return false }
-            case .warning:
-                if entry.level != .warning { return false }
-            case .error:
-                if entry.level != .error { return false }
-            }
-            if selectedCategory != "All Categories" && entry.category != selectedCategory {
-                return false
-            }
-            if searchText.isEmpty { return true }
-            return entry.message.localizedCaseInsensitiveContains(searchText)
-                || entry.category.localizedCaseInsensitiveContains(searchText)
+        let levelFilter: Int32
+        switch selectedLevel {
+        case .all: levelFilter = 0
+        case .info: levelFilter = 1
+        case .warning: levelFilter = 2
+        case .error: levelFilter = 3
+        }
+        let category = std.string(selectedCategory)
+        let query = std.string(searchText)
+        return logger.entries.filter { entry in
+            NeatelleCore.logEntryMatchesFilter(
+                entry.level.coreValue,
+                std.string(entry.category),
+                std.string(entry.message),
+                showDebug,
+                levelFilter,
+                category,
+                query
+            )
         }
     }
 
@@ -248,9 +250,7 @@ struct NeatelleLogsView: View {
     }
 
     private func formatBytes(_ bytes: Int) -> String {
-        if bytes < 1024 { return "\(bytes) B" }
-        if bytes < 1024 * 1024 { return String(format: "%.1f KB", Double(bytes) / 1024.0) }
-        return String(format: "%.2f MB", Double(bytes) / (1024.0 * 1024.0))
+        String(NeatelleCore.formatBytes(Int64(bytes)))
     }
 
     private func color(for level: NeatelleLogLevel) -> Color {

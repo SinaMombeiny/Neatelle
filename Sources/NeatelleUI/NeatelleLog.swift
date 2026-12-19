@@ -110,8 +110,8 @@ final class NeatelleLogger {
     nonisolated(unsafe) private static var exceptionHandlerInstalled = false
 
     @ObservationIgnored private var monitorTimer: Timer?
-    @ObservationIgnored private var lastHighCPULogTime: CFAbsoluteTime = 0
-    @ObservationIgnored private var lastLoggedFootprintMB: Double? = nil
+    @ObservationIgnored private var lastHighCPULogTime: Double = -1e300
+    @ObservationIgnored private var lastLoggedFootprintMB: Double = -1
 
     private init() {}
 
@@ -136,40 +136,26 @@ final class NeatelleLogger {
     }
 
     func sampleProcessMetrics() {
-        var sampled = NeatelleProcessMetrics(snapshot: NeatelleCore.diagnostics())
+        let snapshot = NeatelleCore.diagnostics()
+        var sampled = NeatelleProcessMetrics(snapshot: snapshot)
         sampled.logFileBytes = NeatelleCore.logFileSize()
         if sampled != metrics {
             metrics = sampled
         }
-        if let previousFootprint = lastLoggedFootprintMB {
-            let delta = sampled.footprintMB - previousFootprint
-            if abs(delta) >= 2.0 {
-                lastLoggedFootprintMB = sampled.footprintMB
-                let vmMB = max(0, sampled.internalMB - sampled.appHeapMB)
-                log(.info, category: "Memory",
-                    String(format: "Footprint %.1f MB (%+.1f MB) | Heap %.1f MB | SwiftUI/AppKit VM %.1f MB | Mapped %.1f MB",
-                           sampled.footprintMB, delta, sampled.appHeapMB, vmMB, sampled.externalMB))
-            } else {
-                let vmMB = max(0, sampled.internalMB - sampled.appHeapMB)
-                log(.debug, category: "Memory",
-                    String(format: "Poll: Footprint %.1f MB | Heap %.1f MB | VM %.1f MB | CPU %.1f%%",
-                           sampled.footprintMB, sampled.appHeapMB, vmMB, sampled.totalCPU))
-            }
-        } else {
-            lastLoggedFootprintMB = sampled.footprintMB
-            let vmMB = max(0, sampled.internalMB - sampled.appHeapMB)
-            log(.info, category: "Memory",
-                String(format: "Footprint %.1f MB | Heap %.1f MB | SwiftUI/AppKit VM %.1f MB | Mapped %.1f MB",
-                       sampled.footprintMB, sampled.appHeapMB, vmMB, sampled.externalMB))
-        }
-        if sampled.totalCPU >= 60.0 {
-            let now = CFAbsoluteTimeGetCurrent()
-            if now - lastHighCPULogTime >= 3.0 {
-                lastHighCPULogTime = now
-                log(.warning, category: "CPU",
-                    String(format: "High CPU usage: %.1f%% (%d threads, hot: %@)",
-                           sampled.totalCPU, sampled.threadCount, sampled.hotThreadSummary))
-            }
+        let result = NeatelleCore.metricsLogEvents(
+            snapshot,
+            lastLoggedFootprintMB,
+            lastHighCPULogTime,
+            CFAbsoluteTimeGetCurrent()
+        )
+        lastLoggedFootprintMB = result.lastFootprintMB
+        lastHighCPULogTime = result.lastHighCPUTime
+        for event in result.events {
+            log(
+                NeatelleLogLevel(coreValue: event.level),
+                category: String(event.category),
+                String(event.message)
+            )
         }
     }
 
@@ -186,20 +172,13 @@ final class NeatelleLogger {
 
     func diagnosticReportText(for targetEntries: [NeatelleLogEntry]? = nil) -> String {
         sampleProcessMetrics()
-        let header = [
-            "=== Neatelle Diagnostic Report ===",
-            Self.environmentSummary(),
-            String(format: "CPU: %.1f%% | Threads: %d (%@)",
-                   metrics.totalCPU, metrics.threadCount, metrics.hotThreadSummary),
-            String(format: "Memory: App Heap %.1f MB | Footprint %.1f MB | Resident %.1f MB | SwiftUI/AppKit VM %.1f MB | Mapped/Shared %.1f MB | Compressed %.1f MB | Reusable %.1f MB",
-                   metrics.appHeapMB, metrics.footprintMB, metrics.residentMB, metrics.internalMB,
-                   metrics.externalMB, metrics.compressedMB, metrics.reusableMB),
-            "Storage: Notes \(metrics.notesCount) (\(metrics.totalNotesBytes) B) | Trash \(metrics.deletedNotesCount) (\(metrics.trashBytes) B) | Active \(metrics.activeNoteBytes) B | Pinned \(metrics.pinnedCount) | Log \(metrics.logFileBytes) B",
-            "Log File: \(Self.logFileURL.path)",
-            "=================================="
-        ].joined(separator: "\n")
-        let body = formattedExportText(for: targetEntries)
-        return body.isEmpty ? header : "\(header)\n\(body)"
+        return String(NeatelleCore.diagnosticReportText(
+            Self.cppEntries(targetEntries ?? entries),
+            std.string(Self.environmentSummary()),
+            std.string(Self.logFileURL.path),
+            NeatelleCore.diagnostics(),
+            NeatelleCore.logFileSize()
+        ))
     }
 
     private static func cppEntries(_ entries: [NeatelleLogEntry]) -> NeatelleCore.LogEntryVector {

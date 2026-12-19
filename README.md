@@ -78,6 +78,9 @@ Scripts/package-app.sh
 
 # Build a release app bundle at dist/Neatelle.app
 Scripts/package-app.sh release
+
+# Run the portable C++ core tests
+swift run NeatelleCoreCppTests
 ```
 
 ## Feedback & Bugs

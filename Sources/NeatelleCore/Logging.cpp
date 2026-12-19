@@ -1,6 +1,8 @@
 #include "NeatelleCore.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <ctime>
@@ -275,6 +277,86 @@ std::uint64_t logFileSize() {
     std::error_code error;
     const auto size = std::filesystem::file_size(logState().path(), error);
     return error ? 0 : static_cast<std::uint64_t>(size);
+}
+
+MetricsLogResult metricsLogEvents(const DiagnosticsSnapshot &snapshot, double lastFootprintMB,
+                                  double lastHighCPUTime, double now) {
+    MetricsLogResult result;
+    result.lastFootprintMB = lastFootprintMB;
+    result.lastHighCPUTime = lastHighCPUTime;
+
+    const double vmMB = std::max(0.0, snapshot.internalMB - snapshot.appHeapMB);
+    char line[512];
+    if (lastFootprintMB < 0.0) {
+        std::snprintf(line, sizeof(line),
+                      "Footprint %.1f MB | Heap %.1f MB | UI VM %.1f MB | Mapped %.1f MB",
+                      snapshot.footprintMB, snapshot.appHeapMB, vmMB, snapshot.externalMB);
+        result.events.push_back({1, "Memory", line});
+        result.lastFootprintMB = snapshot.footprintMB;
+    } else {
+        const double delta = snapshot.footprintMB - lastFootprintMB;
+        if (std::abs(delta) >= 2.0) {
+            std::snprintf(line, sizeof(line),
+                          "Footprint %.1f MB (%+.1f MB) | Heap %.1f MB | UI VM %.1f MB | Mapped %.1f MB",
+                          snapshot.footprintMB, delta, snapshot.appHeapMB, vmMB, snapshot.externalMB);
+            result.events.push_back({1, "Memory", line});
+            result.lastFootprintMB = snapshot.footprintMB;
+        } else {
+            std::snprintf(line, sizeof(line),
+                          "Poll: Footprint %.1f MB | Heap %.1f MB | VM %.1f MB | CPU %.1f%%",
+                          snapshot.footprintMB, snapshot.appHeapMB, vmMB, snapshot.totalCPU);
+            result.events.push_back({0, "Memory", line});
+        }
+    }
+    if (snapshot.totalCPU >= 60.0 && now - lastHighCPUTime >= 3.0) {
+        std::snprintf(line, sizeof(line), "High CPU usage: %.1f%% (%d threads, hot: %s)",
+                      snapshot.totalCPU, snapshot.threadCount, snapshot.hotThreadSummary.c_str());
+        result.events.push_back({2, "CPU", line});
+        result.lastHighCPUTime = now;
+    }
+    return result;
+}
+
+std::string diagnosticReportText(const LogEntryVector &entries, const std::string &environmentSummary,
+                                 const std::string &logFilePath, const DiagnosticsSnapshot &snapshot,
+                                 std::uint64_t logFileBytes) {
+    const double vmMB = std::max(0.0, snapshot.internalMB - snapshot.appHeapMB);
+    char line[512];
+    std::string report = "=== Neatelle Diagnostic Report ===";
+    report += '\n';
+    report += environmentSummary;
+
+    std::snprintf(line, sizeof(line), "CPU: %.1f%% | Threads: %d (%s)", snapshot.totalCPU,
+                  snapshot.threadCount, snapshot.hotThreadSummary.c_str());
+    report += '\n';
+    report += line;
+
+    std::snprintf(line, sizeof(line),
+                  "Memory: App Heap %.1f MB | Footprint %.1f MB | Resident %.1f MB | UI VM %.1f MB | "
+                  "Mapped/Shared %.1f MB | Compressed %.1f MB | Reusable %.1f MB",
+                  snapshot.appHeapMB, snapshot.footprintMB, snapshot.residentMB, vmMB,
+                  snapshot.externalMB, snapshot.compressedMB, snapshot.reusableMB);
+    report += '\n';
+    report += line;
+
+    std::snprintf(line, sizeof(line),
+                  "Storage: Notes %zu (%zu B) | Trash %zu (%zu B) | Active %zu B | Pinned %zu | Log %llu B",
+                  snapshot.notesCount, snapshot.totalNotesBytes, snapshot.deletedNotesCount,
+                  snapshot.trashBytes, snapshot.activeNoteBytes, snapshot.pinnedCount,
+                  static_cast<unsigned long long>(logFileBytes));
+    report += '\n';
+    report += line;
+
+    report += "\nLog File: ";
+    report += logFilePath;
+    report += "\n==================================";
+
+    const std::string body = formattedLogText(entries);
+    if (!body.empty()) {
+        report += '\n';
+        report += body;
+    }
+    return report;
 }
 
 } // namespace NeatelleCore

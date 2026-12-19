@@ -14,17 +14,20 @@ struct WritingPreferences: Equatable {
     var edgeRevealNotes: Bool
     var codeWordWrap: Bool
 
-    static let defaults = WritingPreferences(
-        fontFamily: "STIX Two Text",
-        fontSize: 24,
-        lineSpacing: 6,
-        paragraphSpacing: 3,
-        editorMaxWidth: 760,
-        textAlignment: "left",
-        appearance: "system",
-        edgeRevealNotes: true,
-        codeWordWrap: true
-    )
+    static let defaults: WritingPreferences = {
+        let d = NeatelleCore.defaultWritingPreferences()
+        return WritingPreferences(
+            fontFamily: String(d.fontFamily),
+            fontSize: d.fontSize,
+            lineSpacing: d.lineSpacing,
+            paragraphSpacing: d.paragraphSpacing,
+            editorMaxWidth: d.editorMaxWidth,
+            textAlignment: String(d.textAlignment),
+            appearance: String(d.appearance),
+            edgeRevealNotes: d.edgeRevealNotes,
+            codeWordWrap: d.codeWordWrap
+        )
+    }()
 
     static func load() -> WritingPreferences {
         WritingPreferences(

@@ -27,3 +27,6 @@ jobs:
 
       - name: Build release configuration
         run: swift build -c release --arch arm64 --jobs 2
+
+      - name: Run core tests
+        run: swift run -c release --arch arm64 --jobs 2 NeatelleCoreCppTests

@@ -582,6 +582,9 @@ struct EditorTextView: NSViewRepresentable {
         fileprivate var needsFullStylePass = false
         private var undoCoalesceState = NeatelleCore.UndoCoalesceState()
         private let undoCoalesceWindow: TimeInterval = 1.0
+        private var pendingUndoBeforeMarkdown: String?
+        private var pendingUndoBeforeSelection = NSRange(location: 0, length: 0)
+        private var pendingUndoActionName = ""
 
         init(parent: EditorTextView) {
             self.parent = parent
@@ -590,10 +593,15 @@ struct EditorTextView: NSViewRepresentable {
         fileprivate func loadMarkdown(_ markdown: String, into textView: MarkdownTextView, noteId: String) {
             applyingMarkdown = true
             undoCoalesceState = NeatelleCore.UndoCoalesceState()
+            pendingUndoBeforeMarkdown = nil
+            pendingUndoBeforeSelection = NSRange(location: 0, length: 0)
+            pendingUndoActionName = ""
             pendingUserUndoRegistration = false
             pendingLinkSpansAfterEdit = nil
             pendingTypingAttributes = nil
             currentNoteId = noteId
+            NeatelleCore.clearTextUndoHistory(std.string(noteId))
+            textView.disposeAllCodeBlockViews()
             let parsed = MarkdownPresentationAdapter.parse(markdown)
             let undoManager = textView.undoManager
             undoManager?.disableUndoRegistration()
@@ -1181,25 +1189,23 @@ struct EditorTextView: NSViewRepresentable {
         }
 
         private func editorBackgroundColor() -> NSColor {
-            isDarkAppearance ? .black : .white
+            let c = NeatelleCore.editorThemeColors(isDarkAppearance).background
+            return NSColor(calibratedRed: c.r, green: c.g, blue: c.b, alpha: 1)
         }
 
         private func editorInkColor() -> NSColor {
-            isDarkAppearance
-                ? NSColor(calibratedWhite: 0.82, alpha: 1)
-                : NSColor(calibratedWhite: 0.14, alpha: 1)
+            let c = NeatelleCore.editorThemeColors(isDarkAppearance).ink
+            return NSColor(calibratedRed: c.r, green: c.g, blue: c.b, alpha: 1)
         }
 
         private func inlineCodeBackgroundColor() -> NSColor {
-            isDarkAppearance
-                ? NSColor(calibratedWhite: 0.16, alpha: 1)
-                : NSColor(calibratedWhite: 0.92, alpha: 1)
+            let c = NeatelleCore.editorThemeColors(isDarkAppearance).inlineCodeBackground
+            return NSColor(calibratedRed: c.r, green: c.g, blue: c.b, alpha: 1)
         }
 
         private func linkColor() -> NSColor {
-            isDarkAppearance
-                ? NSColor(calibratedRed: 0.36, green: 0.70, blue: 1, alpha: 1)
-                : NSColor(calibratedRed: 0.08, green: 0.44, blue: 0.88, alpha: 1)
+            let c = NeatelleCore.editorThemeColors(isDarkAppearance).link
+            return NSColor(calibratedRed: c.r, green: c.g, blue: c.b, alpha: 1)
         }
 
         func applyVisualStyles(to textView: NSTextView, scope: NSRange? = nil) {
@@ -1421,12 +1427,13 @@ struct EditorTextView: NSViewRepresentable {
             guard range.location >= 0, NSMaxRange(range) <= source.length else { return }
             let code = source.substring(with: range)
             let spans = NeatelleCore.syntaxSpans(std.string(code), std.string(language))
+            let p = NeatelleCore.syntaxPalette(std.string(language), true)
             let palette: [String: NSColor] = [
-                "keyword": NSColor(calibratedRed: 0.78, green: 0.58, blue: 1, alpha: 1),
-                "builtin": NSColor(calibratedRed: 0.50, green: 0.76, blue: 1, alpha: 1),
-                "string": NSColor(calibratedRed: 0.88, green: 0.68, blue: 0.48, alpha: 1),
-                "comment": NSColor(calibratedWhite: 0.48, alpha: 1),
-                "number": NSColor(calibratedRed: 0.72, green: 0.82, blue: 0.56, alpha: 1)
+                "keyword": NSColor(calibratedRed: p.keyword.r, green: p.keyword.g, blue: p.keyword.b, alpha: 1),
+                "builtin": NSColor(calibratedRed: p.builtin.r, green: p.builtin.g, blue: p.builtin.b, alpha: 1),
+                "string": NSColor(calibratedRed: p.string.r, green: p.string.g, blue: p.string.b, alpha: 1),
+                "comment": NSColor(calibratedRed: p.comment.r, green: p.comment.g, blue: p.comment.b, alpha: 1),
+                "number": NSColor(calibratedRed: p.number.r, green: p.number.g, blue: p.number.b, alpha: 1)
             ]
             for span in spans {
                 guard let color = palette[String(span.kind)] else { continue }
@@ -1465,6 +1472,24 @@ struct EditorTextView: NSViewRepresentable {
             parent.text = markdown
         }
 
+        private func flushPendingUndoDiff(for textView: NSTextView) {
+            guard let beforeText = pendingUndoBeforeMarkdown else { return }
+            let afterText = lastSerializedMarkdown ?? textView.textStorage.map(MarkdownPresentationAdapter.serialize) ?? textView.string
+            let afterSelection = textView.selectedRange()
+            pendingUndoBeforeMarkdown = nil
+            guard beforeText != afterText else { return }
+            NeatelleCore.recordTextUndo(
+                std.string(currentNoteId),
+                std.string(beforeText),
+                std.string(afterText),
+                Int64(pendingUndoBeforeSelection.location),
+                Int64(pendingUndoBeforeSelection.length),
+                Int64(afterSelection.location),
+                Int64(afterSelection.length),
+                std.string(pendingUndoActionName)
+            )
+        }
+
         private func registerUserEditUndo(for textView: NSTextView, affectedCharRange: NSRange,
                                           replacementString: String?) {
             let replacement = replacementString ?? ""
@@ -1481,12 +1506,11 @@ struct EditorTextView: NSViewRepresentable {
             undoCoalesceState = decision.state
 
             if decision.registerSnapshot {
-                let snapshot = lastSerializedMarkdown ?? textView.textStorage.map(MarkdownPresentationAdapter.serialize) ?? textView.string
-                registerUndoSnapshot(snapshot,
-                                     selectedRange: textView.selectedRange(),
-                                     noteId: currentNoteId,
-                                     actionName: String(decision.actionName),
-                                     for: textView)
+                flushPendingUndoDiff(for: textView)
+                pendingUndoBeforeMarkdown = lastSerializedMarkdown ?? textView.textStorage.map(MarkdownPresentationAdapter.serialize) ?? textView.string
+                pendingUndoBeforeSelection = textView.selectedRange()
+                pendingUndoActionName = String(decision.actionName)
+                registerUndoToken(noteId: currentNoteId, actionName: pendingUndoActionName, for: textView, isRedo: false)
             }
 
             if !pendingUserUndoRegistration {
@@ -1497,71 +1521,84 @@ struct EditorTextView: NSViewRepresentable {
 
         private func prepareProgrammaticUndo(in textView: NSTextView, actionName: String) {
             undoCoalesceState = NeatelleCore.UndoCoalesceState()
-            let snapshot = lastSerializedMarkdown ?? textView.textStorage.map(MarkdownPresentationAdapter.serialize) ?? textView.string
-            registerUndoSnapshot(snapshot,
-                                 selectedRange: textView.selectedRange(),
-                                 noteId: currentNoteId,
-                                 actionName: actionName,
-                                 for: textView)
+            flushPendingUndoDiff(for: textView)
+            pendingUndoBeforeMarkdown = lastSerializedMarkdown ?? textView.textStorage.map(MarkdownPresentationAdapter.serialize) ?? textView.string
+            pendingUndoBeforeSelection = textView.selectedRange()
+            pendingUndoActionName = actionName
+            registerUndoToken(noteId: currentNoteId, actionName: actionName, for: textView, isRedo: false)
             textView.undoManager?.disableUndoRegistration()
         }
 
-        private func registerUndoSnapshot(_ markdownSnapshot: String, selectedRange: NSRange,
-                                          noteId: String, actionName: String,
-                                          for textView: NSTextView) {
+        private func registerUndoToken(noteId: String, actionName: String,
+                                       for textView: NSTextView, isRedo: Bool) {
             guard let undoManager = textView.undoManager else { return }
-            // Each snapshot retains the whole note. Scale the stack depth down
-            // for large notes so twenty undo steps cannot pin tens of MB.
-            let levels = Int(NeatelleCore.undoLevelLimit(Int64(markdownSnapshot.utf16.count)))
-            if undoManager.levelsOfUndo != levels {
-                undoManager.levelsOfUndo = levels
-            }
             undoManager.setActionName(actionName)
+            // Only capture lightweight references; the actual text diff lives in
+            // NeatelleCore's bounded, single-note C++ undo stack.
             undoManager.registerUndo(withTarget: undoManager) { [weak self, weak textView] _ in
                 MainActor.assumeIsolated {
-                    guard let self, let target = textView, let storage = target.textStorage else { return }
-                    if self.currentNoteId != noteId {
-                        self.parent.onSelectNote(noteId)
-                        self.currentNoteId = noteId
-                    }
-                    let current = self.lastSerializedMarkdown ?? MarkdownPresentationAdapter.serialize(storage)
-                    let currentRange = target.selectedRange()
-                    self.registerUndoSnapshot(current, selectedRange: currentRange,
-                                              noteId: noteId, actionName: actionName, for: target)
-                    self.undoCoalesceState = NeatelleCore.UndoCoalesceState()
-                    self.applyingMarkdown = true
-                    let scrollView = target.enclosingScrollView
-                    let savedOrigin = scrollView?.contentView.bounds.origin
-                    let manager = target.undoManager
-                    manager?.disableUndoRegistration()
-                    storage.setAttributedString(MarkdownPresentationAdapter.parse(markdownSnapshot))
-                    if let markdownTarget = target as? MarkdownTextView {
-                        self.attachCodeBlockDelegates(in: markdownTarget)
-                    }
-                    let length = storage.length
-                    let location = min(max(selectedRange.location, 0), length)
-                    let selectionLength = min(max(selectedRange.length, 0), length - location)
-                    let restoredRange = NSRange(location: location, length: selectionLength)
-                    target.setSelectedRange(restoredRange)
-                    self.lastSerializedMarkdown = markdownSnapshot
-                    self.parent.text = markdownSnapshot
-                    self.applyVisualStyles(to: target)
-                    target.didChangeText()
-                    if let container = target.textContainer {
-                        target.layoutManager?.ensureLayout(for: container)
-                    }
-                    if let scrollView, let savedOrigin, let docView = scrollView.documentView {
-                        let clipView = scrollView.contentView
-                        let maxY = max(0, docView.bounds.height - clipView.bounds.height)
-                        let clampedOrigin = NSPoint(x: savedOrigin.x, y: min(max(0, savedOrigin.y), maxY))
-                        clipView.setBoundsOrigin(clampedOrigin)
-                        scrollView.reflectScrolledClipView(clipView)
-                    }
-                    target.scrollRangeToVisible(restoredRange)
-                    manager?.enableUndoRegistration()
-                    self.applyingMarkdown = false
+                    guard let self, let target = textView else { return }
+                    self.performTextUndoOrRedo(noteId: noteId, actionName: actionName,
+                                               for: target, isRedo: isRedo)
                 }
             }
+        }
+
+        private func performTextUndoOrRedo(noteId: String, actionName: String,
+                                           for target: NSTextView, isRedo: Bool) {
+            guard let storage = target.textStorage else { return }
+            if currentNoteId != noteId {
+                parent.onSelectNote(noteId)
+                currentNoteId = noteId
+            }
+            flushPendingUndoDiff(for: target)
+            let current = lastSerializedMarkdown ?? MarkdownPresentationAdapter.serialize(storage)
+            let result = isRedo
+                ? NeatelleCore.redoText(std.string(noteId), std.string(current))
+                : NeatelleCore.undoText(std.string(noteId), std.string(current))
+            guard result.applied else { return }
+
+            let restoredMarkdown = String(result.text)
+            let restoredActionName = String(result.actionName)
+            registerUndoToken(noteId: noteId,
+                              actionName: restoredActionName.isEmpty ? actionName : restoredActionName,
+                              for: target,
+                              isRedo: !isRedo)
+            undoCoalesceState = NeatelleCore.UndoCoalesceState()
+            applyingMarkdown = true
+            let scrollView = target.enclosingScrollView
+            let savedOrigin = scrollView?.contentView.bounds.origin
+            let manager = target.undoManager
+            manager?.disableUndoRegistration()
+            if let markdownTarget = target as? MarkdownTextView {
+                markdownTarget.disposeAllCodeBlockViews()
+            }
+            storage.setAttributedString(MarkdownPresentationAdapter.parse(restoredMarkdown))
+            if let markdownTarget = target as? MarkdownTextView {
+                attachCodeBlockDelegates(in: markdownTarget)
+            }
+            let length = storage.length
+            let location = min(max(Int(result.selectionStart), 0), length)
+            let selectionLength = min(max(Int(result.selectionLength), 0), length - location)
+            let restoredRange = NSRange(location: location, length: selectionLength)
+            target.setSelectedRange(restoredRange)
+            lastSerializedMarkdown = restoredMarkdown
+            parent.text = restoredMarkdown
+            applyVisualStyles(to: target)
+            target.didChangeText()
+            if let container = target.textContainer {
+                target.layoutManager?.ensureLayout(for: container)
+            }
+            if let scrollView, let savedOrigin, let docView = scrollView.documentView {
+                let clipView = scrollView.contentView
+                let maxY = max(0, docView.bounds.height - clipView.bounds.height)
+                let clampedOrigin = NSPoint(x: savedOrigin.x, y: min(max(0, savedOrigin.y), maxY))
+                clipView.setBoundsOrigin(clampedOrigin)
+                scrollView.reflectScrolledClipView(clipView)
+            }
+            target.scrollRangeToVisible(restoredRange)
+            manager?.enableUndoRegistration()
+            applyingMarkdown = false
         }
 
     }
@@ -1670,14 +1707,35 @@ final class MarkdownTextView: NSTextView {
         }
     }
 
+    func disposeAllCodeBlockViews() {
+        if let storage = textStorage, storage.length > 0 {
+            let fullRange = NSRange(location: 0, length: storage.length)
+            storage.enumerateAttribute(.attachment, in: fullRange) { value, _, _ in
+                if let attachment = value as? CodeBlockAttachment {
+                    attachment.disposeActiveView(force: true)
+                }
+            }
+        }
+        for subview in subviews {
+            guard let codeView = subview as? CodeBlockContainerView else { continue }
+            if codeView.codeTextView.window?.firstResponder === codeView.codeTextView {
+                codeView.codeTextView.window?.makeFirstResponder(self)
+            }
+            codeView.prepareForRemoval()
+            codeView.removeFromSuperview()
+        }
+    }
+
     func syncCodeBlockViews() {
         guard let storage = textStorage, let layoutManager, let textContainer else { return }
         var attachments: [(CodeBlockAttachment, NSRange)] = []
+        var validAttachmentIds = Set<ObjectIdentifier>()
         if storage.length > 0 {
             let fullRange = NSRange(location: 0, length: storage.length)
             storage.enumerateAttribute(.attachment, in: fullRange) { value, range, _ in
                 if let attachment = value as? CodeBlockAttachment {
                     attachments.append((attachment, range))
+                    validAttachmentIds.insert(ObjectIdentifier(attachment))
                 }
             }
         }
@@ -1728,11 +1786,15 @@ final class MarkdownTextView: NSTextView {
         for subview in subviews {
             guard let codeView = subview as? CodeBlockContainerView else { continue }
             if keptContainers.contains(ObjectIdentifier(codeView)) { continue }
-            // Never pull the editor out from under active typing.
-            if codeView.attachment?.isEditing == true {
+            // Never pull the editor out from under active typing if its
+            // attachment still belongs to the current note.
+            if let attachment = codeView.attachment,
+               validAttachmentIds.contains(ObjectIdentifier(attachment)),
+               attachment.isEditing {
                 keptContainers.insert(ObjectIdentifier(codeView))
                 continue
             }
+            codeView.prepareForRemoval()
             codeView.removeFromSuperview()
         }
 
@@ -1955,23 +2017,15 @@ final class MarkdownTextView: NSTextView {
     /// Splits `rect` into vertical bands, skipping everything covered by
     /// `excluded`. Rect coordinates are flipped, so minY is the top edge.
     private static func subtract(_ excluded: [NSRect], from rect: NSRect) -> [NSRect] {
-        let clipped = excluded
-            .map { NSIntersectionRect($0, rect) }
-            .filter { $0.height > 0.5 }
-            .sorted { $0.minY < $1.minY }
-        guard !clipped.isEmpty else { return [rect] }
-        var bands: [NSRect] = []
-        var cursorY = rect.minY
-        for exclusion in clipped {
-            if exclusion.minY > cursorY {
-                bands.append(NSRect(x: rect.minX, y: cursorY, width: rect.width, height: exclusion.minY - cursorY))
-            }
-            cursorY = max(cursorY, exclusion.maxY)
+        var cppExcluded = NeatelleCore.BandSpanVector()
+        cppExcluded.reserve(excluded.count)
+        for item in excluded {
+            cppExcluded.push_back(NeatelleCore.BandSpan(minY: Double(item.minY), maxY: Double(item.maxY)))
         }
-        if cursorY < rect.maxY {
-            bands.append(NSRect(x: rect.minX, y: cursorY, width: rect.width, height: rect.maxY - cursorY))
+        let bands = NeatelleCore.subtractVerticalBands(cppExcluded, Double(rect.minY), Double(rect.maxY))
+        return bands.map {
+            NSRect(x: rect.minX, y: CGFloat($0.minY), width: rect.width, height: CGFloat($0.maxY - $0.minY))
         }
-        return bands
     }
 
     override func paste(_ sender: Any?) {
@@ -2016,30 +2070,49 @@ final class MarkdownTextView: NSTextView {
     private static func normalizePastedAttributedString(_ source: NSAttributedString) -> NSAttributedString {
         let output = NSMutableAttributedString(string: source.string)
         let fullRange = NSRange(location: 0, length: source.length)
+        var rawSpans = NeatelleCore.RawPastedSpanVector()
         source.enumerateAttributes(in: fullRange, options: []) { attrs, range, _ in
             guard range.length > 0 else { return }
-            var hasLink = false
+            var link = ""
             if let linkValue = attrs[.link] {
-                let raw = (linkValue as? URL)?.absoluteString ?? String(describing: linkValue)
-                if let url = MarkdownPresentationAdapter.makeURL(from: raw) {
-                    output.addAttribute(.link, value: url, range: range)
-                    hasLink = true
-                }
+                link = (linkValue as? URL)?.absoluteString ?? String(describing: linkValue)
             }
+            var isBold = false
+            var isItalic = false
             if let font = attrs[.font] as? NSFont {
                 let traits = font.fontDescriptor.symbolicTraits
-                if traits.contains(.bold) {
-                    output.addAttribute(.neatelleBold, value: true, range: range)
-                }
-                if traits.contains(.italic) {
-                    output.addAttribute(.neatelleItalic, value: true, range: range)
-                }
+                isBold = traits.contains(.bold)
+                isItalic = traits.contains(.italic)
             }
-            if !hasLink, let underline = attrs[.underlineStyle] as? Int, underline != 0 {
+            let isUnderline = (attrs[.underlineStyle] as? Int ?? 0) != 0
+            let isStrike = (attrs[.strikethroughStyle] as? Int ?? 0) != 0
+            rawSpans.push_back(NeatelleCore.RawPastedSpan(
+                start: Int64(range.location),
+                length: Int64(range.length),
+                isBold: isBold,
+                isItalic: isItalic,
+                isUnderline: isUnderline,
+                isStrike: isStrike,
+                link: std.string(link)
+            ))
+        }
+        for span in NeatelleCore.normalizePastedSpans(rawSpans) {
+            let range = NSRange(location: Int(span.start), length: Int(span.length))
+            switch String(span.kind) {
+            case "link":
+                if let url = URL(string: String(span.value)) {
+                    output.addAttribute(.link, value: url, range: range)
+                }
+            case "bold":
+                output.addAttribute(.neatelleBold, value: true, range: range)
+            case "italic":
+                output.addAttribute(.neatelleItalic, value: true, range: range)
+            case "underline":
                 output.addAttribute(.neatelleUnderline, value: true, range: range)
-            }
-            if let strike = attrs[.strikethroughStyle] as? Int, strike != 0 {
+            case "strike":
                 output.addAttribute(.neatelleStrike, value: true, range: range)
+            default:
+                break
             }
         }
         return output
@@ -2058,26 +2131,28 @@ final class MarkdownTextView: NSTextView {
 
     private func handleFormattingShortcut(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard modifiers.contains(.command), !modifiers.contains(.option), !modifiers.contains(.control) else {
-            return false
-        }
-        guard let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
-        let hasShift = modifiers.contains(.shift)
-
-        switch (key, hasShift) {
-        case ("b", false): toggleSpanAction?("bold"); return true
-        case ("i", false): toggleSpanAction?("italic"); return true
-        case ("u", false): toggleSpanAction?("underline"); return true
-        case ("x", true):  toggleSpanAction?("strike"); return true
-        case ("e", false): toggleSpanAction?("inlineCode"); return true
-        case ("k", false): requestLink?(); return true
-        case ("1", false): setHeadingAction?(1); return true
-        case ("2", false): setHeadingAction?(2); return true
-        case ("3", false): setHeadingAction?(3); return true
-        case ("0", false): setHeadingAction?(0); return true
-        case ("l", true):  toggleListAction?(false); return true
-        case ("o", true):  toggleListAction?(true); return true
-        case ("p", false): toggleNotes?(); return true
+        guard let key = event.charactersIgnoringModifiers else { return false }
+        let action = NeatelleCore.formattingShortcutAction(
+            std.string(key),
+            modifiers.contains(.command),
+            modifiers.contains(.shift),
+            modifiers.contains(.option),
+            modifiers.contains(.control)
+        )
+        switch action {
+        case .toggleBold: toggleSpanAction?("bold"); return true
+        case .toggleItalic: toggleSpanAction?("italic"); return true
+        case .toggleUnderline: toggleSpanAction?("underline"); return true
+        case .toggleStrike: toggleSpanAction?("strike"); return true
+        case .toggleInlineCode: toggleSpanAction?("inlineCode"); return true
+        case .requestLink: requestLink?(); return true
+        case .heading1: setHeadingAction?(1); return true
+        case .heading2: setHeadingAction?(2); return true
+        case .heading3: setHeadingAction?(3); return true
+        case .heading0: setHeadingAction?(0); return true
+        case .toggleBulletList: toggleListAction?(false); return true
+        case .toggleNumberedList: toggleListAction?(true); return true
+        case .toggleNotes: toggleNotes?(); return true
         default: return false
         }
     }
@@ -2094,22 +2169,20 @@ final class MarkdownTextView: NSTextView {
 
     private func handleUndoRedoShortcut(_ event: NSEvent, allowCommand: Bool) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        let usesUndoModifier = modifiers.contains(.control) || (allowCommand && modifiers.contains(.command))
-        guard usesUndoModifier, !modifiers.contains(.option) else { return false }
-        guard let manager = activeUndoManager else { return false }
-        switch event.charactersIgnoringModifiers?.lowercased() {
-        case "z":
-            if modifiers.contains(.shift) {
-                if manager.canRedo { manager.redo() }
-            } else if manager.canUndo {
-                manager.undo()
-            }
-            return true
-        case "y" where !modifiers.contains(.shift):
+        guard let key = event.charactersIgnoringModifiers else { return false }
+        let action = NeatelleCore.undoRedoShortcutAction(
+            std.string(key),
+            allowCommand && modifiers.contains(.command),
+            modifiers.contains(.shift),
+            modifiers.contains(.option),
+            modifiers.contains(.control)
+        )
+        guard action == .undo || action == .redo, let manager = activeUndoManager else { return false }
+        if action == .redo {
             if manager.canRedo { manager.redo() }
-            return true
-        default:
-            return false
+        } else if manager.canUndo {
+            manager.undo()
         }
+        return true
     }
 }
