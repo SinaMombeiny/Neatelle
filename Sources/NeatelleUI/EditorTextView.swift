@@ -899,11 +899,6 @@ struct EditorTextView: NSViewRepresentable {
                 : (storage.string as NSString).paragraphRange(for: textView.selectedRange())
             needsFullStylePass = false
             applyVisualStyles(to: textView, scope: styleScope)
-            if styleScope == nil,
-               let layoutManager = textView.layoutManager,
-               let textContainer = textView.textContainer {
-                layoutManager.ensureLayout(for: textContainer)
-            }
             textView.scrollRangeToVisible(textView.selectedRange())
         }
 
