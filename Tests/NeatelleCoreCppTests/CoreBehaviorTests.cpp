@@ -198,6 +198,35 @@ void testSerializeWithMultipleCodeBlocks() {
     CHECK(serialized == markdown);
 }
 
+/// Field lookups must match top-level JSON fields, not text inside the body:
+/// a note containing `"fontSize"` or `"deletedAt"` in its body must not
+/// corrupt its own parsing or expire it from the trash.
+void testJsonKeysInsideBodyAreIgnored() {
+    const std::string home = isolatedHome("NeatelleJsonKeys");
+    const auto root = std::filesystem::path(home) / "Library" / "Application Support" / "Neatelle";
+    std::error_code error;
+    std::filesystem::create_directories(root / "Notes", error);
+    std::filesystem::create_directories(root / "RecentlyDeleted", error);
+    const long long now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    // Body text that, escaped, still contains the literal quoted keys.
+    const std::string body = "talking about \\\"fontSize\\\": 99 and \\\"deletedAt\\\": 1 here";
+    std::ofstream(root / "Notes" / "nkey-0.json", std::ios::binary)
+        << "{\"title\":\"Key note\",\"body\":\"" << body << "\",\"modifiedAt\":" << now << "}";
+    std::ofstream(root / "RecentlyDeleted" / "nold-0.json", std::ios::binary)
+        << "{\"title\":\"Trashed\",\"body\":\"" << body << "\",\"modifiedAt\":" << now
+        << ",\"deletedAt\":" << now << "}";
+    std::ofstream(root / "ActiveNote.txt") << "nkey-0";
+
+    NeatelleCore::initialize();
+    CHECK(NeatelleCore::noteFontSize() == 0.0);
+    CHECK(std::string(NeatelleCore::bodyString()).find("fontSize") != std::string::npos);
+    const auto trash = NeatelleCore::deletedNotesList();
+    CHECK(trash.size() == 1);
+    NeatelleCore::shutdown();
+    restoreHome(home);
+}
+
 } // namespace
 
 int runCoreBehaviorTests() {
@@ -206,5 +235,6 @@ int runCoreBehaviorTests() {
     testTrashExpiry();
     testRangeIndentationMatchesFullScan();
     testSerializeWithMultipleCodeBlocks();
+    testJsonKeysInsideBodyAreIgnored();
     return failures;
 }

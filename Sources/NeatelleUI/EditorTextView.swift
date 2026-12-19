@@ -123,30 +123,34 @@ private enum MarkdownPresentationAdapter {
     static func spans(from text: NSAttributedString) -> [CoreMarkdownSpan] {
         guard text.length > 0 else { return [] }
         var spans: [CoreMarkdownSpan] = []
+        spans.reserveCapacity(16)
         let fullRange = NSRange(location: 0, length: text.length)
-        let boolKeys: [(NSAttributedString.Key, String)] = [
-            (.neatelleBold, "bold"),
-            (.neatelleItalic, "italic"),
-            (.neatelleUnderline, "underline"),
-            (.neatelleStrike, "strike"),
-            (.neatelleInlineCode, "inlineCode")
-        ]
-        for (key, kind) in boolKeys {
-            text.enumerateAttribute(key, in: fullRange) { value, range, _ in
-                guard (value as? Bool) == true, range.length > 0 else { return }
+        // One pass over the attribute runs; the previous code walked the whole
+        // document once per attribute kind (seven passes per keystroke).
+        text.enumerateAttributes(in: fullRange, options: []) { attrs, range, _ in
+            guard range.length > 0 else { return }
+            let boolKeys: [(NSAttributedString.Key, String)] = [
+                (.neatelleBold, "bold"),
+                (.neatelleItalic, "italic"),
+                (.neatelleUnderline, "underline"),
+                (.neatelleStrike, "strike"),
+                (.neatelleInlineCode, "inlineCode")
+            ]
+            for (key, kind) in boolKeys where (attrs[key] as? Bool) == true {
                 spans.append(CoreMarkdownSpan(start: range.location, length: range.length, kind: kind, value: ""))
             }
+            if let level = attrs[.neatelleHeading] as? Int, (1...3).contains(level) {
+                spans.append(CoreMarkdownSpan(start: range.location, length: range.length, kind: "h\(level)", value: ""))
+            }
+            if let value = attrs[.neatelleCodeLanguage] {
+                let language = value as? String ?? "text"
+                spans.append(CoreMarkdownSpan(start: range.location, length: range.length, kind: "code", value: language))
+            }
+            if let value = attrs[.link] {
+                let destination = (value as? URL)?.absoluteString ?? String(describing: value)
+                spans.append(CoreMarkdownSpan(start: range.location, length: range.length, kind: "link", value: destination))
+            }
         }
-        text.enumerateAttribute(.neatelleHeading, in: fullRange) { value, range, _ in
-            guard let level = value as? Int, (1...3).contains(level), range.length > 0 else { return }
-            spans.append(CoreMarkdownSpan(start: range.location, length: range.length, kind: "h\(level)", value: ""))
-        }
-        text.enumerateAttribute(.neatelleCodeLanguage, in: fullRange) { value, range, _ in
-            guard let value, range.length > 0 else { return }
-            let lang = value as? String ?? "text"
-            spans.append(CoreMarkdownSpan(start: range.location, length: range.length, kind: "code", value: lang))
-        }
-        spans += linkSpans(from: text)
         return spans.sorted { $0.start == $1.start ? $0.kind < $1.kind : $0.start < $1.start }
     }
 

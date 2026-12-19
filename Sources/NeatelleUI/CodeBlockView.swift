@@ -38,6 +38,7 @@ final class CodeBlockAttachment: NSTextAttachment, @unchecked Sendable {
     private var cachedHeight: CGFloat = 0
     private var cachedHeightWidth: CGFloat = -1
 
+
     init(code: String, language: String, wrapLines: Bool = true, isCollapsed: Bool = false) {
         self.code = code
         self.language = CodeLanguage.canonicalId(for: language)
@@ -122,16 +123,12 @@ final class CodeBlockAttachment: NSTextAttachment, @unchecked Sendable {
     /// measured as soon as the block scrolls into view.
     @MainActor
     private func estimatedHeight(forWidth width: CGFloat) -> CGFloat {
-        let font = NSFont(name: "Menlo", size: 13.5) ?? NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
-        let lineHeight = ceil(font.ascender - font.descender + font.leading + 3)
-        let spaceWidth = (" " as NSString).size(withAttributes: [.font: font]).width
-        let digitWidth = ("0" as NSString).size(withAttributes: [.font: font]).width
         return CGFloat(NeatelleCore.estimateCodeBlockHeight(
             std.string(code),
             Double(width),
-            Double(lineHeight),
-            Double(spaceWidth),
-            Double(digitWidth)
+            Double(CodeBlockContainerView.codeLineHeight),
+            Double(CodeBlockContainerView.codeSpaceWidth),
+            Double(CodeBlockContainerView.codeDigitWidth)
         ))
     }
 
@@ -188,8 +185,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
     /// Grows with the line count so 3-4 digit numbers are never clipped.
     private var gutterWidth: CGFloat {
         let digits = String(max(1, cachedLineCount)).count
-        let digitWidth = ("0" as NSString).size(withAttributes: [.font: Self.vsCodeFont]).width
-        return max(38, ceil(digitWidth * CGFloat(digits)) + 20)
+        return max(38, ceil(CodeBlockContainerView.codeDigitWidth * CGFloat(digits)) + 20)
     }
 
     private let headerView = NSView()
@@ -224,8 +220,18 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
     private let warningPill = PassthroughView()
     private let warningLabel = WarningPillLabelView()
 
-    private static let vsCodeFont: NSFont = NSFont(name: "Menlo", size: 13.5)
+    static let vsCodeFont: NSFont = NSFont(name: "Menlo", size: 13.5)
         ?? NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+    /// Text metrics are expensive to query and constant for the fixed font.
+    static let codeSpaceWidth: CGFloat =
+        (" " as NSString).size(withAttributes: [.font: vsCodeFont]).width
+    static let codeDigitWidth: CGFloat =
+        ("0" as NSString).size(withAttributes: [.font: vsCodeFont]).width
+    static let codeLineHeight: CGFloat = {
+        let font = vsCodeFont
+        return ceil(font.ascender - font.descender + font.leading + 3)
+    }()
+
 
     init(attachment: CodeBlockAttachment) {
         self.attachment = attachment
@@ -914,7 +920,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
     /// scan of every line in the block.
     private func applyWrappedIndentation(in storage: NSTextStorage, range: NSRange, font: NSFont, lineSpacing: CGFloat) {
         guard attachment?.wrapLines == true else { return }
-        let spaceWidth = (" " as NSString).size(withAttributes: [.font: font]).width
+        let spaceWidth = CodeBlockContainerView.codeSpaceWidth
         guard spaceWidth > 0 else { return }
         var styles: [Int32: NSParagraphStyle] = [:]
         for line in NeatelleCore.lineIndentationColumnsInRange(
@@ -1217,7 +1223,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
     /// line's own leading whitespace instead of restarting at column zero.
     private func applyWrappedLineIndentation(in storage: NSTextStorage, font: NSFont, lineSpacing: CGFloat) {
         guard attachment?.wrapLines == true else { return }
-        let spaceWidth = (" " as NSString).size(withAttributes: [.font: font]).width
+        let spaceWidth = CodeBlockContainerView.codeSpaceWidth
         guard spaceWidth > 0 else { return }
         var styles: [Int32: NSParagraphStyle] = [:]
         for line in NeatelleCore.lineIndentationColumns(std.string(storage.string), 4) where line.columns > 0 {
