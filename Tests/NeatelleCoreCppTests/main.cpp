@@ -270,7 +270,8 @@ void testPortableHelpersAndUndo() {
     const auto defaults = NeatelleCore::defaultWritingPreferences();
     CHECK(defaults.fontFamily == "STIX Two Text");
     CHECK(defaults.fontSize == 24.0);
-    CHECK(defaults.editorMaxWidth == 760.0);
+    CHECK(defaults.editorMaxWidth == 820.0);
+    CHECK(defaults.paragraphSpacing == 1.0);
     CHECK(defaults.codeWordWrap == true);
 
     CHECK(NeatelleCore::formatBytes(512) == "512 B");

@@ -44,8 +44,8 @@ struct WritingPreferences {
     std::string fontFamily = "STIX Two Text";
     double fontSize = 24;
     double lineSpacing = 6;
-    double paragraphSpacing = 3;
-    double editorMaxWidth = 760;
+    double paragraphSpacing = 1;
+    double editorMaxWidth = 820;
     std::string textAlignment = "left";
     std::string appearance = "system";
     bool edgeRevealNotes = true;

@@ -70,8 +70,8 @@ final class AutosaveTests: XCTestCase {
         XCTAssertEqual(String(describing: NeatelleCore.fontFamilyString()), "STIX Two Text")
         XCTAssertEqual(NeatelleCore.fontSize(), 24)
         XCTAssertEqual(NeatelleCore.lineSpacing(), 6)
-        XCTAssertEqual(NeatelleCore.paragraphSpacing(), 3)
-        XCTAssertEqual(NeatelleCore.editorMaxWidth(), 760)
+        XCTAssertEqual(NeatelleCore.paragraphSpacing(), 1)
+        XCTAssertEqual(NeatelleCore.editorMaxWidth(), 820)
         XCTAssertEqual(String(describing: NeatelleCore.textAlignmentString()), "left")
         XCTAssertEqual(String(describing: NeatelleCore.appearanceString()), "system")
 
