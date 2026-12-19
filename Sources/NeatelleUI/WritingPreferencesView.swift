@@ -70,12 +70,13 @@ struct WritingPreferencesView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var lastRecordedPreferences: WritingPreferences?
     @State private var isApplyingUndo = false
+    @State private var cachedFontFamilies: [String] = []
 
     private var fontFamilies: [String] {
-        let available = NSFontManager.shared.availableFontFamilies.sorted()
-        return available.contains(preferences.fontFamily)
-            ? available
-            : ([preferences.fontFamily] + available).sorted()
+        let base = cachedFontFamilies.isEmpty ? [preferences.fontFamily] : cachedFontFamilies
+        return base.contains(preferences.fontFamily)
+            ? base
+            : ([preferences.fontFamily] + base).sorted()
     }
 
     private var hasModifiedSettings: Bool {
@@ -245,6 +246,9 @@ struct WritingPreferencesView: View {
         .background(colorScheme == .dark ? Color(white: 0.09) : Color(white: 0.96))
         .onAppear {
             lastRecordedPreferences = preferences
+            if cachedFontFamilies.isEmpty {
+                cachedFontFamilies = NSFontManager.shared.availableFontFamilies.sorted()
+            }
         }
         .onChange(of: preferences) { _, newValue in
             newValue.persist()

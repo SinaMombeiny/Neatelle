@@ -18,7 +18,7 @@ I built the core engine (`NeatelleCore`) in C++ to keep memory usage low and per
 
 ## Install on macOS
 
-Requires **macOS 13.0 or later** on **Apple silicon** (`arm64`).
+Requires **macOS 14.0 or later** on **Apple silicon** (`arm64`).
 
 1. Download `Neatelle-<version>-MacOS.pkg` from [GitHub Releases](../../releases).
 2. Double-click the `.pkg` to install `Neatelle.app` into `/Applications`.

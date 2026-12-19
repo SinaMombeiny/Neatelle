@@ -116,7 +116,9 @@ struct NeatelleApp: App {
         _ = NeatelleCore.runInstallerIfNeeded()
         NeatelleCore.initialize()
         NeatelleCore.checkForUpdatesOnLaunch()
-        Self.removeCustomICloudFolderIconIfNeeded()
+        Task.detached(priority: .background) {
+            Self.removeCustomICloudFolderIconIfNeeded()
+        }
         _preferences = State(initialValue: WritingPreferences.load())
         _noteFontSize = State(initialValue: NeatelleCore.noteFontSize())
         Task { @MainActor in
@@ -326,7 +328,7 @@ struct NeatelleApp: App {
         }
     }
 
-    private static func removeCustomICloudFolderIconIfNeeded() {
+    private nonisolated static func removeCustomICloudFolderIconIfNeeded() {
         let iCloudFolder = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/Neatelle", isDirectory: true)
         guard FileManager.default.fileExists(atPath: iCloudFolder.path) else { return }
@@ -830,9 +832,19 @@ struct ContentView: View {
         refreshNotes()
     }
 
-    private func refreshNotes() {
+    private func refreshActiveNotes() {
+        // A pending targeted refresh is superseded by a full one.
+        pendingLibraryRefresh?.cancel()
         notes = NeatelleCore.notesList().map(NoteSummary.init(cpp:))
+    }
+
+    private func refreshDeletedNotes() {
         deletedNotes = NeatelleCore.deletedNotesList().map(DeletedNoteSummary.init(cpp:))
+    }
+
+    private func refreshNotes() {
+        refreshActiveNotes()
+        refreshDeletedNotes()
     }
 
     private func scheduleNotesRefresh() {
@@ -840,9 +852,21 @@ struct ContentView: View {
         pendingLibraryRefresh = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
-            // Typing only changes the active note's summary. Reloading the trash
-            // here re-read and parsed every deleted note on each typing pause.
-            notes = NeatelleCore.notesList().map(NoteSummary.init(cpp:))
+            // Typing only changes the active note's summary. Rebuilding the
+            // whole list re-read and re-mapped every note on each pause, so
+            // update just that row (and keep the core's sort order).
+            let updated = NoteSummary(cpp: NeatelleCore.activeNoteSummary())
+            guard !updated.id.isEmpty else { return }
+            if let index = notes.firstIndex(where: { $0.id == updated.id }) {
+                notes[index] = updated
+            } else {
+                notes.append(updated)
+            }
+            notes.sort { left, right in
+                if left.pinned != right.pinned { return left.pinned }
+                if left.modifiedAt != right.modifiedAt { return left.modifiedAt > right.modifiedAt }
+                return left.title < right.title
+            }
         }
     }
 
@@ -900,7 +924,7 @@ struct ContentView: View {
         activeNote = createdIdentifier
         documentText = ""
         noteFontSize = 0
-        refreshNotes()
+        refreshActiveNotes()
         NeatelleLogger.log(.info, category: "Notes", "Created note \(createdIdentifier)")
         registerCreateNoteUndo(createdId: createdIdentifier, previousActiveId: previousActive)
     }
@@ -942,14 +966,9 @@ struct ContentView: View {
     }
 
     private func readBody(for identifier: String) -> String? {
-        let previous = activeNote
-        guard identifier != previous else { return documentText }
-        guard NeatelleCore.selectNote(std.string(identifier)) else { return nil }
-        let captured = String(NeatelleCore.bodyString())
-        if !previous.isEmpty {
-            _ = NeatelleCore.selectNote(std.string(previous))
-        }
-        return captured
+        guard identifier != activeNote else { return documentText }
+        let body = String(NeatelleCore.noteBodyString(std.string(identifier)))
+        return body.isEmpty ? nil : body
     }
 
     private func selectNote(_ identifier: String) {
@@ -959,13 +978,13 @@ struct ContentView: View {
         activeNote = identifier
         documentText = String(NeatelleCore.bodyString())
         noteFontSize = NeatelleCore.noteFontSize()
-        refreshNotes()
+        refreshActiveNotes()
         NeatelleLogger.log(.info, category: "Notes", "Selected note \(identifier) (\(documentText.utf8.count) B)")
     }
 
     private func toggleNotePin(_ identifier: String, pinned: Bool) {
         guard NeatelleCore.setNotePinned(std.string(identifier), pinned) else { return }
-        refreshNotes()
+        refreshActiveNotes()
         let manager = undoController.undoManager
         manager.setActionName(pinned ? "Pin Note" : "Unpin Note")
         manager.registerUndo(withTarget: manager) { _ in
@@ -980,7 +999,7 @@ struct ContentView: View {
         if identifier == activeNote {
             documentText = String(NeatelleCore.bodyString())
         }
-        refreshNotes()
+        refreshActiveNotes()
     }
 
     private func deleteNote(_ identifier: String) {
@@ -1089,7 +1108,7 @@ struct ContentView: View {
             deletedNotePreviewText = ""
         }
         guard NeatelleCore.permanentlyDeleteNote(std.string(identifier)) else { return }
-        refreshNotes()
+        refreshDeletedNotes()
     }
 
     private func insertLink(_ destination: String, for request: LinkRequest) {

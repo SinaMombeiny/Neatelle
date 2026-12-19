@@ -1,4 +1,5 @@
 #include "NeatelleCore.hpp"
+#include "JsonSupport.hpp"
 
 #if defined(__APPLE__)
 #include <fcntl.h>
@@ -10,7 +11,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -27,9 +27,12 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
+
+namespace Json = NeatelleCore::Json;
 
 struct Document {
     std::string title;
@@ -54,6 +57,10 @@ std::string currentNoteIdentifier;
 long long currentNoteModifiedAt = 0;
 std::set<std::string> pinnedNoteIdentifiers;
 std::unordered_map<std::string, NeatelleCore::NoteSummaryItem> summaryCache;
+std::unordered_map<std::string, std::size_t> noteFileSizes;
+std::size_t cachedTrashCount = 0;
+std::size_t cachedTrashBytes = 0;
+std::size_t cachedTotalNotesBytes = 0;
 WritingPreferences preferences;
 std::mutex documentMutex;
 std::condition_variable saveCondition;
@@ -64,7 +71,28 @@ bool preferencesDirty = false;
 bool saveScheduled = false;
 bool stopAutosave = false;
 std::chrono::steady_clock::time_point saveDeadline{};
+/// Bumped by every document/preferences mutation. A save that finishes
+/// writing an older snapshot leaves the dirty flag set when the generation
+/// moved on, so later edits are never lost.
+std::uint64_t documentGeneration = 0;
+std::uint64_t preferencesGeneration = 0;
+/// Serializes the disk-write phase between the autosave thread and explicit
+/// saves. Always taken after documentMutex is released (or while holding it,
+/// never the other way around).
+std::mutex saveIOMutex;
+/// Leaf state for write ordering: an older plan must never overwrite a newer
+/// one, and a deleted note must never be rewritten by a stale plan.
+std::mutex saveStateMutex;
+std::uint64_t newestPlanGeneration = 0;
+std::uint64_t newestPreferencesPlanGeneration = 0;
+std::unordered_set<std::string> retiredNoteIdentifiers;
 std::atomic<NeatelleCore::LogCallback> logCallback{nullptr};
+
+/// Test-only hook: when armed, writeAtomically blocks before touching the
+/// disk so tests can prove reads proceed while a save is in flight.
+std::atomic<bool> writeGateArmed{false};
+std::atomic<bool> writeGateReached{false};
+std::atomic<bool> writeGateReleased{false};
 
 constexpr int kLogInfo = 1;
 constexpr int kLogWarn = 2;
@@ -91,140 +119,19 @@ bool isValidIdentifier(std::string_view id) {
     });
 }
 
-std::string jsonEscape(std::string_view value) {
-    std::string escaped;
-    escaped.reserve(value.size());
-    for (unsigned char character : value) {
-        switch (character) {
-        case '"': escaped += "\\\""; break;
-        case '\\': escaped += "\\\\"; break;
-        case '\b': escaped += "\\b"; break;
-        case '\f': escaped += "\\f"; break;
-        case '\n': escaped += "\\n"; break;
-        case '\r': escaped += "\\r"; break;
-        case '\t': escaped += "\\t"; break;
-        default:
-            if (character < 0x20) {
-                constexpr char hex[] = "0123456789abcdef";
-                escaped += "\\u00";
-                escaped += hex[character >> 4];
-                escaped += hex[character & 0x0f];
-            } else {
-                escaped += static_cast<char>(character);
-            }
-        }
-    }
-    return escaped;
-}
-
-std::string jsonUnescape(std::string_view value) {
-    std::string result;
-    result.reserve(value.size());
-    for (size_t index = 0; index < value.size(); ++index) {
-        if (value[index] != '\\' || index + 1 >= value.size()) {
-            result += value[index];
-            continue;
-        }
-        ++index;
-        switch (value[index]) {
-        case '"': result += '"'; break;
-        case '\\': result += '\\'; break;
-        case '/': result += '/'; break;
-        case 'b': result += '\b'; break;
-        case 'f': result += '\f'; break;
-        case 'n': result += '\n'; break;
-        case 'r': result += '\r'; break;
-        case 't': result += '\t'; break;
-        case 'u':
-            if (index + 4 < value.size()) {
-                unsigned int codepoint = 0;
-                const auto *begin = value.data() + index + 1;
-                const auto [ptr, ec] = std::from_chars(begin, begin + 4, codepoint, 16);
-                if (ec == std::errc{} && ptr == begin + 4) {
-                    if (codepoint < 0x80) {
-                        result += static_cast<char>(codepoint);
-                    } else if (codepoint < 0x800) {
-                        result += static_cast<char>(0xc0 | (codepoint >> 6));
-                        result += static_cast<char>(0x80 | (codepoint & 0x3f));
-                    } else {
-                        result += static_cast<char>(0xe0 | (codepoint >> 12));
-                        result += static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f));
-                        result += static_cast<char>(0x80 | (codepoint & 0x3f));
-                    }
-                }
-                index += 4;
-            }
-            break;
-        default: result += value[index]; break;
-        }
-    }
-    return result;
-}
-
-std::string jsonStringValue(std::string_view json, std::string_view key) {
-    const std::string needle = "\"" + std::string(key) + "\"";
-    size_t keyPosition = json.find(needle);
-    if (keyPosition == std::string_view::npos) return {};
-    size_t colon = json.find(':', keyPosition + needle.size());
-    if (colon == std::string_view::npos) return {};
-    size_t openingQuote = json.find('"', colon + 1);
-    if (openingQuote == std::string_view::npos) return {};
-    size_t closingQuote = openingQuote + 1;
-    bool escaped = false;
-    for (; closingQuote < json.size(); ++closingQuote) {
-        if (json[closingQuote] == '\\' && !escaped) {
-            escaped = true;
-            continue;
-        }
-        if (json[closingQuote] == '"' && !escaped) break;
-        escaped = false;
-    }
-    if (closingQuote >= json.size()) return {};
-    return jsonUnescape(json.substr(openingQuote + 1, closingQuote - openingQuote - 1));
-}
-
-double jsonNumberValue(std::string_view json, std::string_view key, double fallback) {
-    const std::string needle = "\"" + std::string(key) + "\"";
-    const size_t keyPosition = json.find(needle);
-    if (keyPosition == std::string_view::npos) return fallback;
-    const size_t colon = json.find(':', keyPosition + needle.size());
-    if (colon == std::string_view::npos) return fallback;
-    size_t start = colon + 1;
-    while (start < json.size() && (json[start] == ' ' || json[start] == '\n' || json[start] == '\r' || json[start] == '\t')) {
-        ++start;
-    }
-    size_t end = start;
-    while (end < json.size() && (end - start) < 63) {
-        const char ch = json[end];
-        if ((ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E') {
-            ++end;
-        } else {
-            break;
-        }
-    }
-    if (end == start) return fallback;
-    char buf[64];
-    std::memcpy(buf, json.data() + start, end - start);
-    buf[end - start] = '\0';
-    char *parsedEnd = nullptr;
-    const double value = std::strtod(buf, &parsedEnd);
-    if (parsedEnd == buf || !std::isfinite(value)) return fallback;
-    return value;
-}
-
 Document parseDocument(std::string_view json) {
     Document parsed;
     size_t firstObject = json.find('{');
     if (firstObject == std::string_view::npos) return parsed;
     const auto obj = json.substr(firstObject);
-    parsed.title = jsonStringValue(obj, "title");
-    parsed.body = jsonStringValue(obj, "body");
-    const double fs = jsonNumberValue(obj, "fontSize", 0.0);
+    parsed.title = Json::stringValue(obj, "title");
+    parsed.body = Json::stringValue(obj, "body");
+    const double fs = Json::numberValue(obj, "fontSize", 0.0);
     parsed.fontSize = fs > 0.0 ? std::clamp(fs, 9.0, 48.0) : 0.0;
     return parsed;
 }
 
-std::filesystem::path storageDirectory() {
+std::filesystem::path resolveStorageDirectory() {
 #if defined(_WIN32)
     if (const char *appData = std::getenv("APPDATA"); appData != nullptr && *appData != '\0') {
         return std::filesystem::path(appData) / "Neatelle";
@@ -254,6 +161,23 @@ std::filesystem::path storageDirectory() {
     return std::filesystem::temp_directory_path() / "Neatelle";
 }
 
+std::filesystem::path &storageDirectoryCache() {
+    static std::filesystem::path cached;
+    return cached;
+}
+
+const std::filesystem::path &storageDirectory() {
+    auto &cached = storageDirectoryCache();
+    if (cached.empty()) cached = resolveStorageDirectory();
+    return cached;
+}
+
+/// Drops the resolved path so a later initialize() re-resolves from the
+/// current environment (tests and embedders may change HOME between runs).
+void invalidateStorageDirectory() {
+    storageDirectoryCache().clear();
+}
+
 std::filesystem::path storageFile() { return storageDirectory() / "Document.json"; }
 std::filesystem::path notesDirectory() { return storageDirectory() / "Notes"; }
 std::filesystem::path noteFile(const std::string &identifier) { return notesDirectory() / (identifier + ".json"); }
@@ -264,9 +188,17 @@ std::filesystem::path pinnedNotesFile() { return storageDirectory() / "PinnedNot
 std::filesystem::path preferencesFile() { return storageDirectory() / "Preferences.json"; }
 
 std::string readFile(const std::filesystem::path &path) {
-    std::ifstream stream(path, std::ios::binary);
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
     if (!stream) return {};
-    return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+    const std::streampos endPos = stream.tellg();
+    if (endPos <= 0) return {};
+    std::string contents;
+    contents.resize(static_cast<std::size_t>(endPos));
+    stream.seekg(0, std::ios::beg);
+    if (!stream.read(contents.data(), endPos)) {
+        contents.resize(static_cast<std::size_t>(std::max<std::streamsize>(0, stream.gcount())));
+    }
+    return contents;
 }
 
 std::string makeNoteIdentifier() {
@@ -276,11 +208,11 @@ std::string makeNoteIdentifier() {
 }
 
 long long modifiedAt(std::string_view json) {
-    return static_cast<long long>(jsonNumberValue(json, "modifiedAt", 0));
+    return static_cast<long long>(Json::numberValue(json, "modifiedAt", 0));
 }
 
 long long deletedAt(std::string_view json) {
-    return static_cast<long long>(jsonNumberValue(json, "deletedAt", 0));
+    return static_cast<long long>(Json::numberValue(json, "deletedAt", 0));
 }
 
 std::string stripMarkdownForTitle(std::string line) {
@@ -367,14 +299,36 @@ void updateSummaryCacheLocked(const std::string &identifier, const Document &doc
     };
 }
 
+void setCachedNoteSizeLocked(const std::string &identifier, std::size_t size) {
+    auto it = noteFileSizes.find(identifier);
+    if (it != noteFileSizes.end()) {
+        cachedTotalNotesBytes -= it->second;
+        it->second = size;
+    } else {
+        noteFileSizes.emplace(identifier, size);
+    }
+    cachedTotalNotesBytes += size;
+}
+
+void removeCachedNoteSizeLocked(const std::string &identifier) {
+    auto it = noteFileSizes.find(identifier);
+    if (it != noteFileSizes.end()) {
+        cachedTotalNotesBytes -= it->second;
+        noteFileSizes.erase(it);
+    }
+}
+
 void rebuildSummaryCacheLocked() {
     summaryCache.clear();
+    noteFileSizes.clear();
+    cachedTotalNotesBytes = 0;
     std::error_code error;
     if (std::filesystem::exists(notesDirectory(), error)) {
         for (const auto &entry : std::filesystem::directory_iterator(notesDirectory(), error)) {
             if (error || !entry.is_regular_file() || entry.path().extension() != ".json") continue;
             const std::string identifier = entry.path().stem().string();
             const std::string contents = readFile(entry.path());
+            setCachedNoteSizeLocked(identifier, contents.size());
             const Document note = parseDocument(contents);
             updateSummaryCacheLocked(identifier, note, modifiedAt(contents));
         }
@@ -385,6 +339,12 @@ void rebuildSummaryCacheLocked() {
 }
 
 bool writeAtomically(const std::filesystem::path &destination, std::string_view contents) {
+    if (writeGateArmed.load(std::memory_order_acquire)) {
+        writeGateReached.store(true, std::memory_order_release);
+        while (!writeGateReleased.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
     std::error_code error;
     std::filesystem::create_directories(destination.parent_path(), error);
     if (error) {
@@ -413,8 +373,15 @@ bool writeAtomically(const std::filesystem::path &destination, std::string_view 
         }
         written += static_cast<size_t>(count);
     }
-    if (::fcntl(fd, F_FULLFSYNC) != 0) {
-        ::fsync(fd);
+    // The rename below is atomic, so a plain fsync is enough for crash
+    // consistency; F_FULLFSYNC costs tens of milliseconds per write and ran
+    // on every autosave while the document lock was held.
+    if (::fsync(fd) != 0) {
+        const int err = errno;
+        ::close(fd);
+        std::filesystem::remove(temporary, error);
+        coreLog(kLogError, "CoreStorage", "fsync failed for " + destination.filename().string() + ": " + std::strerror(err));
+        return false;
     }
     ::close(fd);
 #else
@@ -461,9 +428,9 @@ void loadPreferencesLocked() {
     const std::string stored = readFile(preferencesFile());
     if (stored.empty()) return;
 
-    const std::string family = jsonStringValue(stored, "fontFamily");
-    const std::string alignment = jsonStringValue(stored, "textAlignment");
-    const std::string colorScheme = jsonStringValue(stored, "appearance");
+    const std::string family = Json::stringValue(stored, "fontFamily");
+    const std::string alignment = Json::stringValue(stored, "textAlignment");
+    const std::string colorScheme = Json::stringValue(stored, "appearance");
     if (!family.empty() && family.size() <= 200) preferences.fontFamily = family;
     if (alignment == "left" || alignment == "center" || alignment == "right" || alignment == "justified") {
         preferences.textAlignment = alignment;
@@ -471,15 +438,22 @@ void loadPreferencesLocked() {
     if (colorScheme == "light" || colorScheme == "dark" || colorScheme == "system") {
         preferences.appearance = colorScheme;
     }
-    preferences.edgeRevealNotes = jsonNumberValue(stored, "edgeRevealNotes", preferences.edgeRevealNotes ? 1.0 : 0.0) != 0.0;
-    preferences.codeWordWrap = jsonNumberValue(stored, "codeWordWrap", preferences.codeWordWrap ? 1.0 : 0.0) != 0.0;
-    preferences.fontSize = std::clamp(jsonNumberValue(stored, "fontSize", preferences.fontSize), 9.0, 48.0);
-    preferences.lineSpacing = std::clamp(jsonNumberValue(stored, "lineSpacing", preferences.lineSpacing), 0.0, 16.0);
-    preferences.paragraphSpacing = std::clamp(jsonNumberValue(stored, "paragraphSpacing", preferences.paragraphSpacing), 0.0, 40.0);
-    preferences.editorMaxWidth = std::clamp(jsonNumberValue(stored, "editorMaxWidth", preferences.editorMaxWidth), 440.0, 1600.0);
+    preferences.edgeRevealNotes = Json::numberValue(stored, "edgeRevealNotes", preferences.edgeRevealNotes ? 1.0 : 0.0) != 0.0;
+    preferences.codeWordWrap = Json::numberValue(stored, "codeWordWrap", preferences.codeWordWrap ? 1.0 : 0.0) != 0.0;
+    preferences.fontSize = std::clamp(Json::numberValue(stored, "fontSize", preferences.fontSize), 9.0, 48.0);
+    preferences.lineSpacing = std::clamp(Json::numberValue(stored, "lineSpacing", preferences.lineSpacing), 0.0, 16.0);
+    preferences.paragraphSpacing = std::clamp(Json::numberValue(stored, "paragraphSpacing", preferences.paragraphSpacing), 0.0, 40.0);
+    preferences.editorMaxWidth = std::clamp(Json::numberValue(stored, "editorMaxWidth", preferences.editorMaxWidth), 440.0, 1600.0);
 }
 
+/// When the trash was last scanned; repeated sidebar refreshes re-read every
+/// trashed note, so expiry runs at initialize and at most hourly after.
+std::chrono::steady_clock::time_point lastTrashPurge{};
+
 void purgeExpiredTrashLocked() {
+    lastTrashPurge = std::chrono::steady_clock::now();
+    cachedTrashCount = 0;
+    cachedTrashBytes = 0;
     std::error_code error;
     if (!std::filesystem::exists(trashDirectory(), error)) return;
     const long long now = currentEpochSeconds();
@@ -491,6 +465,9 @@ void purgeExpiredTrashLocked() {
         const long long deleted = deletedAt(contents);
         if (deleted > 0 && (now - deleted) >= kTrashRetentionSeconds) {
             expired.push_back(entry.path());
+        } else {
+            ++cachedTrashCount;
+            cachedTrashBytes += contents.size();
         }
     }
     for (const auto &path : expired) {
@@ -498,52 +475,169 @@ void purgeExpiredTrashLocked() {
     }
 }
 
+void purgeExpiredTrashIfDueLocked() {
+    const auto now = std::chrono::steady_clock::now();
+    if (lastTrashPurge.time_since_epoch().count() != 0 && now - lastTrashPurge < std::chrono::hours(1)) return;
+    purgeExpiredTrashLocked();
+}
+
 std::string serializeDocumentJSON(const Document &doc, long long modifiedSeconds) {
-    std::string json = "{\"title\":\"" + jsonEscape(doc.title) +
-        "\",\"body\":\"" + jsonEscape(doc.body) +
-        "\",\"modifiedAt\":" + std::to_string(modifiedSeconds);
+    std::string json;
+    json.reserve(doc.title.size() + doc.body.size() + 96);
+    json += "{\"title\":\"";
+    json += Json::escape(doc.title);
+    json += "\",\"body\":\"";
+    json += Json::escape(doc.body);
+    json += "\",\"modifiedAt\":";
+    json += std::to_string(modifiedSeconds);
     if (doc.fontSize > 0.0) {
-        json += ",\"fontSize\":" + std::to_string(doc.fontSize);
+        json += ",\"fontSize\":";
+        json += std::to_string(doc.fontSize);
     }
     json += '}';
     return json;
 }
 
-bool saveDocumentLocked() {
-    if (!documentDirty) return true;
-    const long long seconds = currentNoteModifiedAt > 0 ? currentNoteModifiedAt : currentEpochSeconds();
-    currentNoteModifiedAt = seconds;
-    const std::string json = serializeDocumentJSON(document, seconds);
-    if (currentNoteIdentifier.empty()) return false;
-    std::error_code error;
-    std::filesystem::create_directories(notesDirectory(), error);
-    if (error || !writeAtomically(noteFile(currentNoteIdentifier), json)) return false;
-    if (!writeAtomically(storageFile(), json)) return false;
-    if (!writeAtomically(activeNoteFile(), currentNoteIdentifier)) return false;
-    documentDirty = false;
-    return true;
+/// Everything a save has to write, snapshotted under the document lock so
+/// the disk I/O can run without blocking readers or the main thread.
+struct SavePlan {
+    bool documentDirty{false};
+    bool preferencesDirty{false};
+    std::uint64_t documentGeneration{};
+    std::uint64_t preferencesGeneration{};
+    std::string noteIdentifier;
+    std::string documentJSON;
+    std::string preferencesJSON;
+    bool writeMirrorDocument{false};
+    bool writeActiveNote{false};
+
+    bool empty() const { return !documentDirty && !preferencesDirty; }
+};
+
+/// Writes the plan's files. Runs on the autosave thread without the
+/// document lock held; callers re-lock afterwards to update the caches.
+bool performSaveWrites(const SavePlan &plan) {
+    bool ok = true;
+    bool writeNote = plan.documentDirty;
+    bool writeMirror = plan.writeMirrorDocument;
+    bool writeActive = plan.writeActiveNote;
+    bool writePreferences = plan.preferencesDirty;
+    {
+        std::lock_guard stateLock(saveStateMutex);
+        // Skipping is safe: a newer plan carries the current state, and
+        // settleSaveLocked reschedules when it sees the generation moved on.
+        if (plan.documentGeneration < newestPlanGeneration) {
+            writeNote = false;
+            writeMirror = false;
+            writeActive = false;
+        }
+        if (plan.preferencesGeneration < newestPreferencesPlanGeneration) {
+            writePreferences = false;
+        }
+        // A deleted note must never be rewritten by a stale plan.
+        if (retiredNoteIdentifiers.contains(plan.noteIdentifier)) {
+            writeNote = false;
+            writeMirror = false;
+        }
+    }
+    if (writeNote) {
+        std::error_code error;
+        std::filesystem::create_directories(notesDirectory(), error);
+        if (error || !writeAtomically(noteFile(plan.noteIdentifier), plan.documentJSON)) {
+            ok = false;
+        }
+    }
+    if (ok && writeMirror && !writeAtomically(storageFile(), plan.documentJSON)) {
+        ok = false;
+    }
+    if (ok && writeActive && !writeAtomically(activeNoteFile(), plan.noteIdentifier)) {
+        ok = false;
+    }
+    if (ok && writePreferences && !writeAtomically(preferencesFile(), plan.preferencesJSON)) {
+        ok = false;
+    }
+    return ok;
 }
 
-bool savePreferencesLocked() {
-    if (!preferencesDirty) return true;
-    const std::string json = "{\"fontFamily\":\"" + jsonEscape(preferences.fontFamily) +
-        "\",\"fontSize\":" + std::to_string(preferences.fontSize) +
-        ",\"lineSpacing\":" + std::to_string(preferences.lineSpacing) +
-        ",\"paragraphSpacing\":" + std::to_string(preferences.paragraphSpacing) +
-        ",\"editorMaxWidth\":" + std::to_string(preferences.editorMaxWidth) +
-        ",\"textAlignment\":\"" + jsonEscape(preferences.textAlignment) +
-        "\",\"appearance\":\"" + jsonEscape(preferences.appearance) +
-        "\",\"edgeRevealNotes\":" + (preferences.edgeRevealNotes ? "1" : "0") +
-        ",\"codeWordWrap\":" + (preferences.codeWordWrap ? "1" : "0") + "}";
-    if (!writeAtomically(preferencesFile(), json)) return false;
-    preferencesDirty = false;
-    return true;
+/// Marks the plan's work as saved unless newer edits arrived while the I/O
+/// was running.
+void settleSaveLocked(const SavePlan &plan, bool ok) {
+    bool needsRetry = false;
+    if (ok) {
+        if (plan.documentDirty) {
+            if (documentGeneration == plan.documentGeneration) {
+                setCachedNoteSizeLocked(plan.noteIdentifier, plan.documentJSON.size());
+                documentDirty = false;
+            } else {
+                // Newer edits arrived mid-save; make sure they get written.
+                needsRetry = true;
+            }
+        }
+        if (plan.preferencesDirty) {
+            if (preferencesGeneration == plan.preferencesGeneration) {
+                preferencesDirty = false;
+            } else {
+                needsRetry = true;
+            }
+        }
+    } else {
+        coreLog(kLogWarn, "CoreAutosave", "Autosave failed; retrying");
+        needsRetry = plan.documentDirty || plan.preferencesDirty;
+    }
+    if (needsRetry) {
+        saveScheduled = true;
+        saveDeadline = std::chrono::steady_clock::now() + autosaveDelay;
+        // Wake the worker: it may be waiting for the old deadline, or idle.
+        saveCondition.notify_one();
+    }
+}
+
+SavePlan prepareSaveLocked() {
+    SavePlan plan;
+    plan.documentGeneration = documentGeneration;
+    plan.preferencesGeneration = preferencesGeneration;
+    plan.documentDirty = documentDirty && !currentNoteIdentifier.empty();
+    plan.preferencesDirty = preferencesDirty;
+
+    if (plan.documentDirty) {
+        const long long seconds = currentNoteModifiedAt > 0 ? currentNoteModifiedAt : currentEpochSeconds();
+        currentNoteModifiedAt = seconds;
+        plan.noteIdentifier = currentNoteIdentifier;
+        plan.documentJSON = serializeDocumentJSON(document, seconds);
+        // Compare each mirror against its own file: a partially failed save
+        // may have updated one and not the other.
+        plan.writeMirrorDocument = readFile(storageFile()) != plan.documentJSON;
+        plan.writeActiveNote = readFile(activeNoteFile()) != plan.noteIdentifier;
+    }
+    if (plan.preferencesDirty) {
+        plan.preferencesJSON = "{\"fontFamily\":\"" + Json::escape(preferences.fontFamily) +
+            "\",\"fontSize\":" + std::to_string(preferences.fontSize) +
+            ",\"lineSpacing\":" + std::to_string(preferences.lineSpacing) +
+            ",\"paragraphSpacing\":" + std::to_string(preferences.paragraphSpacing) +
+            ",\"editorMaxWidth\":" + std::to_string(preferences.editorMaxWidth) +
+            ",\"textAlignment\":\"" + Json::escape(preferences.textAlignment) +
+            "\",\"appearance\":\"" + Json::escape(preferences.appearance) +
+            "\",\"edgeRevealNotes\":" + (preferences.edgeRevealNotes ? "1" : "0") +
+            ",\"codeWordWrap\":" + (preferences.codeWordWrap ? "1" : "0") + "}";
+    }
+    {
+        std::lock_guard stateLock(saveStateMutex);
+        newestPlanGeneration = std::max(newestPlanGeneration, plan.documentGeneration);
+        newestPreferencesPlanGeneration = std::max(newestPreferencesPlanGeneration, plan.preferencesGeneration);
+    }
+    return plan;
 }
 
 bool saveDirtyLocked() {
-    const bool documentSaved = saveDocumentLocked();
-    const bool preferencesSaved = savePreferencesLocked();
-    return documentSaved && preferencesSaved;
+    const SavePlan plan = prepareSaveLocked();
+    if (plan.empty()) return true;
+    bool ok = false;
+    {
+        std::lock_guard ioLock(saveIOMutex);
+        ok = performSaveWrites(plan);
+    }
+    settleSaveLocked(plan, ok);
+    return ok;
 }
 
 void autosaveWorker() {
@@ -551,6 +645,8 @@ void autosaveWorker() {
     while (true) {
         saveCondition.wait(lock, [] { return stopAutosave || saveScheduled; });
         if (stopAutosave) {
+            // Final flush on shutdown; blocking here is fine.
+            saveScheduled = false;
             saveDirtyLocked();
             return;
         }
@@ -560,17 +656,24 @@ void autosaveWorker() {
             return stopAutosave || saveDeadline != deadline;
         });
         if (stopAutosave) {
+            saveScheduled = false;
             saveDirtyLocked();
             return;
         }
         if (interrupted) continue;
 
         saveScheduled = false;
-        if (!saveDirtyLocked()) {
-            coreLog(kLogWarn, "CoreAutosave", "Autosave failed; retrying");
-            saveScheduled = true;
-            saveDeadline = std::chrono::steady_clock::now() + autosaveDelay;
+        // Snapshot under the lock, write without it, then settle.
+        const SavePlan plan = prepareSaveLocked();
+        if (plan.empty()) continue;
+        lock.unlock();
+        bool ok = false;
+        {
+            std::lock_guard ioLock(saveIOMutex);
+            ok = performSaveWrites(plan);
         }
+        lock.lock();
+        settleSaveLocked(plan, ok);
     }
 }
 
@@ -607,6 +710,13 @@ void initialize() {
     preferences = WritingPreferences{};
     summaryCache.clear();
     documentDirty = false;
+    ++documentGeneration;
+    {
+        std::lock_guard stateLock(saveStateMutex);
+        newestPlanGeneration = 0;
+        newestPreferencesPlanGeneration = 0;
+        retiredNoteIdentifiers.clear();
+    }
     preferencesDirty = false;
     saveScheduled = false;
 
@@ -659,13 +769,23 @@ void initialize() {
         document = parseDocument(contents);
         currentNoteModifiedAt = modifiedAt(contents);
     } else if (!notePaths.empty()) {
-        const auto selected = std::ranges::max_element(notePaths, [](const auto &left, const auto &right) {
-            return modifiedAt(readFile(left)) < modifiedAt(readFile(right));
-        });
-        currentNoteIdentifier = selected->stem().string();
-        const std::string contents = readFile(*selected);
-        document = parseDocument(contents);
-        currentNoteModifiedAt = modifiedAt(contents);
+        // Read each note once: a max_element comparator re-read the files on
+        // every comparison.
+        std::filesystem::path selected;
+        long long selectedModified = -1;
+        std::string selectedContents;
+        for (const auto &path : notePaths) {
+            std::string contents = readFile(path);
+            const long long modified = modifiedAt(contents);
+            if (modified > selectedModified) {
+                selectedModified = modified;
+                selected = path;
+                selectedContents = std::move(contents);
+            }
+        }
+        currentNoteIdentifier = selected.stem().string();
+        document = parseDocument(selectedContents);
+        currentNoteModifiedAt = modifiedAt(selectedContents);
         writeAtomically(activeNoteFile(), currentNoteIdentifier);
     } else {
         std::string stored = readFile(storageFile());
@@ -676,8 +796,9 @@ void initialize() {
         if (currentNoteModifiedAt <= 0) currentNoteModifiedAt = currentEpochSeconds();
         currentNoteIdentifier = makeNoteIdentifier();
         documentDirty = true;
+        ++documentGeneration;
         scheduleSaveLocked();
-        saveDocumentLocked();
+        saveDirtyLocked();
     }
 
     purgeExpiredTrashLocked();
@@ -686,14 +807,18 @@ void initialize() {
     coreLog(kLogInfo, "Core", "Initialized (notes=" + std::to_string(summaryCache.size()) + ", active=" + currentNoteIdentifier + ")");
 }
 
-std::string titleString() {
-    std::lock_guard<std::mutex> lock(documentMutex);
-    return document.title;
-}
-
 std::string bodyString() {
     std::lock_guard<std::mutex> lock(documentMutex);
     return document.body;
+}
+
+std::string noteBodyString(const std::string &identifier) {
+    if (!isValidIdentifier(identifier)) return {};
+    std::lock_guard<std::mutex> lock(documentMutex);
+    if (identifier == currentNoteIdentifier) return document.body;
+    const std::string contents = readFile(noteFile(identifier));
+    if (contents.empty()) return {};
+    return parseDocument(contents).body;
 }
 
 std::vector<NoteSummaryItem> notesList() {
@@ -718,6 +843,16 @@ std::string activeNoteIdString() {
     return currentNoteIdentifier;
 }
 
+NoteSummaryItem activeNoteSummary() {
+    std::lock_guard<std::mutex> lock(documentMutex);
+    const auto found = summaryCache.find(currentNoteIdentifier);
+    if (found == summaryCache.end()) return {};
+    NoteSummaryItem item = found->second;
+    item.active = true;
+    item.pinned = pinnedNoteIdentifiers.contains(currentNoteIdentifier);
+    return item;
+}
+
 std::string createNoteString() {
     std::lock_guard<std::mutex> lock(documentMutex);
     if (!saveDirtyLocked()) {
@@ -728,9 +863,10 @@ std::string createNoteString() {
     document = Document{};
     currentNoteModifiedAt = currentEpochSeconds();
     documentDirty = true;
+    ++documentGeneration;
     writeAtomically(activeNoteFile(), currentNoteIdentifier);
     scheduleSaveLocked();
-    saveDocumentLocked();
+    saveDirtyLocked();
     updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
     coreLog(kLogInfo, "Core", "Created note " + currentNoteIdentifier);
     return currentNoteIdentifier;
@@ -753,6 +889,7 @@ bool selectNote(const std::string &identifier) {
     currentNoteIdentifier = identifier;
     currentNoteModifiedAt = modifiedAt(contents);
     documentDirty = false;
+    ++documentGeneration;
     writeAtomically(activeNoteFile(), currentNoteIdentifier);
     writeAtomically(storageFile(), contents);
     updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
@@ -793,8 +930,9 @@ bool renameNote(const std::string &identifier, const std::string &newTitle) {
         document.title = trimmed;
         currentNoteModifiedAt = currentEpochSeconds();
         documentDirty = true;
+        ++documentGeneration;
         updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
-        return saveDocumentLocked();
+        return saveDirtyLocked();
     }
 
     const std::string contents = readFile(noteFile(identifier));
@@ -804,6 +942,7 @@ bool renameNote(const std::string &identifier, const std::string &newTitle) {
     const long long seconds = currentEpochSeconds();
     const std::string updatedJson = serializeDocumentJSON(target, seconds);
     if (!writeAtomically(noteFile(identifier), updatedJson)) return false;
+    setCachedNoteSizeLocked(identifier, updatedJson.size());
     updateSummaryCacheLocked(identifier, target, seconds);
     return true;
 }
@@ -819,8 +958,8 @@ bool deleteNote(const std::string &identifier) {
     const Document note = parseDocument(contents);
     const long long modified = modifiedAt(contents);
     const long long deleted = currentEpochSeconds();
-    std::string trashedJson = "{\"title\":\"" + jsonEscape(note.title) +
-        "\",\"body\":\"" + jsonEscape(note.body) +
+    std::string trashedJson = "{\"title\":\"" + Json::escape(note.title) +
+        "\",\"body\":\"" + Json::escape(note.body) +
         "\",\"modifiedAt\":" + std::to_string(modified) +
         ",\"deletedAt\":" + std::to_string(deleted);
     if (note.fontSize > 0.0) {
@@ -837,12 +976,30 @@ bool deleteNote(const std::string &identifier) {
     const bool wasPinned = pinnedNoteIdentifiers.erase(identifier) > 0;
     if (wasPinned) savePinnedNotesLocked();
 
-    if (!std::filesystem::remove(deletedPath, error) || error) {
+    // Retire the identifier and remove its file inside the write mutex, so a
+    // stale save plan can neither interleave with the removal nor rewrite it.
+    bool removed = false;
+    {
+        std::lock_guard ioLock(saveIOMutex);
+        {
+            std::lock_guard stateLock(saveStateMutex);
+            retiredNoteIdentifiers.insert(identifier);
+        }
+        removed = std::filesystem::remove(deletedPath, error) && !error;
+    }
+    if (!removed) {
+        {
+            std::lock_guard stateLock(saveStateMutex);
+            retiredNoteIdentifiers.erase(identifier);
+        }
         std::filesystem::remove(trashedNoteFile(identifier), error);
         if (wasPinned) { pinnedNoteIdentifiers.insert(identifier); savePinnedNotesLocked(); }
         return false;
     }
     summaryCache.erase(identifier);
+    removeCachedNoteSizeLocked(identifier);
+    ++cachedTrashCount;
+    cachedTrashBytes += trashedJson.size();
 
     if (identifier == currentNoteIdentifier) {
         std::vector<std::filesystem::path> remaining;
@@ -854,14 +1011,23 @@ bool deleteNote(const std::string &identifier) {
             }
         }
         if (!remaining.empty()) {
-            const auto next = std::ranges::max_element(remaining, [](const auto &left, const auto &right) {
-                return modifiedAt(readFile(left)) < modifiedAt(readFile(right));
-            });
-            currentNoteIdentifier = next->stem().string();
-            const std::string nextContents = readFile(*next);
+            std::filesystem::path next;
+            long long nextModified = -1;
+            std::string nextContents;
+            for (const auto &path : remaining) {
+                std::string contents = readFile(path);
+                const long long modified = modifiedAt(contents);
+                if (modified > nextModified) {
+                    nextModified = modified;
+                    next = path;
+                    nextContents = std::move(contents);
+                }
+            }
+            currentNoteIdentifier = next.stem().string();
             document = parseDocument(nextContents);
             currentNoteModifiedAt = modifiedAt(nextContents);
             documentDirty = false;
+            ++documentGeneration;
             writeAtomically(activeNoteFile(), currentNoteIdentifier);
             writeAtomically(storageFile(), nextContents);
         } else {
@@ -869,9 +1035,10 @@ bool deleteNote(const std::string &identifier) {
             document = Document{};
             currentNoteModifiedAt = currentEpochSeconds();
             documentDirty = true;
+            ++documentGeneration;
             writeAtomically(activeNoteFile(), currentNoteIdentifier);
             scheduleSaveLocked();
-            saveDocumentLocked();
+            saveDirtyLocked();
         }
         updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
     }
@@ -880,7 +1047,7 @@ bool deleteNote(const std::string &identifier) {
 
 std::vector<DeletedNoteSummaryItem> deletedNotesList() {
     std::lock_guard<std::mutex> lock(documentMutex);
-    purgeExpiredTrashLocked();
+    purgeExpiredTrashIfDueLocked();
 
     std::vector<DeletedNoteSummaryItem> items;
     std::error_code error;
@@ -927,10 +1094,18 @@ bool restoreNote(const std::string &identifier) {
     std::filesystem::create_directories(notesDirectory(), error);
     if (error || !writeAtomically(noteFile(identifier), restoredJson)) return false;
     std::filesystem::remove(trashedPath, error);
+    setCachedNoteSizeLocked(identifier, restoredJson.size());
+    if (cachedTrashCount > 0) --cachedTrashCount;
+    cachedTrashBytes = cachedTrashBytes >= contents.size() ? cachedTrashBytes - contents.size() : 0;
     document = note;
     currentNoteIdentifier = identifier;
     currentNoteModifiedAt = modified;
     documentDirty = false;
+    ++documentGeneration;
+    {
+        std::lock_guard stateLock(saveStateMutex);
+        retiredNoteIdentifiers.erase(identifier);
+    }
     writeAtomically(activeNoteFile(), currentNoteIdentifier);
     writeAtomically(storageFile(), restoredJson);
     updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
@@ -942,8 +1117,12 @@ bool permanentlyDeleteNote(const std::string &identifier) {
     std::lock_guard<std::mutex> lock(documentMutex);
     std::error_code error;
     const auto trashedPath = trashedNoteFile(identifier);
-    if (!std::filesystem::exists(trashedPath)) return false;
-    return std::filesystem::remove(trashedPath, error) && !error;
+    const auto size = std::filesystem::file_size(trashedPath, error);
+    if (error) return false;
+    if (!std::filesystem::remove(trashedPath, error) || error) return false;
+    if (cachedTrashCount > 0) --cachedTrashCount;
+    cachedTrashBytes = cachedTrashBytes >= static_cast<std::size_t>(size) ? cachedTrashBytes - static_cast<std::size_t>(size) : 0;
+    return true;
 }
 
 std::int32_t trashDaysRemaining(std::int64_t deletedAt, std::int64_t now) {
@@ -961,6 +1140,7 @@ void setTitle(const std::string &value) {
     document.title = value;
     currentNoteModifiedAt = currentEpochSeconds();
     documentDirty = true;
+    ++documentGeneration;
     updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
     scheduleSaveLocked();
 }
@@ -971,6 +1151,7 @@ void setBody(const std::string &value) {
     document.body = value;
     currentNoteModifiedAt = currentEpochSeconds();
     documentDirty = true;
+    ++documentGeneration;
     updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
     scheduleSaveLocked();
 }
@@ -987,13 +1168,25 @@ void setNoteFontSize(double value) {
     if (document.fontSize == updated) return;
     document.fontSize = updated;
     documentDirty = true;
+    ++documentGeneration;
     scheduleSaveLocked();
 }
 
 void save() {
+    SavePlan plan;
+    {
+        std::lock_guard<std::mutex> lock(documentMutex);
+        saveScheduled = false;
+        plan = prepareSaveLocked();
+    }
+    if (plan.empty()) return;
+    bool ok = false;
+    {
+        std::lock_guard ioLock(saveIOMutex);
+        ok = performSaveWrites(plan);
+    }
     std::lock_guard<std::mutex> lock(documentMutex);
-    saveScheduled = false;
-    saveDirtyLocked();
+    settleSaveLocked(plan, ok);
 }
 
 void shutdown() {
@@ -1002,6 +1195,7 @@ void shutdown() {
         if (!autosaveThread.joinable()) {
             saveDirtyLocked();
             initialized = false;
+            invalidateStorageDirectory();
             coreLog(kLogInfo, "Core", "Shutdown complete");
             return;
         }
@@ -1011,6 +1205,7 @@ void shutdown() {
     autosaveThread.join();
     std::lock_guard<std::mutex> lock(documentMutex);
     initialized = false;
+    invalidateStorageDirectory();
     coreLog(kLogInfo, "Core", "Shutdown complete");
 }
 
@@ -1055,6 +1250,7 @@ void setFontFamily(const std::string &value) {
     if (preferences.fontFamily == value) return;
     preferences.fontFamily = value;
     preferencesDirty = true;
+    ++preferencesGeneration;
     scheduleSaveLocked();
 }
 
@@ -1065,6 +1261,7 @@ void setFontSize(double value) {
     if (preferences.fontSize == value) return;
     preferences.fontSize = value;
     preferencesDirty = true;
+    ++preferencesGeneration;
     scheduleSaveLocked();
 }
 
@@ -1075,6 +1272,7 @@ void setLineSpacing(double value) {
     if (preferences.lineSpacing == value) return;
     preferences.lineSpacing = value;
     preferencesDirty = true;
+    ++preferencesGeneration;
     scheduleSaveLocked();
 }
 
@@ -1085,6 +1283,7 @@ void setParagraphSpacing(double value) {
     if (preferences.paragraphSpacing == value) return;
     preferences.paragraphSpacing = value;
     preferencesDirty = true;
+    ++preferencesGeneration;
     scheduleSaveLocked();
 }
 
@@ -1095,6 +1294,7 @@ void setEditorMaxWidth(double value) {
     if (preferences.editorMaxWidth == value) return;
     preferences.editorMaxWidth = value;
     preferencesDirty = true;
+    ++preferencesGeneration;
     scheduleSaveLocked();
 }
 
@@ -1104,6 +1304,7 @@ void setTextAlignment(const std::string &value) {
     if (preferences.textAlignment == value) return;
     preferences.textAlignment = value;
     preferencesDirty = true;
+    ++preferencesGeneration;
     scheduleSaveLocked();
 }
 
@@ -1113,6 +1314,7 @@ void setAppearance(const std::string &value) {
     if (preferences.appearance == value) return;
     preferences.appearance = value;
     preferencesDirty = true;
+    ++preferencesGeneration;
     scheduleSaveLocked();
 }
 
@@ -1126,6 +1328,7 @@ void setEdgeRevealNotes(bool value) {
     if (preferences.edgeRevealNotes == value) return;
     preferences.edgeRevealNotes = value;
     preferencesDirty = true;
+    ++preferencesGeneration;
     scheduleSaveLocked();
 }
 
@@ -1139,6 +1342,7 @@ void setCodeWordWrap(bool value) {
     if (preferences.codeWordWrap == value) return;
     preferences.codeWordWrap = value;
     preferencesDirty = true;
+    ++preferencesGeneration;
     scheduleSaveLocked();
 }
 
@@ -1155,6 +1359,7 @@ void resetWritingPreferences() {
         preferences.codeWordWrap == defaults.codeWordWrap) return;
     preferences = defaults;
     preferencesDirty = true;
+    ++preferencesGeneration;
     scheduleSaveLocked();
 }
 
@@ -1167,26 +1372,10 @@ DiagnosticsSnapshot diagnostics() {
         result.pinnedCount = pinnedNoteIdentifiers.size();
         result.activeNoteBytes = document.body.size();
         result.autosavePending = documentDirty || preferencesDirty || saveScheduled;
-
-        std::error_code error;
-        if (std::filesystem::exists(notesDirectory(), error)) {
-            for (const auto &entry : std::filesystem::directory_iterator(notesDirectory(), error)) {
-                if (error) break;
-                if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
-                ++result.notesCount;
-                result.totalNotesBytes += static_cast<size_t>(entry.file_size(error));
-                error.clear();
-            }
-        }
-        if (std::filesystem::exists(trashDirectory(), error)) {
-            for (const auto &entry : std::filesystem::directory_iterator(trashDirectory(), error)) {
-                if (error) break;
-                if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
-                ++result.deletedNotesCount;
-                result.trashBytes += static_cast<size_t>(entry.file_size(error));
-                error.clear();
-            }
-        }
+        result.notesCount = noteFileSizes.size();
+        result.totalNotesBytes = cachedTotalNotesBytes;
+        result.deletedNotesCount = cachedTrashCount;
+        result.trashBytes = cachedTrashBytes;
     }
 
 #if defined(__APPLE__)
@@ -1232,10 +1421,11 @@ DiagnosticsSnapshot diagnostics() {
         }
         vm_deallocate(task, reinterpret_cast<vm_address_t>(threadList), static_cast<vm_size_t>(count) * sizeof(thread_t));
         if (hottestCPU >= 25.0 && hottestIndex >= 0) {
+            const std::string threadName = hottestIndex == 0
+                ? "Main thread"
+                : "Thread #" + std::to_string(hottestIndex);
             char buf[64];
-            std::snprintf(buf, sizeof(buf), "%s (%.1f%%)",
-                          hottestIndex == 0 ? "Main thread" : ("Thread #" + std::to_string(hottestIndex)).c_str(),
-                          hottestCPU);
+            std::snprintf(buf, sizeof(buf), "%s (%.1f%%)", threadName.c_str(), hottestCPU);
             result.hotThreadSummary = buf;
         }
     }
@@ -1243,5 +1433,22 @@ DiagnosticsSnapshot diagnostics() {
 
     return result;
 }
+
+/// Test-only hooks (not declared in the public header): arm a gate that
+/// blocks the next disk write so tests can observe concurrent reads.
+namespace Testing {
+
+void setWriteGate(bool enabled) {
+    writeGateReleased.store(!enabled, std::memory_order_release);
+    writeGateReached.store(false, std::memory_order_release);
+    writeGateArmed.store(enabled, std::memory_order_release);
+}
+
+void releaseWriteGate() {
+    writeGateArmed.store(false, std::memory_order_release);
+    writeGateReleased.store(true, std::memory_order_release);
+}
+
+} // namespace Testing
 
 } // namespace NeatelleCore

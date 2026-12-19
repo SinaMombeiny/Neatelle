@@ -30,3 +30,6 @@ jobs:
 
       - name: Run core tests
         run: swift run -c release --arch arm64 --jobs 2 NeatelleCoreCppTests
+
+      - name: Run Swift tests
+        run: swift test -c release --arch arm64 --jobs 2

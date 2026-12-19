@@ -191,9 +191,12 @@ struct DiagnosticsSnapshot {
 };
 
 void initialize();
-std::string titleString();
 std::string bodyString();
+std::string noteBodyString(const std::string &identifier);
 std::vector<NoteSummaryItem> notesList();
+/// The active note's cached sidebar summary, for targeted refreshes while
+/// typing. Empty id when there is no active note.
+NoteSummaryItem activeNoteSummary();
 std::vector<DeletedNoteSummaryItem> deletedNotesList();
 std::string deletedNoteBodyString(const std::string &identifier);
 std::string activeNoteIdString();
@@ -315,9 +318,6 @@ SpanVector remapSpansAfterEdit(const std::vector<Span> &spans, std::int64_t loca
                                std::int64_t replacementLength);
 bool linkSpansMatch(std::vector<Span> expected, const std::vector<Span> &actual);
 LineIndentationVector lineIndentationColumns(const std::string &text, std::int32_t tabWidth);
-/// How many full-markdown undo snapshots fit in the memory budget for a
-/// snapshot of `snapshotBytes` UTF-16 units (1...20).
-std::int32_t undoLevelLimit(std::int64_t snapshotBytes);
 UndoCoalesceDecision undoCoalesceDecision(const UndoCoalesceState &previous, std::int64_t location,
                                           std::int64_t length, std::int64_t replacementLength,
                                           bool replacementHasNewline, double now, double window = 1.0);

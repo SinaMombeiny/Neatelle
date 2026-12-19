@@ -749,16 +749,35 @@ std::string serializeMarkdownDocWithCodeBlocks(const std::string &plainText, con
     std::vector<CodeBlockSpan> blocks = codeBlocks;
     std::ranges::stable_sort(blocks, [](const CodeBlockSpan &a, const CodeBlockSpan &b) { return a.start < b.start; });
 
+    // Segments arrive in increasing order, so one forward byte-offset mapper
+    // serves them all, and spans enter an active window once instead of being
+    // rescanned for every segment.
+    ForwardByteOffsets offsets(text);
+    std::vector<std::size_t> orderOfSpans(spans.size());
+    for (std::size_t index = 0; index < spans.size(); ++index) orderOfSpans[index] = index;
+    std::ranges::stable_sort(orderOfSpans, [&](std::size_t a, std::size_t b) {
+        return spans[a].start < spans[b].start;
+    });
+    std::size_t nextSpan = 0;
+    std::vector<std::size_t> activeSpans;
+
     std::string result;
     const auto serializeSegment = [&](std::int64_t start, std::int64_t end) {
         if (end <= start) return std::string();
-        const auto startByte = byteOffset(text, start);
-        const auto endByte = byteOffset(text, end);
+        while (nextSpan < orderOfSpans.size() && spans[orderOfSpans[nextSpan]].start < end) {
+            activeSpans.push_back(orderOfSpans[nextSpan++]);
+        }
+        std::erase_if(activeSpans, [&](std::size_t index) {
+            return spans[index].start + spans[index].length <= start;
+        });
+        const auto startByte = offsets.at(start);
+        const auto endByte = offsets.at(end);
         std::vector<Span> segmentSpans;
-        for (const auto &span : spans) {
+        segmentSpans.reserve(activeSpans.size());
+        for (const auto index : activeSpans) {
+            const auto &span = spans[index];
             const auto spanStart = span.start;
             const auto spanEnd = span.start + span.length;
-            if (spanEnd <= start || spanStart >= end) continue;
             const auto clippedStart = std::max(spanStart, start);
             const auto clippedEnd = std::min(spanEnd, end);
             if (clippedEnd <= clippedStart) continue;
@@ -1515,38 +1534,56 @@ bool linkSpansMatch(std::vector<Span> expected, const std::vector<Span> &actual)
     return true;
 }
 
-LineIndentationVector lineIndentationColumns(const std::string &textValue, std::int32_t tabWidth) {
-    const std::string_view text = textValue;
-    tabWidth = std::max<std::int32_t>(1, tabWidth);
+namespace {
+
+LineIndentationVector lineIndentationColumnsImpl(std::string_view view, std::int64_t start,
+                                                 std::int64_t length, std::int32_t tabWidth,
+                                                 bool includeZeroColumns) {
     LineIndentationVector result;
-    std::int64_t utf16Offset = 0;
-    std::size_t cursor = 0;
-    while (cursor < text.size()) {
-        const auto newline = text.find('\n', cursor);
-        const auto end = newline == std::string_view::npos ? text.size() : newline;
+    if (length <= 0) return result;
+    tabWidth = std::max<std::int32_t>(1, tabWidth);
+    const auto end = length > std::numeric_limits<std::int64_t>::max() - start
+        ? std::numeric_limits<std::int64_t>::max()
+        : start + length;
+
+    // One forward pass maps the range start to a byte offset; the per-line
+    // work (column counting and UTF-16 lengths) is then limited to the lines
+    // overlapping [start, end) instead of every line in the text.
+    const auto startByte = byteOffset(view, start);
+    if (startByte >= view.size()) return result;
+    std::size_t lineStartByte = startByte;
+    while (lineStartByte > 0 && view[lineStartByte - 1] != '\n') --lineStartByte;
+    std::int64_t utf16Offset = start - utf16Length(view.substr(lineStartByte, startByte - lineStartByte));
+
+    std::size_t cursor = lineStartByte;
+    while (cursor < view.size() && utf16Offset < end) {
+        const auto newline = view.find('\n', cursor);
+        const auto lineEnd = newline == std::string_view::npos ? view.size() : newline;
         std::int32_t columns = 0;
-        for (std::size_t index = cursor; index < end; ++index) {
-            if (text[index] == ' ') ++columns;
-            else if (text[index] == '\t') columns += tabWidth - (columns % tabWidth);
+        for (std::size_t index = cursor; index < lineEnd; ++index) {
+            if (view[index] == ' ') ++columns;
+            else if (view[index] == '\t') columns += tabWidth - (columns % tabWidth);
             else break;
         }
-        const auto lineLength = utf16Length(text.substr(cursor, end - cursor)) +
+        const auto lineLength = utf16Length(view.substr(cursor, lineEnd - cursor)) +
             (newline == std::string_view::npos ? 0 : 1);
-        result.push_back({utf16Offset, lineLength, columns});
+        if (columns > 0 || includeZeroColumns) {
+            const auto interStart = std::max(utf16Offset, start);
+            const auto interEnd = std::min(utf16Offset + lineLength, end);
+            if (interEnd > interStart) {
+                result.push_back(LineIndentation{interStart, interEnd - interStart, columns});
+            }
+        }
         utf16Offset += lineLength;
-        cursor = newline == std::string_view::npos ? text.size() : newline + 1;
+        cursor = newline == std::string_view::npos ? view.size() : newline + 1;
     }
     return result;
 }
 
-std::int32_t undoLevelLimit(std::int64_t snapshotBytes) {
-    constexpr std::int64_t kSnapshotBudgetBytes = 4 * 1024 * 1024;
-    constexpr std::int32_t kMaxLevels = 20;
-    const auto bytes = std::max<std::int64_t>(1, snapshotBytes);
-    const auto affordable = kSnapshotBudgetBytes / bytes;
-    if (affordable <= 1) return 1;
-    if (affordable >= kMaxLevels) return kMaxLevels;
-    return static_cast<std::int32_t>(affordable);
+} // namespace
+
+LineIndentationVector lineIndentationColumns(const std::string &textValue, std::int32_t tabWidth) {
+    return lineIndentationColumnsImpl(textValue, 0, std::numeric_limits<std::int64_t>::max(), tabWidth, true);
 }
 
 UndoCoalesceDecision undoCoalesceDecision(const UndoCoalesceState &previous, std::int64_t location,
@@ -1766,20 +1803,7 @@ std::string formatBytes(std::int64_t bytes) {
 
 LineIndentationVector lineIndentationColumnsInRange(const std::string &text, std::int64_t startUtf16,
                                                     std::int64_t lengthUtf16, std::int32_t tabWidth) {
-    LineIndentationVector result;
-    if (lengthUtf16 <= 0) return result;
-    const std::int64_t endUtf16 = startUtf16 + lengthUtf16;
-    for (const auto &line : lineIndentationColumns(text, tabWidth)) {
-        if (line.columns <= 0) continue;
-        const std::int64_t lineStart = line.start;
-        const std::int64_t lineEnd = line.start + line.length;
-        const std::int64_t interStart = std::max(lineStart, startUtf16);
-        const std::int64_t interEnd = std::min(lineEnd, endUtf16);
-        if (interEnd > interStart) {
-            result.push_back(LineIndentation{interStart, interEnd - interStart, line.columns});
-        }
-    }
-    return result;
+    return lineIndentationColumnsImpl(text, std::max<std::int64_t>(0, startUtf16), lengthUtf16, tabWidth, false);
 }
 
 double estimateCodeBlockHeight(const std::string &code, double width, double fontLineHeight,

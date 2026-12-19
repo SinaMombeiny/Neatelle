@@ -112,7 +112,7 @@ jobs:
           rm -rf "$APP_DIR" dist/*.pkg
           mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources/Fonts" dist
           cp "$NEATELLE_BINARY" "$CONTENTS/MacOS/Neatelle"
-          xcrun vtool -set-build-version macos 13.0 "$SDK_VERSION" -replace \
+          xcrun vtool -set-build-version macos 14.0 "$SDK_VERSION" -replace \
             -output "$CONTENTS/MacOS/Neatelle" "$CONTENTS/MacOS/Neatelle"
           cp "Assets/Neatelle.icns" "$CONTENTS/Resources/Neatelle.icns"
           cp "Assets/Fonts/"*.ttf "$CONTENTS/Resources/Fonts/"
@@ -147,7 +147,7 @@ jobs:
               <key>CFBundleVersion</key>
               <string>1</string>
               <key>LSMinimumSystemVersion</key>
-              <string>13.0</string>
+              <string>14.0</string>
               <key>LSApplicationCategoryType</key>
               <string>public.app-category.productivity</string>
               <key>NSHighResolutionCapable</key>

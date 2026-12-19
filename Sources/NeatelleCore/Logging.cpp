@@ -106,6 +106,7 @@ struct LogState {
     bool writerStop{false};
     std::thread writerThread;
     std::string filePath;
+    std::uintmax_t currentFileBytes{0};
 
     std::mutex rateMutex;
     std::unordered_map<std::string, RateState> rateCounters;
@@ -131,6 +132,7 @@ struct LogState {
             for (const auto &command : batch) {
                 if (command.kind == WriterCommand::Kind::truncate) {
                     writeFileAtomically(filePath, {});
+                    currentFileBytes = 0;
                 } else {
                     appendLineToFile(command.line);
                 }
@@ -142,16 +144,25 @@ struct LogState {
     }
 
     void appendLineToFile(const std::string &line) {
-        trimLogFileIfNeeded(filePath);
+        if (currentFileBytes + line.size() > kMaxLogFileBytes) {
+            trimLogFileIfNeeded(filePath);
+            std::error_code error;
+            currentFileBytes = std::filesystem::file_size(filePath, error);
+            if (error) currentFileBytes = 0;
+        }
         std::ofstream output(filePath, std::ios::binary | std::ios::app);
         if (!output) return;
         output.write(line.data(), static_cast<std::streamsize>(line.size()));
+        currentFileBytes += line.size();
     }
 
     void startWriter(const std::string &path) {
         std::lock_guard lock(writerMutex);
         if (writerThread.joinable()) return;
         filePath = path;
+        std::error_code error;
+        currentFileBytes = std::filesystem::file_size(filePath, error);
+        if (error) currentFileBytes = 0;
         writerThread = std::thread([this] { writerLoop(); });
     }
 
@@ -186,10 +197,12 @@ LogState &logState() {
     return instance;
 }
 
+#ifdef DEBUG
 double monotonicSeconds() {
     using namespace std::chrono;
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
+#endif
 
 } // namespace
 
@@ -265,10 +278,22 @@ LogEntryVector drainLogEntries() {
 }
 
 std::string formattedLogText(const LogEntryVector &entries) {
+    std::size_t estimated = 0;
+    for (const auto &entry : entries) {
+        estimated += entry.timestamp.size() + entry.category.size() + entry.message.size() + 16;
+    }
     std::string result;
+    result.reserve(estimated);
     for (const auto &entry : entries) {
         if (!result.empty()) result += '\n';
-        result += "[" + entry.timestamp + "] [" + levelName(entry.level) + "] [" + entry.category + "] " + entry.message;
+        result += '[';
+        result += entry.timestamp;
+        result += "] [";
+        result += levelName(entry.level);
+        result += "] [";
+        result += entry.category;
+        result += "] ";
+        result += entry.message;
     }
     return result;
 }

@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <string>
 
+int runCoreBehaviorTests();
+
 namespace {
 
 int failures = 0;
@@ -358,6 +360,7 @@ int main() {
     testSyntaxPalette();
     testShortcutActions();
     testPortableHelpersAndUndo();
+    failures += runCoreBehaviorTests();
 
     if (failures == 0) {
         std::printf("All NeatelleCore C++ tests passed.\n");

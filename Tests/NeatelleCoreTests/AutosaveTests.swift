@@ -19,24 +19,31 @@ final class AutosaveTests: XCTestCase {
         }
 
         NeatelleCore.initialize()
-        let firstID = String(NeatelleCore.activeNoteIdString())
+        let firstID = String(describing: NeatelleCore.activeNoteIdString())
         NeatelleCore.setBody(std.string("First note body"))
         NeatelleCore.save()
 
-        let secondID = String(NeatelleCore.createNoteString())
+        let secondID = String(describing: NeatelleCore.createNoteString())
         XCTAssertNotEqual(firstID, secondID)
         NeatelleCore.setBody(std.string("Second note body"))
         NeatelleCore.save()
 
         XCTAssertTrue(NeatelleCore.selectNote(std.string(firstID)))
-        XCTAssertEqual(String(NeatelleCore.bodyString()), "First note body")
+        XCTAssertEqual(String(describing: NeatelleCore.bodyString()), "First note body")
         XCTAssertTrue(NeatelleCore.selectNote(std.string(secondID)))
-        XCTAssertEqual(String(NeatelleCore.bodyString()), "Second note body")
+        XCTAssertEqual(String(describing: NeatelleCore.bodyString()), "Second note body")
 
         let notes = NeatelleCore.notesList()
-        let summaries = Dictionary(uniqueKeysWithValues: notes.map { (String($0.id), String($0.preview)) })
+        let summaries = Dictionary(uniqueKeysWithValues: notes.map { (String(describing: $0.id), String(describing: $0.preview)) })
         XCTAssertEqual(summaries[firstID], "First note body")
         XCTAssertEqual(summaries[secondID], "Second note body")
+
+        // The sidebar's per-keystroke refresh only needs the active note.
+        NeatelleCore.setBody(std.string("Second note body, edited"))
+        let active = NeatelleCore.activeNoteSummary()
+        XCTAssertEqual(String(describing: active.id), secondID)
+        XCTAssertEqual(String(describing: active.preview), "Second note body, edited")
+        XCTAssertTrue(active.active)
     }
 
     func testDebounceFailureRecoveryAndPreferencesPersistence() throws {
@@ -60,13 +67,13 @@ final class AutosaveTests: XCTestCase {
         }
 
         NeatelleCore.initialize()
-        XCTAssertEqual(String(NeatelleCore.fontFamilyString()), "STIX Two Text")
+        XCTAssertEqual(String(describing: NeatelleCore.fontFamilyString()), "STIX Two Text")
         XCTAssertEqual(NeatelleCore.fontSize(), 24)
         XCTAssertEqual(NeatelleCore.lineSpacing(), 6)
-        XCTAssertEqual(NeatelleCore.paragraphSpacing(), 8)
+        XCTAssertEqual(NeatelleCore.paragraphSpacing(), 3)
         XCTAssertEqual(NeatelleCore.editorMaxWidth(), 760)
-        XCTAssertEqual(String(NeatelleCore.textAlignmentString()), "left")
-        XCTAssertEqual(String(NeatelleCore.appearanceString()), "system")
+        XCTAssertEqual(String(describing: NeatelleCore.textAlignmentString()), "left")
+        XCTAssertEqual(String(describing: NeatelleCore.appearanceString()), "system")
 
         // Rapid edits reset the 800 ms timer instead of writing each keystroke.
         for index in 0..<10 { NeatelleCore.setBody(std.string("rapid edit \(index)")) }
@@ -111,14 +118,14 @@ final class AutosaveTests: XCTestCase {
 
         // Simulate a fresh launch and verify all preferences and the last document return.
         NeatelleCore.initialize()
-        XCTAssertEqual(String(NeatelleCore.fontFamilyString()), "Monaco")
+        XCTAssertEqual(String(describing: NeatelleCore.fontFamilyString()), "Monaco")
         XCTAssertEqual(NeatelleCore.fontSize(), 22)
         XCTAssertEqual(NeatelleCore.lineSpacing(), 7)
         XCTAssertEqual(NeatelleCore.paragraphSpacing(), 14)
         XCTAssertEqual(NeatelleCore.editorMaxWidth(), 1040)
-        XCTAssertEqual(String(NeatelleCore.textAlignmentString()), "right")
-        XCTAssertEqual(String(NeatelleCore.appearanceString()), "light")
-        XCTAssertTrue(String(NeatelleCore.bodyString()).contains("فارسی RTL"))
+        XCTAssertEqual(String(describing: NeatelleCore.textAlignmentString()), "right")
+        XCTAssertEqual(String(describing: NeatelleCore.appearanceString()), "light")
+        XCTAssertTrue(String(describing: NeatelleCore.bodyString()).contains("فارسی RTL"))
         NeatelleCore.shutdown()
     }
 }

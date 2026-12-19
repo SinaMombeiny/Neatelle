@@ -1,4 +1,5 @@
 #include "NeatelleCore.hpp"
+#include "JsonSupport.hpp"
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -135,44 +136,6 @@ std::string normalizedVersion(std::string value) {
     return value;
 }
 
-std::optional<std::string> jsonStringField(
-    const std::string &json, const std::string &key) {
-    const std::string needle = "\"" + key + "\"";
-    const size_t keyPosition = json.find(needle);
-    if (keyPosition == std::string::npos) return std::nullopt;
-    const size_t colon = json.find(':', keyPosition + needle.size());
-    if (colon == std::string::npos) return std::nullopt;
-    const size_t quote = json.find('"', colon + 1);
-    if (quote == std::string::npos) return std::nullopt;
-
-    std::string value;
-    bool escaped = false;
-    for (size_t i = quote + 1; i < json.size(); ++i) {
-        const char character = json[i];
-        if (escaped) {
-            switch (character) {
-            case '"': value += '"'; break;
-            case '\\': value += '\\'; break;
-            case '/': value += '/'; break;
-            case 'b': value += '\b'; break;
-            case 'f': value += '\f'; break;
-            case 'n': value += '\n'; break;
-            case 'r': value += '\r'; break;
-            case 't': value += '\t'; break;
-            default: value += character; break;
-            }
-            escaped = false;
-        } else if (character == '\\') {
-            escaped = true;
-        } else if (character == '"') {
-            return value;
-        } else {
-            value += character;
-        }
-    }
-    return std::nullopt;
-}
-
 std::vector<std::string> jsonObjectsInArray(
     const std::string &json, const std::string &key) {
     const size_t keyPosition = json.find("\"" + key + "\"");
@@ -228,27 +191,27 @@ std::optional<ReleaseInfo> latestRelease(const std::filesystem::path &staging) {
 
     const auto json = readText(jsonPath);
     if (!json) return std::nullopt;
-    const auto tag = jsonStringField(*json, "tag_name");
-    if (!tag || tag->empty()) return std::nullopt;
+    const auto tag = Json::stringValue(*json, "tag_name");
+    if (tag.empty()) return std::nullopt;
 
     std::string packageURL;
     const std::string expectedPrefix = std::string("https://github.com/") + kRepository + "/";
-    const std::string preferredName = "Neatelle-" + normalizedVersion(*tag) + "-MacOS.pkg";
+    const std::string preferredName = "Neatelle-" + normalizedVersion(tag) + "-MacOS.pkg";
     for (const auto &asset : jsonObjectsInArray(*json, "assets")) {
-        const auto name = jsonStringField(asset, "name");
-        const auto url = jsonStringField(asset, "browser_download_url");
-        if (!name || !url || url->rfind(expectedPrefix, 0) != 0) continue;
-        if (*name == preferredName) {
-            packageURL = *url;
+        const auto name = Json::stringValue(asset, "name");
+        const auto url = Json::stringValue(asset, "browser_download_url");
+        if (name.empty() || url.empty() || url.rfind(expectedPrefix, 0) != 0) continue;
+        if (name == preferredName) {
+            packageURL = url;
             break;
         }
-        if (packageURL.empty() && (*name == kUpdatePackageName ||
-            (name->rfind("Neatelle-", 0) == 0 && name->size() > 4 &&
-             name->compare(name->size() - 4, 4, ".pkg") == 0))) {
-            packageURL = *url;
+        if (packageURL.empty() && (name == kUpdatePackageName ||
+            (name.rfind("Neatelle-", 0) == 0 && name.size() > 4 &&
+             name.compare(name.size() - 4, 4, ".pkg") == 0))) {
+            packageURL = url;
         }
     }
-    return ReleaseInfo{*tag, packageURL};
+    return ReleaseInfo{tag, packageURL};
 }
 
 std::filesystem::path currentAppPath() {
