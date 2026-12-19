@@ -274,7 +274,7 @@ final class EditorScrollView: NSScrollView {
     private func schedulePinRelease() {
         pinReleaseTask?.cancel()
         pinReleaseTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1000))
+            try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
             self?.pinnedScrollAnchor = nil
         }
@@ -307,7 +307,8 @@ final class EditorScrollView: NSScrollView {
         let containerOrigin = textView.textContainerOrigin
         let probeX = textContainer.lineFragmentPadding + 1
         let topPoint = NSPoint(x: probeX, y: max(0, origin.y - containerOrigin.y))
-        layoutManager.ensureLayout(for: textContainer)
+        let visibleContainerRect = contentView.bounds.offsetBy(dx: -containerOrigin.x, dy: -containerOrigin.y)
+        layoutManager.ensureLayout(forBoundingRect: visibleContainerRect, in: textContainer)
         guard layoutManager.numberOfGlyphs > 0 else {
             return ScrollAnchor(charIndex: 0, offsetInLine: 0, atTop: true, originX: origin.x)
         }
@@ -380,7 +381,6 @@ final class EditorScrollView: NSScrollView {
             return
         }
 
-        let clipView = contentView
         if pinnedScrollAnchor == nil {
             pinnedScrollAnchor = makeScrollAnchor()
         }
@@ -391,12 +391,7 @@ final class EditorScrollView: NSScrollView {
         defer {
             isSuppressingAutoScroll = false
             markdownTextView?.isSuppressingAutoScroll = false
-            // The pin stays: AppKit may issue more scrolls before the next
-            // layout pass. It is released when the activity settles or when
-            // the user scrolls, clicks, or types.
         }
-
-        super.layout()
 
         lastLayoutBoundsWidth = width
         lastAppliedMaxWidth = editorMaxWidth
@@ -405,13 +400,16 @@ final class EditorScrollView: NSScrollView {
         let targetWidth = min(max(0, width - 96), editorMaxWidth)
         let horizontalInset = floor(max(48, (width - targetWidth) / 2))
         let alignedVerticalInset = floor(verticalInset)
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        // Apply insets BEFORE super.layout() so TextKit rewraps once per frame
+        // instead of drawing with stale insets and immediately invalidating.
         if abs(textView.textContainerInset.width - horizontalInset) > 0.01
             || abs(textView.textContainerInset.height - alignedVerticalInset) > 0.01 {
             textView.textContainerInset = NSSize(width: horizontalInset, height: alignedVerticalInset)
-            markdownTextView?.syncCodeBlockViews()
         }
+        super.layout()
         if let anchor {
             restore(anchor, in: textView)
         }
@@ -427,31 +425,29 @@ final class EditorScrollView: NSScrollView {
         let targetY: CGFloat
         var docHeight = textView.bounds.height
 
-        if let storage = textView.textStorage, storage.length > 0,
-           let layoutManager = textView.layoutManager,
-           let textContainer = textView.textContainer {
-            layoutManager.ensureLayout(for: textContainer)
-            let usedHeight = ceil(layoutManager.usedRect(for: textContainer).height + textView.textContainerInset.height * 2)
-            docHeight = max(docHeight, usedHeight)
-            if textView.frame.size.height < docHeight {
-                textView.frame.size.height = docHeight
-            }
-            if anchor.atTop {
-                targetY = 0
-            } else {
-                let safeChar = min(max(0, anchor.charIndex), storage.length - 1)
-                let newGlyph = layoutManager.glyphIndexForCharacter(at: safeChar)
-                let lineRect = layoutManager.lineFragmentRect(forGlyphAt: newGlyph, effectiveRange: nil)
-                targetY = lineRect.minY + textView.textContainerOrigin.y + anchor.offsetInLine
-            }
+        if anchor.atTop {
+            targetY = 0
+        } else if let storage = textView.textStorage, storage.length > 0,
+                  let layoutManager = textView.layoutManager {
+            let safeChar = min(max(0, anchor.charIndex), storage.length - 1)
+            let newGlyph = layoutManager.glyphIndexForCharacter(at: safeChar)
+            guard layoutManager.numberOfGlyphs > 0 else { return }
+            let clampedGlyph = min(newGlyph, layoutManager.numberOfGlyphs - 1)
+            layoutManager.ensureLayout(forGlyphRange: NSRange(location: clampedGlyph, length: 1))
+            let lineRect = layoutManager.lineFragmentRect(forGlyphAt: clampedGlyph, effectiveRange: nil)
+            targetY = lineRect.minY + textView.textContainerOrigin.y + anchor.offsetInLine
+            docHeight = max(docHeight, ceil(targetY + clipView.bounds.height))
         } else {
-            targetY = anchor.atTop ? 0 : clipView.bounds.origin.y
+            targetY = clipView.bounds.origin.y
         }
 
         let maxY = max(0, docHeight - clipView.bounds.height)
         let clampedY = min(max(0, targetY), maxY)
-        clipView.setBoundsOrigin(NSPoint(x: anchor.originX, y: clampedY))
-        reflectScrolledClipView(clipView)
+        if abs(clipView.bounds.origin.x - anchor.originX) > 0.25
+            || abs(clipView.bounds.origin.y - clampedY) > 0.25 {
+            clipView.setBoundsOrigin(NSPoint(x: anchor.originX, y: clampedY))
+            reflectScrolledClipView(clipView)
+        }
     }
 }
 
@@ -1843,15 +1839,19 @@ final class MarkdownTextView: NSTextView {
 
     func syncCodeBlockViews() {
         guard let storage = textStorage, let layoutManager, let textContainer else { return }
+        let fullRange = NSRange(location: 0, length: storage.length)
+        if storage.length == 0 || !storage.containsAttachments(in: fullRange) {
+            if subviews.contains(where: { $0 is CodeBlockContainerView }) {
+                disposeAllCodeBlockViews()
+            }
+            return
+        }
         var attachments: [(CodeBlockAttachment, NSRange)] = []
         var validAttachmentIds = Set<ObjectIdentifier>()
-        if storage.length > 0 {
-            let fullRange = NSRange(location: 0, length: storage.length)
-            storage.enumerateAttribute(.attachment, in: fullRange) { value, range, _ in
-                if let attachment = value as? CodeBlockAttachment {
-                    attachments.append((attachment, range))
-                    validAttachmentIds.insert(ObjectIdentifier(attachment))
-                }
+        storage.enumerateAttribute(.attachment, in: fullRange) { value, range, _ in
+            if let attachment = value as? CodeBlockAttachment {
+                attachments.append((attachment, range))
+                validAttachmentIds.insert(ObjectIdentifier(attachment))
             }
         }
 
