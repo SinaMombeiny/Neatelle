@@ -34,7 +34,13 @@ mkdir -p "$CONTENTS/MacOS"
 cp "$EXECUTABLE" "$CONTENTS/MacOS/Neatelle"
 stamp_macos_sdk_version "$CONTENTS/MacOS/Neatelle"
 mkdir -p "$CONTENTS/Resources/Fonts"
-cp "$ROOT/Assets/Neatelle.icns" "$CONTENTS/Resources/Neatelle.icns"
+ICON_RENDERER="$(mktemp -t neatelle-icon-renderer.XXXXXX)"
+trap 'rm -f "$ICON_RENDERER"' EXIT
+clang++ -std=c++23 -O2 "$ROOT/Sources/NeatelleIcon/IconRenderer.cpp" \
+    -framework CoreGraphics -framework CoreFoundation -framework ImageIO \
+    -o "$ICON_RENDERER"
+"$ICON_RENDERER" --icns "$CONTENTS/Resources/Neatelle.icns"
+rm -f "$ICON_RENDERER"
 cp "$ROOT/Assets/Fonts/"*.ttf "$CONTENTS/Resources/Fonts/"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
