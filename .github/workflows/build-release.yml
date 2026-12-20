@@ -114,7 +114,12 @@ jobs:
           cp "$NEATELLE_BINARY" "$CONTENTS/MacOS/Neatelle"
           xcrun vtool -set-build-version macos 14.0 "$SDK_VERSION" -replace \
             -output "$CONTENTS/MacOS/Neatelle" "$CONTENTS/MacOS/Neatelle"
-          cp "Assets/Neatelle.icns" "$CONTENTS/Resources/Neatelle.icns"
+          ICON_RENDERER="$(mktemp -t neatelle-icon-renderer.XXXXXX)"
+          clang++ -std=c++23 -O2 "Sources/NeatelleIcon/IconRenderer.cpp" \
+            -framework CoreGraphics -framework CoreFoundation -framework ImageIO \
+            -o "$ICON_RENDERER"
+          "$ICON_RENDERER" --icns "$CONTENTS/Resources/Neatelle.icns"
+          rm -f "$ICON_RENDERER"
           cp "Assets/Fonts/"*.ttf "$CONTENTS/Resources/Fonts/"
 
           ARCHS="$(lipo -archs "$CONTENTS/MacOS/Neatelle")"

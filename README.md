@@ -1,18 +1,18 @@
 # Neatelle
 <img width="2398" height="1508" alt="Neatelle" src="https://github.com/user-attachments/assets/c1a92064-76e3-4d42-bdc5-4bb01e3214e9" />
 
+A minimal native writing app for macOS built with **SwiftUI** and a **C++** core.
 
-
-
-A fast, minimal native writing app for macOS built with **SwiftUI** and a **C++23** core.
-
-I built the core engine (`NeatelleCore`) in C++ to keep memory usage low and performance native on macOS, and so I can compile the same core natively for **Windows** and **Linux** in the future.
+The core engine (`NeatelleCore`) is written in C++ so it can compile natively on **Windows** and **Linux** in the future.
 
 ## Features
 
-- **Distraction-free editor:** Live Markdown formatting for headings, lists, links, inline monostyled text, and syntax-highlighted code blocks.
-- **Drafts & trash management:** Pin important drafts, rename or switch drafts from the sidebar, and recover deleted drafts from Recently Deleted (kept for 30 days).
+- **Distraction-free editor:** Live Markdown formatting for headings, lists, links, inline monostyled text, and syntax-highlighted code blocks (`/code`).
+- **Drafts & trash management:** Pin important drafts, rename or switch drafts from the sidebar, and recover deleted drafts from Recently Deleted (kept for 30 days) with a read-only preview matching your editor typography and layout.
+- **Hover-to-reveal sidebar:** Move your pointer to the left edge to gently reveal the Drafts panel and hide it when you move away (toggleable in Settings).
+- **Code block line wrapping:** Toggle soft wrapping for long lines inside code blocks to fit the editor width, with smart wrap-aware editing and deletion.
 - **Custom typography:** Comes with **STIX Two Text** bundled in the app, plus settings for font family, size, line spacing, paragraph spacing, editor width, text alignment, and System / Light / Dark appearance.
+- **Fast launch & low memory:** Opens directly to your active draft while scanning the rest of your library in the background, paired with lazy sidebar rendering and automatic idle memory cleanup.
 - **Automatic updates:** Checks GitHub Releases silently on launch (or anytime via **Neatelle → Check for Updates...**) and installs updates from `Neatelle-<version>-MacOS.pkg`.
 - **Built-in diagnostics:** Inspect live memory usage, thread count, and core storage stats in **Window → Diagnostic Logs** (`⌥⌘L`).
 
@@ -57,6 +57,8 @@ If the release isn't signed with an Apple Developer ID yet, macOS may block it o
 | Shortcut | Action |
 | --- | --- |
 | `⌘ P` | Show or hide Drafts sidebar |
+| `↑` / `↓` | Move between drafts in sidebar |
+| `Delete` | Delete selected draft in sidebar |
 | `⌘ +` / `⌘ -` | Make text bigger / smaller |
 | `⌘ Z` / `⇧ ⌘ Z` | Undo / Redo |
 | `⌘ ,` | Open Settings |
@@ -64,7 +66,8 @@ If the release isn't signed with an Apple Developer ID yet, macOS may block it o
 
 ## Architecture
 
-- **`Sources/NeatelleCore` (C++):** Owns draft storage, Markdown parsing and serialization, writing preferences, debounced autosave, diagnostics, and the GitHub release updater.
+- **`Sources/NeatelleCore` (C++):** Owns draft storage, Markdown parsing and serialization, syntax highlighting, undo coalescing, writing preferences, debounced autosave, logging, diagnostics, and the GitHub release updater.
+- **`Sources/NeatelleIcon` (C++):** Programmatically renders the Neatelle app icon with Core Graphics, Core Foundation, and ImageIO at build time.
 - **`Sources/NeatelleUI` (SwiftUI / AppKit):** Handles the macOS window chrome, sidebar, text view, code blocks, settings, and log inspector.
 - **Data location:** Drafts and preferences are stored locally in `~/Library/Application Support/Neatelle/`.
 
