@@ -342,7 +342,7 @@ std::string noteDisplayTitle(const Document &note) {
             return cleaned;
         }
     }
-    return "New Note";
+    return "New Draft";
 }
 
 std::string notePreview(std::string_view body) {

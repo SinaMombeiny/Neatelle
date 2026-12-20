@@ -149,7 +149,7 @@ struct NotesPanel: View {
     private var activeNotesView: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Text("Notes")
+                Text("Drafts")
                     .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(Color.primary.opacity(0.75))
 
@@ -206,7 +206,7 @@ struct NotesPanel: View {
                     Image(systemName: "trash")
                         .font(.system(size: 24))
                         .foregroundStyle(Color.primary.opacity(0.25))
-                    Text("No Deleted Notes")
+                    Text("No Deleted Drafts")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(Color.primary.opacity(0.45))
                     Spacer()
@@ -278,7 +278,7 @@ struct NotesPanel: View {
         }
         .buttonStyle(.plain)
         .onHover { isHoveringNewNote = $0 }
-        .help("New Note")
+        .help("New Draft")
     }
 
     @ViewBuilder
@@ -286,7 +286,7 @@ struct NotesPanel: View {
         let label = HStack(spacing: 4) {
             Image(systemName: "chevron.left")
                 .font(.system(size: 13, weight: .semibold))
-            Text("Notes")
+            Text("Drafts")
                 .font(.system(size: 14, weight: .medium))
         }
         .foregroundStyle(Color.primary.opacity(isHoveringBackToNotes ? 0.96 : 0.78))
@@ -402,7 +402,7 @@ struct NotesPanel: View {
                 .foregroundStyle(Color.primary.opacity(isActive ? 0.78 : 0.55))
 
             if renamingNoteId == note.id {
-                TextField("Note Title", text: $renameText)
+                TextField("Draft Title", text: $renameText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 15, weight: .medium))
                     .focused($renameFocused)
@@ -506,7 +506,7 @@ struct NotesPanel: View {
                             Label(note.pinned ? "Unpin" : "Pin", systemImage: note.pinned ? "pin.slash" : "pin")
                         }
                         Button {
-                            renameText = note.title == "New Note" ? "" : note.title
+                            renameText = note.title == "New Draft" ? "" : note.title
                             renamingNoteId = note.id
                             DispatchQueue.main.async {
                                 renameFocused = true

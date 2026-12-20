@@ -4,14 +4,14 @@
 
 
 
-A fast, minimal native notes app for macOS built with **SwiftUI** and a **C++23** core.
+A fast, minimal native writing app for macOS built with **SwiftUI** and a **C++23** core.
 
 I built the core engine (`NeatelleCore`) in C++ to keep memory usage low and performance native on macOS, and so I can compile the same core natively for **Windows** and **Linux** in the future.
 
 ## Features
 
 - **Distraction-free editor:** Live Markdown formatting for headings, lists, links, inline monostyled text, and syntax-highlighted code blocks.
-- **Notes & trash management:** Pin important notes, rename or switch notes from the sidebar, and recover deleted notes from Recently Deleted (kept for 30 days).
+- **Drafts & trash management:** Pin important drafts, rename or switch drafts from the sidebar, and recover deleted drafts from Recently Deleted (kept for 30 days).
 - **Custom typography:** Comes with **STIX Two Text** bundled in the app, plus settings for font family, size, line spacing, paragraph spacing, editor width, text alignment, and System / Light / Dark appearance.
 - **Automatic updates:** Checks GitHub Releases silently on launch (or anytime via **Neatelle → Check for Updates...**) and installs updates from `Neatelle-<version>-MacOS.pkg`.
 - **Built-in diagnostics:** Inspect live memory usage, thread count, and core storage stats in **Window → Diagnostic Logs** (`⌥⌘L`).
@@ -56,7 +56,7 @@ If the release isn't signed with an Apple Developer ID yet, macOS may block it o
 
 | Shortcut | Action |
 | --- | --- |
-| `⌘ P` | Show or hide Notes sidebar |
+| `⌘ P` | Show or hide Drafts sidebar |
 | `⌘ +` / `⌘ -` | Make text bigger / smaller |
 | `⌘ Z` / `⇧ ⌘ Z` | Undo / Redo |
 | `⌘ ,` | Open Settings |
@@ -64,9 +64,9 @@ If the release isn't signed with an Apple Developer ID yet, macOS may block it o
 
 ## Architecture
 
-- **`Sources/NeatelleCore` (C++):** Owns note storage, Markdown parsing and serialization, writing preferences, debounced autosave, diagnostics, and the GitHub release updater.
+- **`Sources/NeatelleCore` (C++):** Owns draft storage, Markdown parsing and serialization, writing preferences, debounced autosave, diagnostics, and the GitHub release updater.
 - **`Sources/NeatelleUI` (SwiftUI / AppKit):** Handles the macOS window chrome, sidebar, text view, code blocks, settings, and log inspector.
-- **Data location:** Notes and preferences are stored locally in `~/Library/Application Support/Neatelle/`.
+- **Data location:** Drafts and preferences are stored locally in `~/Library/Application Support/Neatelle/`.
 
 ## Building from Source
 

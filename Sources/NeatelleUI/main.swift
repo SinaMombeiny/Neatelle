@@ -397,7 +397,7 @@ private struct AboutNeatelleView: View {
                 .opacity(0.5)
 
             VStack(spacing: 5) {
-                Text("A note app created by Sina Mombeiny")
+                Text("A writing app created by Sina Mombeiny")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.primary.opacity(0.85))
 
@@ -1016,13 +1016,13 @@ struct ContentView: View {
         noteFontSize = 0
         documentRevision &+= 1
         refreshActiveNotes()
-        NeatelleLogger.log(.info, category: "Notes", "Created note \(createdIdentifier)")
+        NeatelleLogger.log(.info, category: "Drafts", "Created draft \(createdIdentifier)")
         registerCreateNoteUndo(createdId: createdIdentifier, previousActiveId: previousActive)
     }
 
     private func registerCreateNoteUndo(createdId: String, previousActiveId: String) {
         let manager = undoController.undoManager
-        manager.setActionName("New Note")
+        manager.setActionName("New Draft")
         manager.registerUndo(withTarget: UndoTargetToken.shared) { _ in
             MainActor.assumeIsolated {
                 commandRelay.flushPendingSync()
@@ -1040,7 +1040,7 @@ struct ContentView: View {
 
     private func registerRestoreNoteUndo(body: String, pinned: Bool, previousActiveId: String) {
         let manager = undoController.undoManager
-        manager.setActionName("Delete Note")
+        manager.setActionName("Delete Draft")
         manager.registerUndo(withTarget: UndoTargetToken.shared) { _ in
             MainActor.assumeIsolated {
                 commandRelay.flushPendingSync()
@@ -1087,14 +1087,14 @@ struct ContentView: View {
         documentRevision &+= 1
         upsertNoteSummary(previousSummary)
         let bytes = NeatelleCore.activeNoteByteCount()
-        NeatelleLogger.log(.debug, category: "Notes", "Selected note \(identifier) (\(bytes) B)")
+        NeatelleLogger.log(.debug, category: "Drafts", "Selected draft \(identifier) (\(bytes) B)")
     }
 
     private func toggleNotePin(_ identifier: String, pinned: Bool) {
         guard NeatelleCore.setNotePinned(std.string(identifier), pinned) else { return }
         refreshActiveNotes()
         let manager = undoController.undoManager
-        manager.setActionName(pinned ? "Pin Note" : "Unpin Note")
+        manager.setActionName(pinned ? "Pin Draft" : "Unpin Draft")
         manager.registerUndo(withTarget: UndoTargetToken.shared) { _ in
             MainActor.assumeIsolated {
                 toggleNotePin(identifier, pinned: !pinned)
@@ -1115,10 +1115,10 @@ struct ContentView: View {
         commandRelay.flushPendingSync()
         let wasPinned = notes.first(where: { $0.id == identifier })?.pinned ?? false
         guard NeatelleCore.deleteNote(std.string(identifier)) else { return }
-        NeatelleLogger.log(.info, category: "Notes", "Moved note \(identifier) to Trash")
+        NeatelleLogger.log(.info, category: "Drafts", "Moved draft \(identifier) to Trash")
         loadCurrentNote()
         let manager = undoController.undoManager
-        manager.setActionName("Delete Note")
+        manager.setActionName("Delete Draft")
         manager.registerUndo(withTarget: UndoTargetToken.shared) { _ in
             MainActor.assumeIsolated {
                 guard NeatelleCore.restoreNote(std.string(identifier)) else { return }
@@ -1148,10 +1148,10 @@ struct ContentView: View {
             Text("Recently Deleted")
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(Color.primary.opacity(0.70))
-            Text("Select a deleted note to view, recover, or delete it forever.")
+            Text("Select a deleted draft to view, recover, or delete it forever.")
                 .font(.system(size: 13))
                 .foregroundStyle(Color.primary.opacity(0.45))
-            Text("Notes are permanently removed after 30 days.")
+            Text("Drafts are permanently removed after 30 days.")
                 .font(.system(size: 12))
                 .foregroundStyle(Color.primary.opacity(0.32))
             Spacer()
@@ -1165,7 +1165,7 @@ struct ContentView: View {
         let effectiveFontSize = noteFontSize > 0 ? noteFontSize : preferences.fontSize
         let summary = deletedNotes.first(where: { $0.id == identifier })
         let previewText = deletedNotePreviewText.isEmpty
-            ? "Empty Note"
+            ? "Empty Draft"
             : String(NeatelleCore.parseMarkdownDoc(std.string(deletedNotePreviewText)).text)
         DeletedNotePreviewTextView(
             text: previewText,
@@ -1525,7 +1525,7 @@ private struct LinkInsertionSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Insert Link")
                 .font(.title2.weight(.semibold))
-            Text(initialText.isEmpty ? "Add a link to your note." : "Link “\(initialText)” to a destination.")
+            Text(initialText.isEmpty ? "Add a link to your draft." : "Link “\(initialText)” to a destination.")
                 .foregroundStyle(.secondary)
             TextField("https://example.com", text: $destination)
                 .textFieldStyle(.roundedBorder)

@@ -144,9 +144,9 @@ struct NeatelleLogsView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.secondary)
                 HStack(spacing: 14) {
-                    inspectorStat("Notes", "\(logger.metrics.notesCount) (\(formatBytes(logger.metrics.totalNotesBytes)))")
+                    inspectorStat("Drafts", "\(logger.metrics.notesCount) (\(formatBytes(logger.metrics.totalNotesBytes)))")
                     inspectorStat("Trash", "\(logger.metrics.deletedNotesCount) (\(formatBytes(logger.metrics.trashBytes)))")
-                    inspectorStat("Active Note", formatBytes(logger.metrics.activeNoteBytes))
+                    inspectorStat("Active Draft", formatBytes(logger.metrics.activeNoteBytes))
                     inspectorStat("Log File", formatBytes(Int(logger.metrics.logFileBytes)))
                     inspectorStat("Autosave", logger.metrics.autosavePending ? "Pending" : "Idle")
                 }

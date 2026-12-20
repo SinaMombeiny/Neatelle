@@ -89,7 +89,7 @@ struct WritingPreferencesView: View {
                 SettingsSection(title: "Typography", colorScheme: colorScheme) {
                     SettingsRow(
                         title: "Font Family",
-                        subtitle: "Typeface used for note body text",
+                        subtitle: "Typeface used for draft body text",
                         isModified: preferences.fontFamily != WritingPreferences.defaults.fontFamily,
                         onReset: { preferences.fontFamily = WritingPreferences.defaults.fontFamily }
                     ) {
@@ -106,7 +106,7 @@ struct WritingPreferencesView: View {
 
                     SettingsStepperRow(
                         title: "Font Size",
-                        subtitle: "Default text size for new notes",
+                        subtitle: "Default text size for new drafts",
                         valueText: "\(Int(preferences.fontSize)) pt",
                         value: $preferences.fontSize,
                         range: 9...48,
@@ -154,7 +154,7 @@ struct WritingPreferencesView: View {
                 SettingsSection(title: "Writing", colorScheme: colorScheme) {
                     SettingsRow(
                         title: "Text Alignment",
-                        subtitle: "Horizontal alignment for note paragraphs",
+                        subtitle: "Horizontal alignment for draft paragraphs",
                         isModified: preferences.textAlignment != WritingPreferences.defaults.textAlignment,
                         onReset: { preferences.textAlignment = WritingPreferences.defaults.textAlignment }
                     ) {
@@ -172,8 +172,8 @@ struct WritingPreferencesView: View {
                     SettingsDivider(colorScheme: colorScheme)
 
                     SettingsRow(
-                        title: "Reveal Notes on Hover",
-                        subtitle: "Show the notes panel when the pointer reaches the left edge, hide it when you move away",
+                        title: "Reveal Drafts on Hover",
+                        subtitle: "Show the drafts panel when the pointer reaches the left edge, hide it when you move away",
                         isModified: preferences.edgeRevealNotes != WritingPreferences.defaults.edgeRevealNotes,
                         onReset: { preferences.edgeRevealNotes = WritingPreferences.defaults.edgeRevealNotes }
                     ) {
