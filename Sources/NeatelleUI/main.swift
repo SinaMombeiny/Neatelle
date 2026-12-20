@@ -640,7 +640,8 @@ struct ContentView: View {
                         onDelete: deleteNote,
                         onRestore: restoreNote,
                         onPermanentDelete: permanentlyDeleteNote,
-                        onEditingChanged: { isRenamingNote = $0 }
+                        onEditingChanged: { isRenamingNote = $0 },
+                        onSetNotesVisible: setNotesVisible
                     )
                     .frame(width: sidebarWidth)
                     .onHover { hovering in
@@ -674,15 +675,7 @@ struct ContentView: View {
                         commandRelay: commandRelay,
                         onSelectNote: selectNote,
                         toggleNotes: { showsNotes.toggle() },
-                        setNotesVisible: { visible in
-                            cancelHoverReveal()
-                            cancelHoverClose()
-                            hoverRevealOpened = false
-                            guard showsNotes != visible else { return }
-                            withAnimation(.spring(response: 0.32, dampingFraction: 1.0)) {
-                                showsNotes = visible
-                            }
-                        }
+                        setNotesVisible: setNotesVisible
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay(alignment: .top) {
@@ -896,6 +889,16 @@ struct ContentView: View {
     private func cancelHoverReveal() {
         hoverRevealTask?.cancel()
         hoverRevealTask = nil
+    }
+
+    private func setNotesVisible(_ visible: Bool) {
+        cancelHoverReveal()
+        cancelHoverClose()
+        hoverRevealOpened = false
+        guard showsNotes != visible else { return }
+        withAnimation(.spring(response: 0.32, dampingFraction: 1.0)) {
+            showsNotes = visible
+        }
     }
 
     private func cancelHoverClose() {

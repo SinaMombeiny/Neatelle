@@ -1322,7 +1322,9 @@ final class HorizontalCodeScrollView: NSScrollView {
     override func scrollWheel(with event: NSEvent) {
         let dy = abs(event.scrollingDeltaY)
         let dx = abs(event.scrollingDeltaX)
-        if dy > dx {
+        let docWidth = documentView?.bounds.width ?? 0
+        let canScrollHorizontally = hasHorizontalScroller && docWidth > contentView.bounds.width + 1
+        if dy > dx || !canScrollHorizontally {
             if let outer = enclosingScrollView {
                 outer.scrollWheel(with: event)
             } else {

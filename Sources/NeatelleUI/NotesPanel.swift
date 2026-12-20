@@ -53,6 +53,7 @@ struct NotesPanel: View {
     let onRestore: (String) -> Void
     let onPermanentDelete: (String) -> Void
     let onEditingChanged: (Bool) -> Void
+    let onSetNotesVisible: (Bool) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Namespace private var activeNoteGlassNamespace
@@ -119,9 +120,13 @@ struct NotesPanel: View {
             }
         }
         .background {
-            NotesPanelKeyMonitor(isRenaming: renamingNoteId != nil) { action in
-                handleKeyAction(action)
-            }
+            NotesPanelKeyMonitor(
+                isRenaming: renamingNoteId != nil,
+                onAction: { action in
+                    handleKeyAction(action)
+                },
+                onSetNotesVisible: onSetNotesVisible
+            )
         }
         .confirmationDialog("Delete Forever?", isPresented: Binding(
             get: { noteToPermanentlyDelete != nil },
@@ -633,9 +638,10 @@ struct NotesPanel: View {
 private struct NotesPanelKeyMonitor: NSViewRepresentable {
     let isRenaming: Bool
     let onAction: (NeatelleCore.NotesPanelKeyAction) -> Void
+    let onSetNotesVisible: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(isRenaming: isRenaming, onAction: onAction)
+        Coordinator(isRenaming: isRenaming, onAction: onAction, onSetNotesVisible: onSetNotesVisible)
     }
 
     func makeNSView(context: Context) -> NSView {
@@ -649,6 +655,7 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
         context.coordinator.hostView = nsView
         context.coordinator.isRenaming = isRenaming
         context.coordinator.onAction = onAction
+        context.coordinator.onSetNotesVisible = onSetNotesVisible
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
@@ -660,13 +667,21 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
         weak var hostView: NSView?
         var isRenaming: Bool
         var onAction: (NeatelleCore.NotesPanelKeyAction) -> Void
+        var onSetNotesVisible: (Bool) -> Void
         private var keyMonitor: Any?
         private var mouseMonitor: Any?
+        private var scrollMonitor: Any?
         private var hasPanelFocus = false
+        private var swipeState = NeatelleCore.NotesSwipeState()
 
-        init(isRenaming: Bool, onAction: @escaping (NeatelleCore.NotesPanelKeyAction) -> Void) {
+        init(
+            isRenaming: Bool,
+            onAction: @escaping (NeatelleCore.NotesPanelKeyAction) -> Void,
+            onSetNotesVisible: @escaping (Bool) -> Void
+        ) {
             self.isRenaming = isRenaming
             self.onAction = onAction
+            self.onSetNotesVisible = onSetNotesVisible
         }
 
         func startMonitoring() {
@@ -716,6 +731,44 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
                     return nil
                 }
             }
+
+            if scrollMonitor == nil {
+                scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                    guard let self,
+                          let hostView = self.hostView,
+                          let window = hostView.window,
+                          event.window === window,
+                          window.attachedSheet == nil else {
+                        return event
+                    }
+                    let point = hostView.convert(event.locationInWindow, from: nil)
+                    guard hostView.bounds.contains(point) else { return event }
+                    let phase: Int32 = if event.phase == .began {
+                        1
+                    } else if event.phase == .ended || event.phase == .cancelled {
+                        2
+                    } else {
+                        0
+                    }
+                    let decision = NeatelleCore.updateNotesSwipe(
+                        self.swipeState,
+                        event.hasPreciseScrollingDeltas,
+                        !event.momentumPhase.isEmpty,
+                        phase,
+                        Double(event.scrollingDeltaX),
+                        Double(event.scrollingDeltaY),
+                        event.isDirectionInvertedFromDevice
+                    )
+                    self.swipeState = decision.state
+                    if decision.shouldTogglePanel {
+                        let shouldOpen = decision.openPanel
+                        DispatchQueue.main.async { [weak self] in
+                            self?.onSetNotesVisible(shouldOpen)
+                        }
+                    }
+                    return decision.consumeEvent ? nil : event
+                }
+            }
         }
 
         func stopMonitoring() {
@@ -726,6 +779,10 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
             if let mouseMonitor {
                 NSEvent.removeMonitor(mouseMonitor)
                 self.mouseMonitor = nil
+            }
+            if let scrollMonitor {
+                NSEvent.removeMonitor(scrollMonitor)
+                self.scrollMonitor = nil
             }
         }
     }
