@@ -673,7 +673,16 @@ struct ContentView: View {
                         undoManager: undoController.undoManager,
                         commandRelay: commandRelay,
                         onSelectNote: selectNote,
-                        toggleNotes: { showsNotes.toggle() }
+                        toggleNotes: { showsNotes.toggle() },
+                        setNotesVisible: { visible in
+                            cancelHoverReveal()
+                            cancelHoverClose()
+                            hoverRevealOpened = false
+                            guard showsNotes != visible else { return }
+                            withAnimation(.spring(response: 0.32, dampingFraction: 1.0)) {
+                                showsNotes = visible
+                            }
+                        }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay(alignment: .top) {

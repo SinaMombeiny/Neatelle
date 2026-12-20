@@ -423,6 +423,56 @@ ShortcutAction formattingShortcutAction(const std::string &key, bool primary, bo
 ShortcutAction undoRedoShortcutAction(const std::string &key, bool primary, bool shift, bool option,
                                       bool control);
 
+using StringVector = std::vector<std::string>;
+
+enum class SwipeDirection : std::int32_t {
+    none,
+    horizontal,
+    vertical,
+};
+
+struct NotesSwipeState {
+    double deltaX{};
+    double deltaY{};
+    SwipeDirection direction{SwipeDirection::none};
+    bool handled{};
+};
+
+struct NotesSwipeDecision {
+    bool consumeEvent{};
+    bool shouldTogglePanel{};
+    bool openPanel{};
+    NotesSwipeState state;
+};
+
+/// Updates the two-finger horizontal trackpad swipe state machine.
+/// `phase`: 0 = changed/other, 1 = began, 2 = ended/cancelled.
+NotesSwipeDecision updateNotesSwipe(const NotesSwipeState &previous,
+                                    bool hasPreciseDeltas,
+                                    bool isMomentum,
+                                    std::int32_t phase,
+                                    double scrollingDeltaX,
+                                    double scrollingDeltaY,
+                                    bool directionInvertedFromDevice);
+
+enum class NotesPanelKeyAction : std::int32_t {
+    none,
+    selectPrevious,
+    selectNext,
+    deleteSelected,
+};
+
+/// Maps macOS virtual key codes for the left notes panel.
+NotesPanelKeyAction notesPanelKeyAction(std::uint16_t keyCode, bool command,
+                                        bool shift, bool option, bool control,
+                                        bool isRenaming);
+
+/// Returns the adjacent note ID when stepping by `delta` (-1 up, +1 down),
+/// clamped to `orderedIds`. Empty when unchanged or empty.
+std::string adjacentNoteId(const StringVector &orderedIds,
+                           const std::string &currentId,
+                           std::int32_t delta);
+
 DiagnosticsSnapshot diagnostics();
 
 using UpdateMessageCallback = void (*)(const char *, const char *);

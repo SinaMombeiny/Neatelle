@@ -1434,6 +1434,98 @@ DiagnosticsSnapshot diagnostics() {
     return result;
 }
 
+NotesSwipeDecision updateNotesSwipe(const NotesSwipeState &previous,
+                                    bool hasPreciseDeltas,
+                                    bool isMomentum,
+                                    std::int32_t phase,
+                                    double scrollingDeltaX,
+                                    double scrollingDeltaY,
+                                    bool directionInvertedFromDevice) {
+    NotesSwipeDecision decision;
+    decision.state = previous;
+
+    if (!hasPreciseDeltas || isMomentum) {
+        return decision;
+    }
+    if (phase == 1) {
+        decision.state = NotesSwipeState{};
+        return decision;
+    }
+    if (phase == 2) {
+        decision.consumeEvent = (previous.direction == SwipeDirection::horizontal);
+        decision.state = NotesSwipeState{};
+        return decision;
+    }
+    if (previous.direction == SwipeDirection::vertical) {
+        return decision;
+    }
+
+    // Match physical finger direction regardless of macOS natural scrolling.
+    const double fingerDeltaX = directionInvertedFromDevice ? scrollingDeltaX : -scrollingDeltaX;
+    decision.state.deltaX += fingerDeltaX;
+    decision.state.deltaY += std::abs(scrollingDeltaY);
+
+    const double absX = std::abs(decision.state.deltaX);
+    if (decision.state.direction == SwipeDirection::none) {
+        if (absX > 6.0 && absX > decision.state.deltaY * 1.3) {
+            decision.state.direction = SwipeDirection::horizontal;
+        } else if (decision.state.deltaY > 6.0 && decision.state.deltaY >= absX) {
+            decision.state.direction = SwipeDirection::vertical;
+            return decision;
+        }
+    }
+    if (decision.state.direction != SwipeDirection::horizontal) {
+        return decision;
+    }
+    decision.consumeEvent = true;
+    if (!decision.state.handled && absX >= 24.0) {
+        decision.state.handled = true;
+        decision.shouldTogglePanel = true;
+        decision.openPanel = (decision.state.deltaX > 0.0);
+    }
+    return decision;
+}
+
+NotesPanelKeyAction notesPanelKeyAction(std::uint16_t keyCode, bool command,
+                                        bool shift, bool option, bool control,
+                                        bool isRenaming) {
+    if (isRenaming || command || shift || option || control) {
+        return NotesPanelKeyAction::none;
+    }
+    switch (keyCode) {
+    case 126: return NotesPanelKeyAction::selectPrevious; // Up Arrow
+    case 125: return NotesPanelKeyAction::selectNext;     // Down Arrow
+    case 51:                                              // Backspace / Delete
+    case 117: return NotesPanelKeyAction::deleteSelected; // Forward Delete
+    default: return NotesPanelKeyAction::none;
+    }
+}
+
+std::string adjacentNoteId(const StringVector &orderedIds,
+                           const std::string &currentId,
+                           std::int32_t delta) {
+    if (orderedIds.empty() || delta == 0) {
+        return {};
+    }
+    std::ptrdiff_t currentIndex = -1;
+    for (std::size_t i = 0; i < orderedIds.size(); ++i) {
+        if (orderedIds[i] == currentId) {
+            currentIndex = static_cast<std::ptrdiff_t>(i);
+            break;
+        }
+    }
+    if (currentIndex < 0) {
+        return delta > 0 ? orderedIds.front() : orderedIds.back();
+    }
+    const std::ptrdiff_t maxIndex = static_cast<std::ptrdiff_t>(orderedIds.size() - 1);
+    const std::ptrdiff_t nextIndex = std::clamp(currentIndex + static_cast<std::ptrdiff_t>(delta),
+                                                static_cast<std::ptrdiff_t>(0), maxIndex);
+    if (nextIndex == currentIndex) {
+        return {};
+    }
+    return orderedIds[static_cast<std::size_t>(nextIndex)];
+}
+
 /// Test-only hooks (not declared in the public header): arm a gate that
 /// blocks the next disk write so tests can observe concurrent reads.
 namespace Testing {

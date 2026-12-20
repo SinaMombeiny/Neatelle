@@ -284,6 +284,8 @@ final class EditorScrollView: NSScrollView {
     private var lastAppliedMaxWidth: CGFloat = -1
     private var lastAppliedVerticalInset: CGFloat = -1
     private var isSuppressingAutoScroll = false
+    var setNotesVisible: ((Bool) -> Void)?
+    private var swipeState = NeatelleCore.NotesSwipeState()
     /// Pinned while the editor width changes (sidebar toggle, window resize).
     /// AppKit issues its own scrolls during the reflow; without a pin each of
     /// them overwrote the saved position and the viewport ratcheted upwards.
@@ -362,9 +364,41 @@ final class EditorScrollView: NSScrollView {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        if handleNotesSwipe(with: event) {
+            return
+        }
         // Explicit user scrolling wins over any in-flight reflow pin.
         releaseScrollPin()
         super.scrollWheel(with: event)
+    }
+
+    private func handleNotesSwipe(with event: NSEvent) -> Bool {
+        let phase: Int32 = if event.phase == .began {
+            1
+        } else if event.phase == .ended || event.phase == .cancelled {
+            2
+        } else {
+            0
+        }
+        let decision = NeatelleCore.updateNotesSwipe(
+            swipeState,
+            event.hasPreciseScrollingDeltas,
+            !event.momentumPhase.isEmpty,
+            phase,
+            Double(event.scrollingDeltaX),
+            Double(event.scrollingDeltaY),
+            event.isDirectionInvertedFromDevice
+        )
+        swipeState = decision.state
+        if decision.shouldTogglePanel {
+            let shouldOpen = decision.openPanel
+            // Trigger outside AppKit's synchronous scroll-tracking pass so
+            // SwiftUI runs the exact same smooth spring animation as Cmd+P.
+            DispatchQueue.main.async { [weak self] in
+                self?.setNotesVisible?(shouldOpen)
+            }
+        }
+        return decision.consumeEvent
     }
 
     override func scroll(_ clipView: NSClipView, to point: NSPoint) {
@@ -517,6 +551,7 @@ struct EditorTextView: NSViewRepresentable {
     let commandRelay: EditorCommandRelay
     let onSelectNote: (String) -> Void
     let toggleNotes: () -> Void
+    let setNotesVisible: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -526,6 +561,7 @@ struct EditorTextView: NSViewRepresentable {
         let scrollView = EditorScrollView()
         scrollView.editorMaxWidth = CGFloat(preferences.editorMaxWidth)
         scrollView.verticalInset = topContentInset
+        scrollView.setNotesVisible = setNotesVisible
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
@@ -638,6 +674,7 @@ struct EditorTextView: NSViewRepresentable {
         textView.topSafeZoneHeight = topSafeZoneHeight
         scrollView.editorMaxWidth = CGFloat(preferences.editorMaxWidth)
         scrollView.verticalInset = topContentInset
+        scrollView.setNotesVisible = setNotesVisible
 
         let targetAppearance = isDark ? NSAppearance(named: .darkAqua) : NSAppearance(named: .aqua)
         if scrollView.appearance != targetAppearance {

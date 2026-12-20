@@ -118,6 +118,11 @@ struct NotesPanel: View {
                 }
             }
         }
+        .background {
+            NotesPanelKeyMonitor(isRenaming: renamingNoteId != nil) { action in
+                handleKeyAction(action)
+            }
+        }
         .confirmationDialog("Delete Forever?", isPresented: Binding(
             get: { noteToPermanentlyDelete != nil },
             set: { if !$0 { noteToPermanentlyDelete = nil } }
@@ -153,23 +158,30 @@ struct NotesPanel: View {
             .padding(.top, isFullScreen ? 24 : 52)
             .padding(.bottom, 14)
 
-            ScrollView {
-                notesListContent
-                    .padding(.horizontal, 12)
-            }
-            .onAppear {
-                if displayedActiveNote.isEmpty {
-                    displayedActiveNote = activeNote
+            ScrollViewReader { proxy in
+                ScrollView {
+                    notesListContent
+                        .padding(.horizontal, 12)
                 }
-            }
-            .onChange(of: activeNote) { _, newValue in
-                guard displayedActiveNote != newValue else { return }
-                withAnimation(.spring(response: 0.14, dampingFraction: 0.90)) {
-                    displayedActiveNote = newValue
+                .onAppear {
+                    if displayedActiveNote.isEmpty {
+                        displayedActiveNote = activeNote
+                    }
                 }
-            }
-            .onDisappear {
-                pendingSelectTask?.cancel()
+                .onChange(of: activeNote) { _, newValue in
+                    if displayedActiveNote != newValue {
+                        withAnimation(.spring(response: 0.14, dampingFraction: 0.90)) {
+                            displayedActiveNote = newValue
+                        }
+                    }
+                    guard !newValue.isEmpty else { return }
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        proxy.scrollTo(newValue)
+                    }
+                }
+                .onDisappear {
+                    pendingSelectTask?.cancel()
+                }
             }
         }
     }
@@ -198,35 +210,44 @@ struct NotesPanel: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(deletedNotes) { note in
-                            Button {
-                                withAnimation(.spring(response: 0.16, dampingFraction: 0.88)) {
-                                    onSelectDeleted(note.id)
-                                }
-                            } label: {
-                                deletedNoteRow(note)
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            ForEach(deletedNotes) { note in
                                 Button {
-                                    onSelectDeleted(nil)
-                                    onRestore(note.id)
-                                    showingRecentlyDeleted = false
+                                    withAnimation(.spring(response: 0.16, dampingFraction: 0.88)) {
+                                        onSelectDeleted(note.id)
+                                    }
                                 } label: {
-                                    Label("Recover", systemImage: "arrow.uturn.backward")
+                                    deletedNoteRow(note)
                                 }
-                                Divider()
-                                Button(role: .destructive) {
-                                    noteToPermanentlyDelete = note
-                                } label: {
-                                    Label("Delete Forever", systemImage: "trash")
+                                .id(note.id)
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button {
+                                        onSelectDeleted(nil)
+                                        onRestore(note.id)
+                                        showingRecentlyDeleted = false
+                                    } label: {
+                                        Label("Recover", systemImage: "arrow.uturn.backward")
+                                    }
+                                    Divider()
+                                    Button(role: .destructive) {
+                                        noteToPermanentlyDelete = note
+                                    } label: {
+                                        Label("Delete Forever", systemImage: "trash")
+                                    }
                                 }
                             }
                         }
+                        .padding(.horizontal, 12)
                     }
-                    .padding(.horizontal, 12)
+                    .onChange(of: selectedDeletedNoteId) { _, newValue in
+                        guard let newValue else { return }
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            proxy.scrollTo(newValue)
+                        }
+                    }
                 }
             }
         }
@@ -467,6 +488,7 @@ struct NotesPanel: View {
                                 }
                             }
                     }
+                    .id(note.id)
                     .buttonStyle(.plain)
                     .onAppear { materializedNoteIds.insert(note.id) }
                     .onDisappear { materializedNoteIds.remove(note.id) }
@@ -550,12 +572,162 @@ struct NotesPanel: View {
         }
     }
 
+    private func handleKeyAction(_ action: NeatelleCore.NotesPanelKeyAction) {
+        if showingRecentlyDeleted {
+            switch action {
+            case .selectPrevious, .selectNext:
+                var ids = NeatelleCore.StringVector()
+                for note in deletedNotes {
+                    ids.push_back(std.string(note.id))
+                }
+                let delta: Int32 = action == .selectPrevious ? -1 : 1
+                let nextId = String(NeatelleCore.adjacentNoteId(ids, std.string(selectedDeletedNoteId ?? ""), delta))
+                guard !nextId.isEmpty else { return }
+                withAnimation(.spring(response: 0.16, dampingFraction: 0.88)) {
+                    onSelectDeleted(nextId)
+                }
+            case .deleteSelected:
+                guard let selectedDeletedNoteId,
+                      let target = deletedNotes.first(where: { $0.id == selectedDeletedNoteId }) else {
+                    return
+                }
+                noteToPermanentlyDelete = target
+            default:
+                break
+            }
+            return
+        }
+
+        let currentId = displayedActiveNote.isEmpty ? activeNote : displayedActiveNote
+        switch action {
+        case .selectPrevious, .selectNext:
+            var ids = NeatelleCore.StringVector()
+            for note in notes {
+                ids.push_back(std.string(note.id))
+            }
+            let delta: Int32 = action == .selectPrevious ? -1 : 1
+            let nextId = String(NeatelleCore.adjacentNoteId(ids, std.string(currentId), delta))
+            guard !nextId.isEmpty else { return }
+            pendingSelectTask?.cancel()
+            withAnimation(.spring(response: 0.14, dampingFraction: 0.90)) {
+                displayedActiveNote = nextId
+            }
+            onSelect(nextId)
+        case .deleteSelected:
+            guard !currentId.isEmpty, notes.contains(where: { $0.id == currentId }) else { return }
+            onDelete(currentId)
+        default:
+            break
+        }
+    }
+
     private func commitRename(_ identifier: String) {
         let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
         renamingNoteId = nil
         renameFocused = false
         guard !trimmed.isEmpty else { return }
         onRename(identifier, trimmed)
+    }
+}
+
+private struct NotesPanelKeyMonitor: NSViewRepresentable {
+    let isRenaming: Bool
+    let onAction: (NeatelleCore.NotesPanelKeyAction) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isRenaming: isRenaming, onAction: onAction)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        context.coordinator.hostView = view
+        context.coordinator.startMonitoring()
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.hostView = nsView
+        context.coordinator.isRenaming = isRenaming
+        context.coordinator.onAction = onAction
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.stopMonitoring()
+    }
+
+    @MainActor
+    final class Coordinator {
+        weak var hostView: NSView?
+        var isRenaming: Bool
+        var onAction: (NeatelleCore.NotesPanelKeyAction) -> Void
+        private var keyMonitor: Any?
+        private var mouseMonitor: Any?
+        private var hasPanelFocus = false
+
+        init(isRenaming: Bool, onAction: @escaping (NeatelleCore.NotesPanelKeyAction) -> Void) {
+            self.isRenaming = isRenaming
+            self.onAction = onAction
+        }
+
+        func startMonitoring() {
+            if mouseMonitor == nil {
+                mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                    guard let self,
+                          let hostView = self.hostView,
+                          let window = hostView.window,
+                          event.window === window else {
+                        return event
+                    }
+                    let point = hostView.convert(event.locationInWindow, from: nil)
+                    let inside = hostView.bounds.contains(point)
+                    self.hasPanelFocus = inside
+                    if inside && !self.isRenaming {
+                        if let responder = window.firstResponder as? NSTextView,
+                           responder is MarkdownTextView || responder is CodeBlockTextView {
+                            window.makeFirstResponder(nil)
+                        }
+                    }
+                    return event
+                }
+            }
+
+            if keyMonitor == nil {
+                keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    guard let self,
+                          self.hasPanelFocus,
+                          let window = self.hostView?.window,
+                          event.window === window,
+                          window.attachedSheet == nil else {
+                        return event
+                    }
+                    let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                    let action = NeatelleCore.notesPanelKeyAction(
+                        event.keyCode,
+                        flags.contains(.command),
+                        flags.contains(.shift),
+                        flags.contains(.option),
+                        flags.contains(.control),
+                        self.isRenaming
+                    )
+                    guard action != .none else { return event }
+                    DispatchQueue.main.async {
+                        self.onAction(action)
+                    }
+                    return nil
+                }
+            }
+        }
+
+        func stopMonitoring() {
+            if let keyMonitor {
+                NSEvent.removeMonitor(keyMonitor)
+                self.keyMonitor = nil
+            }
+            if let mouseMonitor {
+                NSEvent.removeMonitor(mouseMonitor)
+                self.mouseMonitor = nil
+            }
+        }
     }
 }
 
