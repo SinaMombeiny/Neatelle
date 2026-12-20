@@ -69,9 +69,42 @@ private enum MarkdownPresentationAdapter {
         return nil
     }
 
+    private static let boolKeys: [(NSAttributedString.Key, String)] = [
+        (.neatelleBold, "bold"),
+        (.neatelleItalic, "italic"),
+        (.neatelleUnderline, "underline"),
+        (.neatelleStrike, "strike"),
+        (.neatelleInlineCode, "inlineCode")
+    ]
+
     static func parse(_ markdown: String) -> NSMutableAttributedString {
         let parsed = NeatelleCore.parseMarkdownDoc(std.string(markdown))
         return attributedText(for: parsed)
+    }
+
+    /// Computes the plain string `attributedText(for:)` would produce (with
+    /// object-replacement placeholders for code blocks) without allocating
+    /// an attributed string or throwaway `CodeBlockAttachment` objects.
+    static func plainText(for parsed: NeatelleCore.ParsedMarkdown) -> String {
+        let base = NSMutableString(string: String(parsed.text))
+        var codeRanges: [NSRange] = []
+        for cppSpan in parsed.spans where String(cppSpan.kind) == "code" {
+            let range = NSRange(location: Int(cppSpan.start), length: Int(cppSpan.length))
+            guard range.location >= 0, NSMaxRange(range) <= base.length else { continue }
+            codeRanges.append(range)
+        }
+        var endsWithCodeBlock = false
+        if !codeRanges.isEmpty {
+            let sorted = codeRanges.sorted { $0.location > $1.location }
+            for range in sorted {
+                base.replaceCharacters(in: range, with: "\u{FFFC}")
+            }
+            endsWithCodeBlock = base.length > 0 && base.character(at: base.length - 1) == 0xFFFC
+        }
+        if endsWithCodeBlock {
+            base.append("\n")
+        }
+        return base as String
     }
 
     static func attributedText(for parsed: NeatelleCore.ParsedMarkdown) -> NSMutableAttributedString {
@@ -129,14 +162,7 @@ private enum MarkdownPresentationAdapter {
         // document once per attribute kind (seven passes per keystroke).
         text.enumerateAttributes(in: fullRange, options: []) { attrs, range, _ in
             guard range.length > 0 else { return }
-            let boolKeys: [(NSAttributedString.Key, String)] = [
-                (.neatelleBold, "bold"),
-                (.neatelleItalic, "italic"),
-                (.neatelleUnderline, "underline"),
-                (.neatelleStrike, "strike"),
-                (.neatelleInlineCode, "inlineCode")
-            ]
-            for (key, kind) in boolKeys where (attrs[key] as? Bool) == true {
+            for (key, kind) in Self.boolKeys where (attrs[key] as? Bool) == true {
                 spans.append(CoreMarkdownSpan(start: range.location, length: range.length, kind: kind, value: ""))
             }
             if let level = attrs[.neatelleHeading] as? Int, (1...3).contains(level) {
@@ -635,7 +661,7 @@ struct EditorTextView: NSViewRepresentable {
         if context.coordinator.currentNoteId != noteId || context.coordinator.lastSerializedMarkdown != text {
             context.coordinator.loadMarkdown(text, into: textView, noteId: noteId)
         } else if context.coordinator.lastPreferences != preferences || context.coordinator.lastNoteFontSize != noteFontSize || context.coordinator.lastIsDark != isDark {
-            context.coordinator.attachCodeBlockDelegates(in: textView)
+            context.coordinator.attachCodeBlockDelegates(in: textView, syncViews: false)
             context.coordinator.applyVisualStyles(to: textView)
         }
     }
@@ -684,7 +710,7 @@ struct EditorTextView: NSViewRepresentable {
             let undoManager = textView.undoManager
             undoManager?.disableUndoRegistration()
             textView.textStorage?.setAttributedString(parsed)
-            attachCodeBlockDelegates(in: textView)
+            attachCodeBlockDelegates(in: textView, syncViews: false)
             textView.setSelectedRange(NSRange(location: parsed.length, length: 0))
             undoManager?.enableUndoRegistration()
             lastSerializedMarkdown = markdown
@@ -692,7 +718,7 @@ struct EditorTextView: NSViewRepresentable {
             applyingMarkdown = false
         }
 
-        fileprivate func attachCodeBlockDelegates(in textView: MarkdownTextView) {
+        fileprivate func attachCodeBlockDelegates(in textView: MarkdownTextView, syncViews: Bool = true) {
             let wrapLines = parent.preferences.codeWordWrap
             if let storage = textView.textStorage, storage.length > 0 {
                 let fullRange = NSRange(location: 0, length: storage.length)
@@ -707,7 +733,9 @@ struct EditorTextView: NSViewRepresentable {
                     }
                 }
             }
-            textView.syncCodeBlockViews()
+            if syncViews {
+                textView.syncCodeBlockViews()
+            }
         }
 
         func codeBlockDidChange(_ attachment: CodeBlockAttachment) {
@@ -846,10 +874,11 @@ struct EditorTextView: NSViewRepresentable {
             // Serialize existing attributed storage first so existing links/formatting
             // are preserved when live markdown syntax is parsed.
             let serialized = MarkdownPresentationAdapter.serialize(storage)
-            let reparsed = MarkdownPresentationAdapter.parse(serialized)
+            let parsed = NeatelleCore.parseMarkdownDoc(std.string(serialized))
 
-            let didReparseText = reparsed.string != storage.string
+            let didReparseText = MarkdownPresentationAdapter.plainText(for: parsed) != storage.string
             if didReparseText {
+                let reparsed = MarkdownPresentationAdapter.attributedText(for: parsed)
                 applyingMarkdown = true
                 var existingAttachments: [CodeBlockAttachment] = []
                 storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, _, _ in
@@ -883,7 +912,7 @@ struct EditorTextView: NSViewRepresentable {
                 ).length
 
                 storage.setAttributedString(reparsed)
-                attachCodeBlockDelegates(in: textView)
+                attachCodeBlockDelegates(in: textView, syncViews: false)
                 let start = min(mappedStart, reparsed.length)
                 let end = min(max(mappedEnd, start), reparsed.length)
                 textView.setSelectedRange(NSRange(location: start, length: end - start))
@@ -1653,7 +1682,7 @@ struct EditorTextView: NSViewRepresentable {
             }
             storage.setAttributedString(MarkdownPresentationAdapter.parse(restoredMarkdown))
             if let markdownTarget = target as? MarkdownTextView {
-                attachCodeBlockDelegates(in: markdownTarget)
+                attachCodeBlockDelegates(in: markdownTarget, syncViews: false)
             }
             let length = storage.length
             let location = min(max(Int(result.selectionStart), 0), length)
@@ -1864,8 +1893,8 @@ final class MarkdownTextView: NSTextView {
         // pays for a full AppKit editor per block.
         let origin = textContainerOrigin
         let visible = visibleRect
-        let activationMargin = max(400, visible.height)
-        let keepMargin = activationMargin * 2
+        let activationMargin = max(200, visible.height * 0.5)
+        let keepMargin = max(400, visible.height)
         let activationRect = visible.insetBy(dx: 0, dy: -activationMargin)
         let keepRect = visible.insetBy(dx: 0, dy: -keepMargin)
 

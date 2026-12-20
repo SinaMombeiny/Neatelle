@@ -426,7 +426,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         isUpdatingText = false
         cachedHeightDirty = true
         updateHeaderControls()
-        applyWrapMode()
+        applyWrapMode(ensureLayout: false)
         applySyntaxHighlighting()
         gutterView.needsDisplay = true
     }
@@ -473,7 +473,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         needsLayout = true
     }
 
-    private func applyWrapMode() {
+    private func applyWrapMode(ensureLayout: Bool = true) {
         let wrap = attachment?.wrapLines ?? false
         if wrap {
             codeScrollView.hasHorizontalScroller = false
@@ -497,7 +497,9 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
             codeTextView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         }
         cachedHeightDirty = true
-        codeTextView.layoutManager?.ensureLayout(for: codeTextView.textContainer!)
+        if ensureLayout, let textContainer = codeTextView.textContainer {
+            codeTextView.layoutManager?.ensureLayout(for: textContainer)
+        }
     }
 
     func updateWrapMode() {
@@ -1480,8 +1482,9 @@ final class CodeBlockTextView: NSTextView {
     override func moveUp(_ sender: Any?) {
         let sel = selectedRange()
         if sel.length == 0 {
-            let prefix = (string as NSString).substring(to: sel.location)
-            if !prefix.contains("\n") {
+            let source = string as NSString
+            let prefixRange = NSRange(location: 0, length: min(sel.location, source.length))
+            if source.range(of: "\n", options: [], range: prefixRange).location == NSNotFound {
                 onExitBlock?(-1)
                 return
             }
@@ -1492,8 +1495,10 @@ final class CodeBlockTextView: NSTextView {
     override func moveDown(_ sender: Any?) {
         let sel = selectedRange()
         if sel.length == 0 {
-            let suffix = (string as NSString).substring(from: sel.location)
-            if !suffix.contains("\n") {
+            let source = string as NSString
+            let start = min(sel.location, source.length)
+            let suffixRange = NSRange(location: start, length: source.length - start)
+            if source.range(of: "\n", options: [], range: suffixRange).location == NSNotFound {
                 onExitBlock?(1)
                 return
             }
@@ -1577,7 +1582,10 @@ final class CodeLineNumberGutterView: NSView {
         )
         charIndex = min(charIndex, length - 1)
         charIndex = source.lineRange(for: NSRange(location: charIndex, length: 0)).location
-        var lineNumber = Int(NeatelleCore.lineNumberAt(std.string(textView.string), Int64(charIndex)))
+        var lineNumber = 1
+        for i in 0..<charIndex where source.character(at: i) == 10 {
+            lineNumber += 1
+        }
 
         while charIndex < length {
             let glyphIndex = layoutManager.glyphIndexForCharacter(at: charIndex)
