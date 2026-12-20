@@ -708,7 +708,6 @@ struct EditorTextView: NSViewRepresentable {
 
         let needsReload = context.coordinator.currentNoteId != noteId || context.coordinator.lastDocumentRevision != documentRevision
         let needsStyle = !needsReload && (context.coordinator.lastPreferences != preferences || context.coordinator.lastNoteFontSize != noteFontSize || context.coordinator.lastIsDark != isDark)
-        var didSyncViews = false
 
         let wasHidden = scrollView.isHidden
         if scrollView.isHidden != isEditorHidden || textView.isHidden != isEditorHidden {
@@ -735,7 +734,7 @@ struct EditorTextView: NSViewRepresentable {
         if needsReload {
             let markdown = String(NeatelleCore.bodyString())
             let loaded = context.coordinator.loadMarkdown(markdown, into: textView, noteId: noteId, revision: documentRevision)
-            if !loaded && !isEditorHidden && !didSyncViews {
+            if !loaded {
                 textView.syncCodeBlockViews()
             }
         } else if needsStyle {
