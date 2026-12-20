@@ -1937,8 +1937,8 @@ std::vector<TextUndoDiff> redoStack;
 void ensureUndoNoteLocked(const std::string &noteId) {
     if (undoNoteId != noteId) {
         undoNoteId = noteId;
-        undoStack.clear();
-        redoStack.clear();
+        std::vector<TextUndoDiff>().swap(undoStack);
+        std::vector<TextUndoDiff>().swap(redoStack);
     }
 }
 
@@ -1987,8 +1987,8 @@ TextUndoDiff makeDiff(const std::string &beforeText, const std::string &afterTex
 void clearTextUndoHistory(const std::string &noteId) {
     std::scoped_lock lock(undoMutex);
     undoNoteId = noteId;
-    undoStack.clear();
-    redoStack.clear();
+    std::vector<TextUndoDiff>().swap(undoStack);
+    std::vector<TextUndoDiff>().swap(redoStack);
 }
 
 void recordTextUndo(const std::string &noteId, const std::string &beforeText,

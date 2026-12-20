@@ -222,6 +222,13 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
 
     static let vsCodeFont: NSFont = NSFont(name: "Menlo", size: 13.5)
         ?? NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+    private static let darkBaseTextColor = NSColor(calibratedWhite: 0.86, alpha: 1)
+    private static let lightBaseTextColor = NSColor(calibratedWhite: 0.14, alpha: 1)
+    private static let baseParagraphStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 3
+        return style.copy() as? NSParagraphStyle ?? style
+    }()
     /// Text metrics are expensive to query and constant for the fixed font.
     static let codeSpaceWidth: CGFloat =
         (" " as NSString).size(withAttributes: [.font: vsCodeFont]).width
@@ -844,12 +851,9 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         guard affected.length > 0 else { return }
 
         let dark = isDarkAppearance
-        let baseColor = dark
-            ? NSColor(calibratedWhite: 0.86, alpha: 1)
-            : NSColor(calibratedWhite: 0.14, alpha: 1)
+        let baseColor = dark ? Self.darkBaseTextColor : Self.lightBaseTextColor
         let font = Self.vsCodeFont
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = 3
+        let paragraph = Self.baseParagraphStyle
 
         // Leave existing foreground colours in place so the line does not
         // flash uncoloured while typing; only font/indent change immediately.
@@ -955,9 +959,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         let target = NSIntersectionRange(range, NSRange(location: 0, length: length))
         guard target.length > 0 else { return }
         let dark = isDarkAppearance
-        let baseColor = dark
-            ? NSColor(calibratedWhite: 0.86, alpha: 1)
-            : NSColor(calibratedWhite: 0.14, alpha: 1)
+        let baseColor = dark ? Self.darkBaseTextColor : Self.lightBaseTextColor
         codeTextView.undoManager?.disableUndoRegistration()
         storage.beginEditing()
         storage.addAttribute(.foregroundColor, value: baseColor, range: target)
@@ -991,9 +993,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         let entire = NSRange(location: 0, length: storage.length)
         guard entire.length > 0 else { return }
         let dark = isDarkAppearance
-        let baseColor = dark
-            ? NSColor(calibratedWhite: 0.86, alpha: 1)
-            : NSColor(calibratedWhite: 0.14, alpha: 1)
+        let baseColor = dark ? Self.darkBaseTextColor : Self.lightBaseTextColor
         codeTextView.undoManager?.disableUndoRegistration()
         storage.beginEditing()
         storage.addAttribute(.foregroundColor, value: baseColor, range: entire)
@@ -1158,6 +1158,10 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
 
     private static var syntaxPaletteCache: [String: [String: NSColor]] = [:]
 
+    static func clearSyntaxPaletteCache() {
+        syntaxPaletteCache.removeAll(keepingCapacity: false)
+    }
+
     private static func syntaxPalette(for language: String, dark: Bool) -> [String: NSColor] {
         let key = "\(dark ? "d" : "l"):\(language)"
         if let cached = syntaxPaletteCache[key] {
@@ -1182,12 +1186,9 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         guard let storage = codeTextView.textStorage else { return }
         let dark = isDarkAppearance
         let entire = NSRange(location: 0, length: storage.length)
-        let baseColor = dark
-            ? NSColor(calibratedWhite: 0.86, alpha: 1)
-            : NSColor(calibratedWhite: 0.14, alpha: 1)
+        let baseColor = dark ? Self.darkBaseTextColor : Self.lightBaseTextColor
         let font = Self.vsCodeFont
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = 3
+        let paragraph = Self.baseParagraphStyle
 
         codeTextView.undoManager?.disableUndoRegistration()
         storage.beginEditing()
@@ -1347,7 +1348,7 @@ final class CodeBlockTextView: NSTextView {
     // Code block text views are created/destroyed frequently; a per-instance
     // undo manager keeps automatic registrations from outliving this view
     // on a longer-lived (window) undo stack.
-    private let codeBlockUndoManager: UndoManager = {
+    private lazy var codeBlockUndoManager: UndoManager = {
         let manager = UndoManager()
         manager.levelsOfUndo = 20
         return manager
@@ -1532,9 +1533,15 @@ final class CodeBlockTextView: NSTextView {
 }
 
 final class CodeLineNumberGutterView: NSView {
+    private static let darkGutterTextColor = NSColor(calibratedWhite: 0.34, alpha: 1)
+    private static let lightGutterTextColor = NSColor(calibratedWhite: 0.45, alpha: 1)
     weak var codeTextView: NSTextView?
-    var codeFont: NSFont = NSFont(name: "Menlo", size: 13.5) ?? NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+    var codeFont: NSFont = CodeBlockContainerView.vsCodeFont {
+        didSet { cachedDarkAttrs = nil; cachedLightAttrs = nil }
+    }
     var topInset: CGFloat = 6
+    private var cachedDarkAttrs: [NSAttributedString.Key: Any]?
+    private var cachedLightAttrs: [NSAttributedString.Key: Any]?
 
     override var isFlipped: Bool { true }
 
@@ -1554,10 +1561,24 @@ final class CodeLineNumberGutterView: NSView {
               let textContainer = textView.textContainer else { return }
 
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: codeFont,
-            .foregroundColor: isDark ? NSColor(calibratedWhite: 0.34, alpha: 1) : NSColor(calibratedWhite: 0.45, alpha: 1)
-        ]
+        let attrs: [NSAttributedString.Key: Any]
+        if isDark {
+            if let cachedDarkAttrs {
+                attrs = cachedDarkAttrs
+            } else {
+                let created: [NSAttributedString.Key: Any] = [.font: codeFont, .foregroundColor: Self.darkGutterTextColor]
+                cachedDarkAttrs = created
+                attrs = created
+            }
+        } else {
+            if let cachedLightAttrs {
+                attrs = cachedLightAttrs
+            } else {
+                let created: [NSAttributedString.Key: Any] = [.font: codeFont, .foregroundColor: Self.lightGutterTextColor]
+                cachedLightAttrs = created
+                attrs = created
+            }
+        }
 
         let source = textView.string as NSString
         let length = source.length

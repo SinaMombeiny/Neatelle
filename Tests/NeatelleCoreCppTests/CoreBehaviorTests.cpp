@@ -16,6 +16,10 @@ namespace NeatelleCore {
 namespace Testing {
 void setWriteGate(bool enabled);
 void releaseWriteGate();
+bool writeGateWasReached();
+void setLibraryLoadGate(bool enabled);
+void releaseLibraryLoadGate();
+bool libraryLoadGateWasReached();
 } // namespace Testing
 } // namespace NeatelleCore
 
@@ -137,6 +141,8 @@ void testTrashExpiry() {
     write("fresh", now - 1LL * 24 * 60 * 60);
 
     NeatelleCore::initialize();
+    NeatelleCore::startLibraryLoad();
+    NeatelleCore::waitForLibraryLoad();
     CHECK(!std::filesystem::exists(trash / "old.json"));
     CHECK(std::filesystem::exists(trash / "fresh.json"));
     const auto items = NeatelleCore::deletedNotesList();
@@ -219,10 +225,248 @@ void testJsonKeysInsideBodyAreIgnored() {
     std::ofstream(root / "ActiveNote.txt") << "nkey-0";
 
     NeatelleCore::initialize();
+    NeatelleCore::startLibraryLoad();
+    NeatelleCore::waitForLibraryLoad();
     CHECK(NeatelleCore::noteFontSize() == 0.0);
     CHECK(std::string(NeatelleCore::bodyString()).find("fontSize") != std::string::npos);
     const auto trash = NeatelleCore::deletedNotesList();
     CHECK(trash.size() == 1);
+    NeatelleCore::shutdown();
+    restoreHome(home);
+}
+
+/// Selecting another note queues the outgoing snapshot for the autosave worker
+/// off the main path, yet selecting back immediately still sees those edits.
+void testSwitchSnapshotIsAsyncAndKeepsNewestEdits() {
+    const std::string home = isolatedHome("NeatelleSwitchAsync");
+    NeatelleCore::initialize();
+    NeatelleCore::setBody("first draft");
+    NeatelleCore::save();
+    const std::string first = NeatelleCore::activeNoteIdString();
+    const std::string second = NeatelleCore::createNoteString();
+    NeatelleCore::setBody("second draft");
+    NeatelleCore::save();
+    CHECK(NeatelleCore::selectNote(first));
+    CHECK(NeatelleCore::bodyString() == "first draft");
+
+    NeatelleCore::setBody("first latest");
+    const auto bytes = NeatelleCore::activeNoteByteCount();
+    CHECK(bytes == std::string("first latest").size());
+
+    NeatelleCore::Testing::setWriteGate(true);
+    std::thread watchdog([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5000));
+        NeatelleCore::Testing::releaseWriteGate();
+    });
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(NeatelleCore::selectNote(second));
+    const double elapsedMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+    CHECK(elapsedMs < 1000.0);
+    CHECK(NeatelleCore::bodyString() == "second draft");
+
+    // Wait until the worker has actually swapped the snapshot into its
+    // in-flight batch, so this exercises the hard case rather than racing the
+    // queue handoff.
+    for (int attempt = 0; attempt < 200 && !NeatelleCore::Testing::writeGateWasReached(); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(NeatelleCore::Testing::writeGateWasReached());
+
+    // The newest edit is still serviced from the in-flight snapshot even while
+    // the worker is blocked in disk I/O.
+    CHECK(NeatelleCore::selectNote(first));
+    CHECK(NeatelleCore::bodyString() == "first latest");
+    NeatelleCore::setBody("first newer");
+    CHECK(NeatelleCore::selectNote(second));
+    CHECK(NeatelleCore::selectNote(first));
+    CHECK(NeatelleCore::bodyString() == "first newer");
+    CHECK(NeatelleCore::selectNote(second));
+
+    NeatelleCore::Testing::releaseWriteGate();
+    watchdog.join();
+    NeatelleCore::shutdown();
+
+    const auto notes = std::filesystem::path(home) / "Library" / "Application Support" / "Neatelle" / "Notes";
+    const auto readNote = [&](const std::string &identifier) {
+        std::ifstream input(notes / (identifier + ".json"), std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    };
+    CHECK(readNote(first).find("first newer") != std::string::npos);
+    CHECK(readNote(second).find("second draft") != std::string::npos);
+    restoreHome(home);
+}
+
+/// First launch must load only the active note and settings; the sidebar and
+/// trash library are populated asynchronously.
+void testInitializeDefersLibraryLoad() {
+    const std::string home = isolatedHome("NeatelleDeferredLibrary");
+    const auto root = std::filesystem::path(home) / "Library" / "Application Support" / "Neatelle";
+    const auto notes = root / "Notes";
+    const auto trash = root / "RecentlyDeleted";
+    std::error_code error;
+    std::filesystem::create_directories(notes, error);
+    std::filesystem::create_directories(trash, error);
+    const long long now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    std::ofstream(notes / "nactive-0.json", std::ios::binary)
+        << "{\"title\":\"A\",\"body\":\"active body\",\"modifiedAt\":" << now << "}";
+    std::ofstream(notes / "nother-1.json", std::ios::binary)
+        << "{\"title\":\"B\",\"body\":\"other body\",\"modifiedAt\":" << now - 1 << "}";
+    std::ofstream(trash / "ntrash-0.json", std::ios::binary)
+        << "{\"title\":\"T\",\"body\":\"trashed body\",\"modifiedAt\":" << now
+        << ",\"deletedAt\":" << now << "}";
+    std::ofstream(root / "ActiveNote.txt") << "nactive-0";
+
+    NeatelleCore::initialize();
+    CHECK(!NeatelleCore::isLibraryLoaded());
+    CHECK(NeatelleCore::bodyString() == "active body");
+    auto summaries = NeatelleCore::notesList();
+    CHECK(summaries.size() == 1);
+    if (!summaries.empty()) CHECK(summaries[0].id == "nactive-0");
+    CHECK(NeatelleCore::deletedNotesList().empty());
+
+    NeatelleCore::startLibraryLoad();
+    NeatelleCore::waitForLibraryLoad();
+    CHECK(NeatelleCore::isLibraryLoaded());
+    summaries = NeatelleCore::notesList();
+    CHECK(summaries.size() == 2);
+    bool foundActive = false;
+    bool foundOther = false;
+    for (const auto &summary : summaries) {
+        foundActive = foundActive || summary.id == "nactive-0";
+        foundOther = foundOther || summary.id == "nother-1";
+    }
+    CHECK(foundActive);
+    CHECK(foundOther);
+    const auto deleted = NeatelleCore::deletedNotesList();
+    CHECK(deleted.size() == 1);
+    if (!deleted.empty()) CHECK(deleted[0].id == "ntrash-0");
+
+    NeatelleCore::shutdown();
+    restoreHome(home);
+}
+
+/// Mutations made while the background scan is paused must win over stale
+/// scan results and tombstones must keep deleted items from reappearing.
+void testLibraryLoadPreservesConcurrentMutations() {
+    const std::string home = isolatedHome("NeatelleLibraryRace");
+    const auto root = std::filesystem::path(home) / "Library" / "Application Support" / "Neatelle";
+    const auto notesDir = root / "Notes";
+    const auto trashDir = root / "RecentlyDeleted";
+    std::error_code error;
+    std::filesystem::create_directories(notesDir, error);
+    std::filesystem::create_directories(trashDir, error);
+    const long long now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto write = [&](const std::filesystem::path &path, const std::string &title,
+                           const std::string &body, long long modified, long long deleted) {
+        std::ofstream out(path, std::ios::binary);
+        out << "{\"title\":\"" << title << "\",\"body\":\"" << body
+            << "\",\"modifiedAt\":" << modified;
+        if (deleted > 0) out << ",\"deletedAt\":" << deleted;
+        out << "}";
+    };
+    write(notesDir / "nactive-0.json", "A", "active body", now, 0);
+    write(notesDir / "nother-1.json", "B", "other body", now - 1, 0);
+    write(notesDir / "nthird-2.json", "C", "third body", now - 2, 0);
+    write(trashDir / "ntrash-3.json", "T", "trash body", now, now);
+    write(trashDir / "ntrash-4.json", "T2", "restore body", now, now);
+    std::ofstream(root / "ActiveNote.txt") << "nactive-0";
+
+    NeatelleCore::initialize();
+    NeatelleCore::Testing::setLibraryLoadGate(true);
+    NeatelleCore::startLibraryLoad();
+    bool gateReached = false;
+    for (int attempt = 0; attempt < 400 && !gateReached; ++attempt) {
+        gateReached = NeatelleCore::Testing::libraryLoadGateWasReached();
+        if (!gateReached) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(gateReached);
+    if (gateReached) {
+        NeatelleCore::setBody("active edited");
+        CHECK(NeatelleCore::renameNote("nthird-2", "Renamed C"));
+        CHECK(NeatelleCore::deleteNote("nother-1"));
+        CHECK(NeatelleCore::permanentlyDeleteNote("ntrash-3"));
+        CHECK(NeatelleCore::restoreNote("ntrash-4"));
+    }
+    NeatelleCore::Testing::releaseLibraryLoadGate();
+    NeatelleCore::waitForLibraryLoad();
+    CHECK(NeatelleCore::isLibraryLoaded());
+    CHECK(!std::filesystem::exists(notesDir / "nother-1.json"));
+    CHECK(!std::filesystem::exists(trashDir / "ntrash-3.json"));
+    CHECK(std::filesystem::exists(notesDir / "ntrash-4.json"));
+    CHECK(!std::filesystem::exists(trashDir / "ntrash-4.json"));
+
+    const auto notes = NeatelleCore::notesList();
+    CHECK(notes.size() == 3);
+    const NeatelleCore::NoteSummaryItem *active = nullptr;
+    const NeatelleCore::NoteSummaryItem *renamed = nullptr;
+    const NeatelleCore::NoteSummaryItem *restored = nullptr;
+    for (const auto &summary : notes) {
+        CHECK(summary.id != "nother-1");
+        if (summary.id == "nactive-0") active = &summary;
+        if (summary.id == "nthird-2") renamed = &summary;
+        if (summary.id == "ntrash-4") restored = &summary;
+    }
+    CHECK(active != nullptr);
+    CHECK(renamed != nullptr);
+    CHECK(restored != nullptr);
+    if (active != nullptr) CHECK(active->preview == "active edited");
+    if (renamed != nullptr) CHECK(renamed->title == "Renamed C");
+    if (restored != nullptr) CHECK(restored->active);
+
+    const auto deleted = NeatelleCore::deletedNotesList();
+    CHECK(deleted.size() == 1);
+    if (!deleted.empty()) CHECK(deleted[0].id == "nother-1");
+    CHECK(NeatelleCore::diagnostics().deletedNotesCount == 1);
+
+    NeatelleCore::Testing::releaseLibraryLoadGate();
+    NeatelleCore::shutdown();
+    restoreHome(home);
+}
+
+/// Shutting down during a background scan must stop/join the worker, and a
+/// later initialize must be able to start a fresh scan cleanly.
+void testShutdownDuringLibraryLoadResetsCleanly() {
+    const std::string home = isolatedHome("NeatelleLibraryShutdown");
+    const auto root = std::filesystem::path(home) / "Library" / "Application Support" / "Neatelle";
+    const auto notes = root / "Notes";
+    const auto trash = root / "RecentlyDeleted";
+    std::error_code error;
+    std::filesystem::create_directories(notes, error);
+    std::filesystem::create_directories(trash, error);
+    const long long now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    std::ofstream(notes / "nactive-0.json", std::ios::binary)
+        << "{\"title\":\"A\",\"body\":\"active body\",\"modifiedAt\":" << now << "}";
+    std::ofstream(notes / "nother-1.json", std::ios::binary)
+        << "{\"title\":\"B\",\"body\":\"other body\",\"modifiedAt\":" << now - 1 << "}";
+    std::ofstream(trash / "ntrash-0.json", std::ios::binary)
+        << "{\"title\":\"T\",\"body\":\"trashed body\",\"modifiedAt\":" << now
+        << ",\"deletedAt\":" << now << "}";
+    std::ofstream(root / "ActiveNote.txt") << "nactive-0";
+
+    NeatelleCore::initialize();
+    NeatelleCore::Testing::setLibraryLoadGate(true);
+    NeatelleCore::startLibraryLoad();
+    bool gateReached = false;
+    for (int attempt = 0; attempt < 400 && !gateReached; ++attempt) {
+        gateReached = NeatelleCore::Testing::libraryLoadGateWasReached();
+        if (!gateReached) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(gateReached);
+    NeatelleCore::shutdown();
+    NeatelleCore::Testing::releaseLibraryLoadGate();
+    CHECK(!NeatelleCore::isLibraryLoaded());
+
+    NeatelleCore::initialize();
+    CHECK(!NeatelleCore::isLibraryLoaded());
+    NeatelleCore::startLibraryLoad();
+    NeatelleCore::waitForLibraryLoad();
+    CHECK(NeatelleCore::isLibraryLoaded());
+    CHECK(NeatelleCore::notesList().size() == 2);
+    CHECK(NeatelleCore::deletedNotesList().size() == 1);
     NeatelleCore::shutdown();
     restoreHome(home);
 }
@@ -232,6 +476,10 @@ void testJsonKeysInsideBodyAreIgnored() {
 int runCoreBehaviorTests() {
     testReadIsNotBlockedBySlowSave();
     testEditsDuringSaveAreNotLost();
+    testSwitchSnapshotIsAsyncAndKeepsNewestEdits();
+    testInitializeDefersLibraryLoad();
+    testLibraryLoadPreservesConcurrentMutations();
+    testShutdownDuringLibraryLoadResetsCleanly();
     testTrashExpiry();
     testRangeIndentationMatchesFullScan();
     testSerializeWithMultipleCodeBlocks();

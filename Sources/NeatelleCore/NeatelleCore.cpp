@@ -17,8 +17,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <ranges>
 #include <set>
@@ -40,6 +42,14 @@ struct Document {
     double fontSize = 0;
 };
 
+void releaseDocumentBuffer(Document &doc) {
+    doc.title.clear();
+    doc.title.shrink_to_fit();
+    doc.body.clear();
+    doc.body.shrink_to_fit();
+    doc.fontSize = 0;
+}
+
 struct WritingPreferences {
     std::string fontFamily = "STIX Two Text";
     double fontSize = 24;
@@ -52,11 +62,19 @@ struct WritingPreferences {
     bool codeWordWrap = true;
 };
 
+struct CachedDeletedNote {
+    NeatelleCore::DeletedNoteSummaryItem summary;
+    std::size_t bytes{};
+};
+
 Document document;
 std::string currentNoteIdentifier;
 long long currentNoteModifiedAt = 0;
 std::set<std::string> pinnedNoteIdentifiers;
 std::unordered_map<std::string, NeatelleCore::NoteSummaryItem> summaryCache;
+std::unordered_map<std::string, CachedDeletedNote> deletedSummaryCache;
+std::unordered_set<std::string> noteLibraryTombstones;
+std::unordered_set<std::string> trashLibraryTombstones;
 std::unordered_map<std::string, std::size_t> noteFileSizes;
 std::size_t cachedTrashCount = 0;
 std::size_t cachedTrashBytes = 0;
@@ -67,6 +85,7 @@ std::condition_variable saveCondition;
 std::thread autosaveThread;
 bool initialized = false;
 bool documentDirty = false;
+bool mirrorDirty = false;
 bool preferencesDirty = false;
 bool saveScheduled = false;
 bool stopAutosave = false;
@@ -86,6 +105,34 @@ std::mutex saveStateMutex;
 std::uint64_t newestPlanGeneration = 0;
 std::uint64_t newestPreferencesPlanGeneration = 0;
 std::unordered_set<std::string> retiredNoteIdentifiers;
+/// Per-note write ordering for snapshots queued when switching notes. A stale
+/// snapshot must never overwrite a newer note save.
+std::unordered_map<std::string, std::uint64_t> newestNoteWriteSequences;
+
+/// A dirty note snapshotted before a switch. It is written by the autosave
+/// worker so note selection never waits on disk/iCloud latency. The JSON is
+/// shared with the in-flight visibility map so moving a snapshot to the writer
+/// neither copies the whole note nor hides it from a quick switch back.
+using PendingNoteJSON = std::shared_ptr<const std::string>;
+struct PendingNoteWrite {
+    std::string identifier;
+    PendingNoteJSON json;
+    std::uint64_t sequence{};
+};
+std::deque<PendingNoteWrite> pendingNoteWrites;
+/// Snapshots currently being written by the autosave worker. Guarded by
+/// noteSnapshotMutex (leaf; never acquired before documentMutex) so readers can
+/// still resolve the newest content while disk I/O runs without documentMutex.
+struct InFlightNoteSnapshot {
+    std::uint64_t sequence{};
+    PendingNoteJSON json;
+};
+std::mutex noteSnapshotMutex;
+std::unordered_map<std::string, InFlightNoteSnapshot> inFlightNoteSnapshots;
+std::uint64_t noteWriteSequenceCounter = 0;
+/// Bumped whenever a switch snapshot is queued so the worker can distinguish a
+/// fresh switch from its own retry of a failed snapshot.
+std::uint64_t noteQueueEpoch = 0;
 std::atomic<NeatelleCore::LogCallback> logCallback{nullptr};
 
 /// Test-only hook: when armed, writeAtomically blocks before touching the
@@ -93,6 +140,25 @@ std::atomic<NeatelleCore::LogCallback> logCallback{nullptr};
 std::atomic<bool> writeGateArmed{false};
 std::atomic<bool> writeGateReached{false};
 std::atomic<bool> writeGateReleased{false};
+
+constexpr int kLibraryLoadIdle = 0;
+constexpr int kLibraryLoadLoading = 1;
+constexpr int kLibraryLoadLoaded = 2;
+std::atomic<int> libraryLoadState{kLibraryLoadIdle};
+std::atomic<bool> libraryLoadStop{false};
+std::thread libraryLoadThread;
+
+/// Test-only gate between the background scan and its locked merge.
+std::atomic<bool> libraryLoadGateArmed{false};
+std::atomic<bool> libraryLoadGateReached{false};
+std::atomic<bool> libraryLoadGateReleased{false};
+
+struct LibraryLoadThreadCleanup {
+    ~LibraryLoadThreadCleanup() {
+        libraryLoadStop.store(true, std::memory_order_release);
+        if (libraryLoadThread.joinable()) libraryLoadThread.join();
+    }
+} libraryLoadThreadCleanup;
 
 constexpr int kLogInfo = 1;
 constexpr int kLogWarn = 2;
@@ -318,24 +384,29 @@ void removeCachedNoteSizeLocked(const std::string &identifier) {
     }
 }
 
-void rebuildSummaryCacheLocked() {
-    summaryCache.clear();
-    noteFileSizes.clear();
-    cachedTotalNotesBytes = 0;
-    std::error_code error;
-    if (std::filesystem::exists(notesDirectory(), error)) {
-        for (const auto &entry : std::filesystem::directory_iterator(notesDirectory(), error)) {
-            if (error || !entry.is_regular_file() || entry.path().extension() != ".json") continue;
-            const std::string identifier = entry.path().stem().string();
-            const std::string contents = readFile(entry.path());
-            setCachedNoteSizeLocked(identifier, contents.size());
-            const Document note = parseDocument(contents);
-            updateSummaryCacheLocked(identifier, note, modifiedAt(contents));
-        }
+void addDeletedSummaryLocked(const std::string &identifier,
+                             NeatelleCore::DeletedNoteSummaryItem summary,
+                             std::size_t bytes) {
+    if (auto existing = deletedSummaryCache.find(identifier); existing != deletedSummaryCache.end()) {
+        cachedTrashBytes = cachedTrashBytes >= existing->second.bytes
+            ? cachedTrashBytes - existing->second.bytes
+            : 0;
+    } else {
+        ++cachedTrashCount;
     }
-    if (!currentNoteIdentifier.empty()) {
-        updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
-    }
+    summary.id = identifier;
+    deletedSummaryCache[identifier] = CachedDeletedNote{std::move(summary), bytes};
+    cachedTrashBytes += bytes;
+}
+
+void removeDeletedSummaryLocked(const std::string &identifier) {
+    auto existing = deletedSummaryCache.find(identifier);
+    if (existing == deletedSummaryCache.end()) return;
+    if (cachedTrashCount > 0) --cachedTrashCount;
+    cachedTrashBytes = cachedTrashBytes >= existing->second.bytes
+        ? cachedTrashBytes - existing->second.bytes
+        : 0;
+    deletedSummaryCache.erase(existing);
 }
 
 bool writeAtomically(const std::filesystem::path &destination, std::string_view contents) {
@@ -446,41 +517,6 @@ void loadPreferencesLocked() {
     preferences.editorMaxWidth = std::clamp(Json::numberValue(stored, "editorMaxWidth", preferences.editorMaxWidth), 440.0, 1600.0);
 }
 
-/// When the trash was last scanned; repeated sidebar refreshes re-read every
-/// trashed note, so expiry runs at initialize and at most hourly after.
-std::chrono::steady_clock::time_point lastTrashPurge{};
-
-void purgeExpiredTrashLocked() {
-    lastTrashPurge = std::chrono::steady_clock::now();
-    cachedTrashCount = 0;
-    cachedTrashBytes = 0;
-    std::error_code error;
-    if (!std::filesystem::exists(trashDirectory(), error)) return;
-    const long long now = currentEpochSeconds();
-    std::vector<std::filesystem::path> expired;
-    for (const auto &entry : std::filesystem::directory_iterator(trashDirectory(), error)) {
-        if (error) break;
-        if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
-        const std::string contents = readFile(entry.path());
-        const long long deleted = deletedAt(contents);
-        if (deleted > 0 && (now - deleted) >= kTrashRetentionSeconds) {
-            expired.push_back(entry.path());
-        } else {
-            ++cachedTrashCount;
-            cachedTrashBytes += contents.size();
-        }
-    }
-    for (const auto &path : expired) {
-        std::filesystem::remove(path, error);
-    }
-}
-
-void purgeExpiredTrashIfDueLocked() {
-    const auto now = std::chrono::steady_clock::now();
-    if (lastTrashPurge.time_since_epoch().count() != 0 && now - lastTrashPurge < std::chrono::hours(1)) return;
-    purgeExpiredTrashLocked();
-}
-
 std::string serializeDocumentJSON(const Document &doc, long long modifiedSeconds) {
     std::string json;
     json.reserve(doc.title.size() + doc.body.size() + 96);
@@ -498,27 +534,49 @@ std::string serializeDocumentJSON(const Document &doc, long long modifiedSeconds
     return json;
 }
 
+std::string serializeTrashedDocumentJSON(const Document &doc, long long modifiedSeconds,
+                                         long long deletedSeconds) {
+    std::string json;
+    json.reserve(doc.title.size() + doc.body.size() + 128);
+    json += "{\"title\":\"";
+    json += Json::escape(doc.title);
+    json += "\",\"body\":\"";
+    json += Json::escape(doc.body);
+    json += "\",\"modifiedAt\":";
+    json += std::to_string(modifiedSeconds);
+    json += ",\"deletedAt\":";
+    json += std::to_string(deletedSeconds);
+    if (doc.fontSize > 0.0) {
+        json += ",\"fontSize\":";
+        json += std::to_string(doc.fontSize);
+    }
+    json += '}';
+    return json;
+}
+
 /// Everything a save has to write, snapshotted under the document lock so
 /// the disk I/O can run without blocking readers or the main thread.
 struct SavePlan {
-    bool documentDirty{false};
+    bool noteDirty{false};
+    bool mirrorDirty{false};
     bool preferencesDirty{false};
     std::uint64_t documentGeneration{};
     std::uint64_t preferencesGeneration{};
+    std::uint64_t noteSequence{};
     std::string noteIdentifier;
     std::string documentJSON;
     std::string preferencesJSON;
     bool writeMirrorDocument{false};
     bool writeActiveNote{false};
 
-    bool empty() const { return !documentDirty && !preferencesDirty; }
+    bool empty() const { return !noteDirty && !mirrorDirty && !preferencesDirty; }
 };
 
 /// Writes the plan's files. Runs on the autosave thread without the
 /// document lock held; callers re-lock afterwards to update the caches.
 bool performSaveWrites(const SavePlan &plan) {
     bool ok = true;
-    bool writeNote = plan.documentDirty;
+    bool writeNote = plan.noteDirty;
     bool writeMirror = plan.writeMirrorDocument;
     bool writeActive = plan.writeActiveNote;
     bool writePreferences = plan.preferencesDirty;
@@ -530,6 +588,12 @@ bool performSaveWrites(const SavePlan &plan) {
             writeNote = false;
             writeMirror = false;
             writeActive = false;
+        }
+        if (plan.noteDirty) {
+            const auto latest = newestNoteWriteSequences.find(plan.noteIdentifier);
+            if (latest != newestNoteWriteSequences.end() && plan.noteSequence < latest->second) {
+                writeNote = false;
+            }
         }
         if (plan.preferencesGeneration < newestPreferencesPlanGeneration) {
             writePreferences = false;
@@ -563,13 +627,20 @@ bool performSaveWrites(const SavePlan &plan) {
 /// was running.
 void settleSaveLocked(const SavePlan &plan, bool ok) {
     bool needsRetry = false;
+    const bool touchedDocument = plan.noteDirty || plan.mirrorDirty;
     if (ok) {
-        if (plan.documentDirty) {
+        if (touchedDocument) {
             if (documentGeneration == plan.documentGeneration) {
-                setCachedNoteSizeLocked(plan.noteIdentifier, plan.documentJSON.size());
-                documentDirty = false;
+                if (plan.noteDirty) {
+                    setCachedNoteSizeLocked(plan.noteIdentifier, plan.documentJSON.size());
+                    documentDirty = false;
+                }
+                if (plan.mirrorDirty) {
+                    mirrorDirty = false;
+                }
             } else {
-                // Newer edits arrived mid-save; make sure they get written.
+                // Newer edits or a switch arrived mid-save; make sure that
+                // state gets written.
                 needsRetry = true;
             }
         }
@@ -582,7 +653,7 @@ void settleSaveLocked(const SavePlan &plan, bool ok) {
         }
     } else {
         coreLog(kLogWarn, "CoreAutosave", "Autosave failed; retrying");
-        needsRetry = plan.documentDirty || plan.preferencesDirty;
+        needsRetry = touchedDocument || plan.preferencesDirty;
     }
     if (needsRetry) {
         saveScheduled = true;
@@ -596,18 +667,26 @@ SavePlan prepareSaveLocked() {
     SavePlan plan;
     plan.documentGeneration = documentGeneration;
     plan.preferencesGeneration = preferencesGeneration;
-    plan.documentDirty = documentDirty && !currentNoteIdentifier.empty();
+    plan.noteDirty = documentDirty && !currentNoteIdentifier.empty();
+    plan.mirrorDirty = mirrorDirty;
     plan.preferencesDirty = preferencesDirty;
 
-    if (plan.documentDirty) {
+    if (plan.noteDirty || plan.mirrorDirty) {
         const long long seconds = currentNoteModifiedAt > 0 ? currentNoteModifiedAt : currentEpochSeconds();
-        currentNoteModifiedAt = seconds;
+        if (plan.noteDirty) currentNoteModifiedAt = seconds;
         plan.noteIdentifier = currentNoteIdentifier;
         plan.documentJSON = serializeDocumentJSON(document, seconds);
-        // Compare each mirror against its own file: a partially failed save
-        // may have updated one and not the other.
-        plan.writeMirrorDocument = readFile(storageFile()) != plan.documentJSON;
-        plan.writeActiveNote = readFile(activeNoteFile()) != plan.noteIdentifier;
+        if (plan.noteDirty) {
+            plan.noteSequence = ++noteWriteSequenceCounter;
+            std::lock_guard stateLock(saveStateMutex);
+            newestNoteWriteSequences[plan.noteIdentifier] = plan.noteSequence;
+        }
+        // Mirror writes are derived from dirty flags instead of comparing
+        // against the previous files while holding documentMutex: on
+        // iCloud-backed storage those reads could stall every reader,
+        // including the main thread.
+        plan.writeMirrorDocument = plan.mirrorDirty || plan.noteDirty;
+        plan.writeActiveNote = plan.mirrorDirty;
     }
     if (plan.preferencesDirty) {
         plan.preferencesJSON = "{\"fontFamily\":\"" + Json::escape(preferences.fontFamily) +
@@ -620,7 +699,7 @@ SavePlan prepareSaveLocked() {
             "\",\"edgeRevealNotes\":" + (preferences.edgeRevealNotes ? "1" : "0") +
             ",\"codeWordWrap\":" + (preferences.codeWordWrap ? "1" : "0") + "}";
     }
-    {
+    if (plan.noteDirty || plan.mirrorDirty || plan.preferencesDirty) {
         std::lock_guard stateLock(saveStateMutex);
         newestPlanGeneration = std::max(newestPlanGeneration, plan.documentGeneration);
         newestPreferencesPlanGeneration = std::max(newestPreferencesPlanGeneration, plan.preferencesGeneration);
@@ -640,26 +719,208 @@ bool saveDirtyLocked() {
     return ok;
 }
 
+/// Finds the newest snapshotted content for a note that has not reached disk
+/// yet, including snapshots the writer has already picked up. Callers hold
+/// documentMutex.
+PendingNoteJSON latestPendingNoteJSONLocked(const std::string &identifier) {
+    PendingNoteJSON newest;
+    std::uint64_t newestSequence = 0;
+    for (auto it = pendingNoteWrites.rbegin(); it != pendingNoteWrites.rend(); ++it) {
+        if (it->identifier != identifier) continue;
+        newest = it->json;
+        newestSequence = it->sequence;
+        break;
+    }
+    {
+        std::lock_guard snapshotLock(noteSnapshotMutex);
+        const auto found = inFlightNoteSnapshots.find(identifier);
+        if (found != inFlightNoteSnapshots.end() && found->second.sequence > newestSequence) {
+            newest = found->second.json;
+        }
+    }
+    return newest;
+}
+
+void prunePendingNoteJSONLocked(const std::string &identifier) {
+    std::erase_if(pendingNoteWrites, [&](const PendingNoteWrite &write) {
+        return write.identifier == identifier;
+    });
+    std::lock_guard snapshotLock(noteSnapshotMutex);
+    inFlightNoteSnapshots.erase(identifier);
+}
+
+std::string readLatestNoteContentsLocked(const std::string &identifier) {
+    if (const auto pending = latestPendingNoteJSONLocked(identifier)) {
+        return *pending;
+    }
+    return readFile(noteFile(identifier));
+}
+
+/// Snapshots the dirty active note before the UI switches away from it. The
+/// disk write is handed to the autosave worker so selection stays responsive
+/// even when storage lives in iCloud Drive.
+void enqueueCurrentDocumentForSwitchLocked() {
+    if (!documentDirty || currentNoteIdentifier.empty()) return;
+    const long long seconds = currentNoteModifiedAt > 0 ? currentNoteModifiedAt : currentEpochSeconds();
+    currentNoteModifiedAt = seconds;
+    PendingNoteWrite write{
+        currentNoteIdentifier,
+        std::make_shared<const std::string>(serializeDocumentJSON(document, seconds)),
+        ++noteWriteSequenceCounter,
+    };
+    {
+        std::lock_guard stateLock(saveStateMutex);
+        newestNoteWriteSequences[write.identifier] = write.sequence;
+    }
+    // A newer full snapshot supersedes any earlier queued snapshot for this
+    // note. Coalescing avoids holding duplicate full-document copies while a
+    // user rapidly cycles between dirty notes.
+    std::erase_if(pendingNoteWrites, [&](const PendingNoteWrite &pending) {
+        return pending.identifier == write.identifier;
+    });
+    pendingNoteWrites.push_back(std::move(write));
+    ++noteQueueEpoch;
+    documentDirty = false;
+    saveCondition.notify_one();
+}
+
+enum class PendingWriteResult { written, skipped, failed };
+
+PendingWriteResult performPendingNoteWrite(const PendingNoteWrite &write) {
+    {
+        std::lock_guard stateLock(saveStateMutex);
+        if (retiredNoteIdentifiers.contains(write.identifier)) return PendingWriteResult::skipped;
+        const auto latest = newestNoteWriteSequences.find(write.identifier);
+        if (latest != newestNoteWriteSequences.end() && write.sequence < latest->second) {
+            return PendingWriteResult::skipped;
+        }
+    }
+    std::error_code error;
+    std::filesystem::create_directories(notesDirectory(), error);
+    if (error || !writeAtomically(noteFile(write.identifier), *write.json)) {
+        return PendingWriteResult::failed;
+    }
+    return PendingWriteResult::written;
+}
+
+/// Writes queued switch snapshots without holding documentMutex. `lock` must
+/// own documentMutex on entry and is re-locked before returning.
+bool processPendingNoteWritesLocked(std::unique_lock<std::mutex> &lock) {
+    if (pendingNoteWrites.empty()) return true;
+    std::deque<PendingNoteWrite> batch;
+    batch.swap(pendingNoteWrites);
+    // Keep the snapshots visible to allocation-free readers while the worker
+    // performs disk I/O with documentMutex released. The map shares the same
+    // immutable JSON buffers as the queue, so there is no extra payload copy.
+    {
+        std::lock_guard snapshotLock(noteSnapshotMutex);
+        for (const auto &write : batch) {
+            auto &entry = inFlightNoteSnapshots[write.identifier];
+            if (!entry.json || write.sequence >= entry.sequence) {
+                entry.sequence = write.sequence;
+                entry.json = write.json;
+            }
+        }
+    }
+    struct WrittenPendingNote {
+        std::string identifier;
+        std::size_t size;
+        std::uint64_t sequence;
+    };
+    std::vector<WrittenPendingNote> written;
+    std::deque<PendingNoteWrite> failed;
+    lock.unlock();
+    {
+        std::lock_guard ioLock(saveIOMutex);
+        for (const auto &write : batch) {
+            switch (performPendingNoteWrite(write)) {
+            case PendingWriteResult::written:
+                written.push_back({write.identifier, write.json->size(), write.sequence});
+                break;
+            case PendingWriteResult::failed:
+                failed.push_back(write);
+                break;
+            case PendingWriteResult::skipped:
+                break;
+            }
+        }
+    }
+    lock.lock();
+    {
+        std::lock_guard snapshotLock(noteSnapshotMutex);
+        for (const auto &write : batch) {
+            const auto found = inFlightNoteSnapshots.find(write.identifier);
+            if (found != inFlightNoteSnapshots.end() && found->second.sequence == write.sequence) {
+                inFlightNoteSnapshots.erase(found);
+            }
+        }
+    }
+    for (const auto &item : written) {
+        bool superseded = false;
+        {
+            std::lock_guard stateLock(saveStateMutex);
+            const auto latest = newestNoteWriteSequences.find(item.identifier);
+            superseded = latest != newestNoteWriteSequences.end()
+                && item.sequence < latest->second;
+        }
+        if (!superseded && summaryCache.contains(item.identifier)) {
+            setCachedNoteSizeLocked(item.identifier, item.size);
+        }
+    }
+    if (!failed.empty()) {
+        coreLog(kLogWarn, "CoreAutosave", "Note save failed; retrying");
+        if (!stopAutosave) {
+            for (auto it = failed.rbegin(); it != failed.rend(); ++it) {
+                bool superseded = false;
+                {
+                    std::lock_guard stateLock(saveStateMutex);
+                    const auto latest = newestNoteWriteSequences.find(it->identifier);
+                    superseded = retiredNoteIdentifiers.contains(it->identifier)
+                        || (latest != newestNoteWriteSequences.end() && it->sequence < latest->second);
+                }
+                if (!superseded) pendingNoteWrites.push_front(*it);
+            }
+        }
+    }
+    return failed.empty();
+}
+
 void autosaveWorker() {
     std::unique_lock lock(documentMutex);
     while (true) {
-        saveCondition.wait(lock, [] { return stopAutosave || saveScheduled; });
+        if (!pendingNoteWrites.empty()) {
+            const bool saved = processPendingNoteWritesLocked(lock);
+            if (!saved && !stopAutosave) {
+                // Keep failed snapshots queued, but wait before retrying so a
+                // persistently unwritable file cannot spin the worker.
+                saveScheduled = true;
+                saveDeadline = std::chrono::steady_clock::now() + autosaveDelay;
+                const auto deadline = saveDeadline;
+                const auto epoch = noteQueueEpoch;
+                saveCondition.wait_until(lock, deadline, [epoch] {
+                    return stopAutosave || noteQueueEpoch != epoch;
+                });
+            }
+            continue;
+        }
         if (stopAutosave) {
             // Final flush on shutdown; blocking here is fine.
             saveScheduled = false;
             saveDirtyLocked();
             return;
         }
+        if (!saveScheduled) {
+            saveCondition.wait(lock, [] {
+                return stopAutosave || saveScheduled || !pendingNoteWrites.empty();
+            });
+            continue;
+        }
 
         const auto deadline = saveDeadline;
         const bool interrupted = saveCondition.wait_until(lock, deadline, [deadline] {
-            return stopAutosave || saveDeadline != deadline;
+            return stopAutosave || saveDeadline != deadline || !pendingNoteWrites.empty();
         });
-        if (stopAutosave) {
-            saveScheduled = false;
-            saveDirtyLocked();
-            return;
-        }
+        if (stopAutosave || !pendingNoteWrites.empty()) continue;
         if (interrupted) continue;
 
         saveScheduled = false;
@@ -694,6 +955,124 @@ void scheduleSaveLocked() {
     saveCondition.notify_one();
 }
 
+void scheduleImmediateSaveLocked() {
+    saveScheduled = true;
+    saveDeadline = std::chrono::steady_clock::now();
+    saveCondition.notify_one();
+}
+
+struct ScannedNoteSummary {
+    NeatelleCore::NoteSummaryItem item;
+    std::size_t bytes{};
+};
+
+struct ScannedDeletedSummary {
+    NeatelleCore::DeletedNoteSummaryItem item;
+    std::size_t bytes{};
+};
+
+/// Builds the sidebar and Recently Deleted caches off the main thread. The
+/// scan reads the disk without documentMutex; the merge then keeps any cache
+/// entry or tombstone produced by user actions while the scan was running.
+void libraryLoadWorker() {
+    std::string initialActive;
+    {
+        std::lock_guard<std::mutex> lock(documentMutex);
+        initialActive = currentNoteIdentifier;
+    }
+
+    std::vector<ScannedNoteSummary> scannedNotes;
+    std::vector<ScannedDeletedSummary> scannedDeleted;
+    std::error_code error;
+    if (std::filesystem::exists(notesDirectory(), error)) {
+        for (const auto &entry : std::filesystem::directory_iterator(notesDirectory(), error)) {
+            if (libraryLoadStop.load(std::memory_order_acquire)) return;
+            if (error) break;
+            if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
+            const std::string identifier = entry.path().stem().string();
+            if (!isValidIdentifier(identifier) || identifier == initialActive) continue;
+            const std::string contents = readFile(entry.path());
+            const Document note = parseDocument(contents);
+            NeatelleCore::NoteSummaryItem item;
+            item.id = identifier;
+            item.title = noteDisplayTitle(note);
+            item.preview = notePreview(note.body);
+            item.modifiedAt = modifiedAt(contents);
+            scannedNotes.push_back({std::move(item), contents.size()});
+        }
+    }
+
+    if (!libraryLoadStop.load(std::memory_order_acquire) &&
+        std::filesystem::exists(trashDirectory(), error)) {
+        const long long now = currentEpochSeconds();
+        for (const auto &entry : std::filesystem::directory_iterator(trashDirectory(), error)) {
+            if (libraryLoadStop.load(std::memory_order_acquire)) return;
+            if (error) break;
+            if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
+            const std::string contents = readFile(entry.path());
+            const long long deleted = deletedAt(contents);
+            if (deleted > 0 && (now - deleted) >= kTrashRetentionSeconds) {
+                std::error_code removeError;
+                std::filesystem::remove(entry.path(), removeError);
+                continue;
+            }
+            if (contents.empty()) continue;
+            const std::string identifier = entry.path().stem().string();
+            if (!isValidIdentifier(identifier)) continue;
+            const Document note = parseDocument(contents);
+            NeatelleCore::DeletedNoteSummaryItem item;
+            item.id = identifier;
+            item.title = noteDisplayTitle(note);
+            item.preview = notePreview(note.body);
+            item.modifiedAt = modifiedAt(contents);
+            item.deletedAt = deleted;
+            scannedDeleted.push_back({std::move(item), contents.size()});
+        }
+    }
+
+    if (libraryLoadStop.load(std::memory_order_acquire)) return;
+    if (libraryLoadGateArmed.load(std::memory_order_acquire)) {
+        libraryLoadGateReached.store(true, std::memory_order_release);
+        while (!libraryLoadGateReleased.load(std::memory_order_acquire)) {
+            if (libraryLoadStop.load(std::memory_order_acquire)) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(documentMutex);
+        if (libraryLoadStop.load(std::memory_order_acquire)) return;
+        for (auto &scanned : scannedNotes) {
+            const std::string identifier = scanned.item.id;
+            if (noteLibraryTombstones.contains(identifier)) continue;
+            if (!summaryCache.contains(identifier)) {
+                NeatelleCore::NoteSummaryItem item = std::move(scanned.item);
+                item.active = identifier == currentNoteIdentifier;
+                item.pinned = pinnedNoteIdentifiers.contains(identifier);
+                summaryCache.emplace(identifier, std::move(item));
+            }
+            if (!noteFileSizes.contains(identifier)) {
+                setCachedNoteSizeLocked(identifier, scanned.bytes);
+            }
+        }
+        if (!currentNoteIdentifier.empty()) {
+            updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
+        }
+        for (auto &scanned : scannedDeleted) {
+            const std::string identifier = scanned.item.id;
+            if (trashLibraryTombstones.contains(identifier) ||
+                deletedSummaryCache.contains(identifier)) {
+                continue;
+            }
+            addDeletedSummaryLocked(identifier, std::move(scanned.item), scanned.bytes);
+        }
+    }
+
+    if (libraryLoadStop.load(std::memory_order_acquire)) return;
+    libraryLoadState.store(kLibraryLoadLoaded, std::memory_order_release);
+    coreLog(kLogInfo, "Core", "Library loaded");
+}
+
 } // namespace
 
 namespace NeatelleCore {
@@ -703,19 +1082,44 @@ void setLogCallback(LogCallback callback) {
 }
 
 void initialize() {
+    {
+        std::lock_guard<std::mutex> lock(documentMutex);
+        if (initialized) return;
+    }
+    libraryLoadStop.store(true, std::memory_order_release);
+    if (libraryLoadThread.joinable()) libraryLoadThread.join();
+    libraryLoadStop.store(false, std::memory_order_release);
+    libraryLoadState.store(kLibraryLoadIdle, std::memory_order_release);
+
     std::lock_guard<std::mutex> lock(documentMutex);
     if (initialized) return;
 
     document = Document{};
     preferences = WritingPreferences{};
     summaryCache.clear();
+    deletedSummaryCache.clear();
+    noteLibraryTombstones.clear();
+    trashLibraryTombstones.clear();
+    noteFileSizes.clear();
+    cachedTrashCount = 0;
+    cachedTrashBytes = 0;
+    cachedTotalNotesBytes = 0;
+    pendingNoteWrites.clear();
+    {
+        std::lock_guard snapshotLock(noteSnapshotMutex);
+        inFlightNoteSnapshots.clear();
+    }
+    noteWriteSequenceCounter = 0;
+    noteQueueEpoch = 0;
     documentDirty = false;
+    mirrorDirty = false;
     ++documentGeneration;
     {
         std::lock_guard stateLock(saveStateMutex);
         newestPlanGeneration = 0;
         newestPreferencesPlanGeneration = 0;
         retiredNoteIdentifiers.clear();
+        newestNoteWriteSequences.clear();
     }
     preferencesDirty = false;
     saveScheduled = false;
@@ -744,21 +1148,13 @@ void initialize() {
 #endif
 
     loadPinnedNotesLocked();
+    loadPreferencesLocked();
     initialized = true;
     stopAutosave = false;
     autosaveThread = std::thread(autosaveWorker);
 
     std::error_code directoryError;
     std::filesystem::create_directories(notesDirectory(), directoryError);
-    std::vector<std::filesystem::path> notePaths;
-    if (!directoryError) {
-        for (const auto &entry : std::filesystem::directory_iterator(notesDirectory(), directoryError)) {
-            if (directoryError) break;
-            if (entry.is_regular_file() && entry.path().extension() == ".json") {
-                notePaths.push_back(entry.path());
-            }
-        }
-    }
 
     currentNoteIdentifier = readFile(activeNoteFile());
     if (!currentNoteIdentifier.empty() && !std::filesystem::exists(noteFile(currentNoteIdentifier))) {
@@ -768,43 +1164,77 @@ void initialize() {
         const std::string contents = readFile(noteFile(currentNoteIdentifier));
         document = parseDocument(contents);
         currentNoteModifiedAt = modifiedAt(contents);
-    } else if (!notePaths.empty()) {
-        // Read each note once: a max_element comparator re-read the files on
-        // every comparison.
-        std::filesystem::path selected;
-        long long selectedModified = -1;
-        std::string selectedContents;
-        for (const auto &path : notePaths) {
-            std::string contents = readFile(path);
-            const long long modified = modifiedAt(contents);
-            if (modified > selectedModified) {
-                selectedModified = modified;
-                selected = path;
-                selectedContents = std::move(contents);
+        setCachedNoteSizeLocked(currentNoteIdentifier, contents.size());
+    } else {
+        std::vector<std::filesystem::path> notePaths;
+        if (!directoryError) {
+            for (const auto &entry : std::filesystem::directory_iterator(notesDirectory(), directoryError)) {
+                if (directoryError) break;
+                if (entry.is_regular_file() && entry.path().extension() == ".json") {
+                    notePaths.push_back(entry.path());
+                }
             }
         }
-        currentNoteIdentifier = selected.stem().string();
-        document = parseDocument(selectedContents);
-        currentNoteModifiedAt = modifiedAt(selectedContents);
-        writeAtomically(activeNoteFile(), currentNoteIdentifier);
-    } else {
-        std::string stored = readFile(storageFile());
-        if (!stored.empty()) {
-            document = parseDocument(stored);
-            currentNoteModifiedAt = modifiedAt(stored);
+        if (!notePaths.empty()) {
+            // First-run migration when ActiveNote.txt is missing: read each
+            // note once to keep the newest-modified selection semantics.
+            std::filesystem::path selected;
+            long long selectedModified = -1;
+            std::string selectedContents;
+            for (const auto &path : notePaths) {
+                std::string contents = readFile(path);
+                const long long modified = modifiedAt(contents);
+                if (modified > selectedModified) {
+                    selectedModified = modified;
+                    selected = path;
+                    selectedContents = std::move(contents);
+                }
+            }
+            currentNoteIdentifier = selected.stem().string();
+            document = parseDocument(selectedContents);
+            currentNoteModifiedAt = modifiedAt(selectedContents);
+            setCachedNoteSizeLocked(currentNoteIdentifier, selectedContents.size());
+            writeAtomically(activeNoteFile(), currentNoteIdentifier);
+        } else {
+            std::string stored = readFile(storageFile());
+            if (!stored.empty()) {
+                document = parseDocument(stored);
+                currentNoteModifiedAt = modifiedAt(stored);
+            }
+            if (currentNoteModifiedAt <= 0) currentNoteModifiedAt = currentEpochSeconds();
+            currentNoteIdentifier = makeNoteIdentifier();
+            documentDirty = true;
+            mirrorDirty = true;
+            ++documentGeneration;
+            scheduleSaveLocked();
+            saveDirtyLocked();
         }
-        if (currentNoteModifiedAt <= 0) currentNoteModifiedAt = currentEpochSeconds();
-        currentNoteIdentifier = makeNoteIdentifier();
-        documentDirty = true;
-        ++documentGeneration;
-        scheduleSaveLocked();
-        saveDirtyLocked();
     }
 
-    purgeExpiredTrashLocked();
-    loadPreferencesLocked();
-    rebuildSummaryCacheLocked();
-    coreLog(kLogInfo, "Core", "Initialized (notes=" + std::to_string(summaryCache.size()) + ", active=" + currentNoteIdentifier + ")");
+    updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
+    coreLog(kLogInfo, "Core", "Initialized (active=" + currentNoteIdentifier + ", library=deferred)");
+}
+
+void startLibraryLoad() {
+    int expected = kLibraryLoadIdle;
+    if (!libraryLoadState.compare_exchange_strong(expected, kLibraryLoadLoading,
+                                                  std::memory_order_acq_rel)) {
+        return;
+    }
+    libraryLoadStop.store(false, std::memory_order_release);
+    if (libraryLoadThread.joinable()) libraryLoadThread.join();
+    libraryLoadThread = std::thread(libraryLoadWorker);
+}
+
+bool isLibraryLoaded() {
+    return libraryLoadState.load(std::memory_order_acquire) == kLibraryLoadLoaded;
+}
+
+void waitForLibraryLoad() {
+    startLibraryLoad();
+    while (libraryLoadState.load(std::memory_order_acquire) != kLibraryLoadLoaded) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 
 std::string bodyString() {
@@ -816,9 +1246,14 @@ std::string noteBodyString(const std::string &identifier) {
     if (!isValidIdentifier(identifier)) return {};
     std::lock_guard<std::mutex> lock(documentMutex);
     if (identifier == currentNoteIdentifier) return document.body;
-    const std::string contents = readFile(noteFile(identifier));
+    const std::string contents = readLatestNoteContentsLocked(identifier);
     if (contents.empty()) return {};
     return parseDocument(contents).body;
+}
+
+std::size_t activeNoteByteCount() {
+    std::lock_guard<std::mutex> lock(documentMutex);
+    return document.body.size();
 }
 
 std::vector<NoteSummaryItem> notesList() {
@@ -855,19 +1290,17 @@ NoteSummaryItem activeNoteSummary() {
 
 std::string createNoteString() {
     std::lock_guard<std::mutex> lock(documentMutex);
-    if (!saveDirtyLocked()) {
-        coreLog(kLogError, "Core", "createNote aborted: failed to save active note");
-        return {};
-    }
+    enqueueCurrentDocumentForSwitchLocked();
     currentNoteIdentifier = makeNoteIdentifier();
-    document = Document{};
+    noteLibraryTombstones.erase(currentNoteIdentifier);
+    trashLibraryTombstones.erase(currentNoteIdentifier);
+    releaseDocumentBuffer(document);
     currentNoteModifiedAt = currentEpochSeconds();
     documentDirty = true;
+    mirrorDirty = true;
     ++documentGeneration;
-    writeAtomically(activeNoteFile(), currentNoteIdentifier);
-    scheduleSaveLocked();
-    saveDirtyLocked();
     updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
+    scheduleImmediateSaveLocked();
     coreLog(kLogInfo, "Core", "Created note " + currentNoteIdentifier);
     return currentNoteIdentifier;
 }
@@ -876,22 +1309,24 @@ bool selectNote(const std::string &identifier) {
     if (!isValidIdentifier(identifier)) return false;
     std::lock_guard<std::mutex> lock(documentMutex);
     if (identifier == currentNoteIdentifier) return true;
-    if (!saveDirtyLocked()) {
-        coreLog(kLogError, "Core", "selectNote(" + identifier + ") aborted: failed to save dirty state");
-        return false;
-    }
-    const std::string contents = readFile(noteFile(identifier));
+    // Resolve a queued snapshot first: selecting back to a note immediately
+    // after switching away should see the latest edits, not the stale file.
+    const std::string contents = readLatestNoteContentsLocked(identifier);
     if (contents.empty()) {
         coreLog(kLogWarn, "Core", "selectNote(" + identifier + ") failed: note file missing or empty");
         return false;
     }
+    enqueueCurrentDocumentForSwitchLocked();
+    releaseDocumentBuffer(document);
     document = parseDocument(contents);
     currentNoteIdentifier = identifier;
     currentNoteModifiedAt = modifiedAt(contents);
     documentDirty = false;
     ++documentGeneration;
-    writeAtomically(activeNoteFile(), currentNoteIdentifier);
-    writeAtomically(storageFile(), contents);
+    // ActiveNote.txt/Document.json are mirrors; let the save worker update
+    // them without making a note click wait for fsync or iCloud.
+    mirrorDirty = true;
+    scheduleImmediateSaveLocked();
     updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
     return true;
 }
@@ -927,21 +1362,32 @@ bool renameNote(const std::string &identifier, const std::string &newTitle) {
 
     std::lock_guard<std::mutex> lock(documentMutex);
     if (identifier == currentNoteIdentifier) {
+        if (document.title == trimmed) return true;
         document.title = trimmed;
         currentNoteModifiedAt = currentEpochSeconds();
         documentDirty = true;
         ++documentGeneration;
         updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
-        return saveDirtyLocked();
+        scheduleImmediateSaveLocked();
+        return true;
     }
 
-    const std::string contents = readFile(noteFile(identifier));
+    const std::string contents = readLatestNoteContentsLocked(identifier);
     if (contents.empty()) return false;
     Document target = parseDocument(contents);
     target.title = trimmed;
     const long long seconds = currentEpochSeconds();
     const std::string updatedJson = serializeDocumentJSON(target, seconds);
-    if (!writeAtomically(noteFile(identifier), updatedJson)) return false;
+    {
+        std::lock_guard ioLock(saveIOMutex);
+        if (!writeAtomically(noteFile(identifier), updatedJson)) return false;
+        // Invalidate any switch snapshot that was waiting to rewrite this note.
+        {
+            std::lock_guard stateLock(saveStateMutex);
+            newestNoteWriteSequences[identifier] = ++noteWriteSequenceCounter;
+        }
+        prunePendingNoteJSONLocked(identifier);
+    }
     setCachedNoteSizeLocked(identifier, updatedJson.size());
     updateSummaryCacheLocked(identifier, target, seconds);
     return true;
@@ -950,24 +1396,38 @@ bool renameNote(const std::string &identifier, const std::string &newTitle) {
 bool deleteNote(const std::string &identifier) {
     if (!isValidIdentifier(identifier)) return false;
     std::lock_guard<std::mutex> lock(documentMutex);
-    if (!saveDirtyLocked()) return false;
+    const bool isCurrent = identifier == currentNoteIdentifier;
     const auto deletedPath = noteFile(identifier);
-    if (!std::filesystem::exists(deletedPath)) return false;
-
-    const std::string contents = readFile(deletedPath);
-    const Document note = parseDocument(contents);
-    const long long modified = modifiedAt(contents);
-    const long long deleted = currentEpochSeconds();
-    std::string trashedJson = "{\"title\":\"" + Json::escape(note.title) +
-        "\",\"body\":\"" + Json::escape(note.body) +
-        "\",\"modifiedAt\":" + std::to_string(modified) +
-        ",\"deletedAt\":" + std::to_string(deleted);
-    if (note.fontSize > 0.0) {
-        trashedJson += ",\"fontSize\":" + std::to_string(note.fontSize);
-    }
-    trashedJson += '}';
-
     std::error_code error;
+    const bool hasPendingSnapshot = latestPendingNoteJSONLocked(identifier) != nullptr;
+    const bool fileExists = std::filesystem::exists(deletedPath, error);
+    if (!isCurrent && !fileExists && !hasPendingSnapshot) return false;
+
+    const long long deleted = currentEpochSeconds();
+    std::string trashedJson;
+    std::string trashedTitle;
+    std::string trashedPreview;
+    long long trashedModified = deleted;
+    if (isCurrent) {
+        // The active document in memory is the newest version; it may be
+        // dirty and not on disk yet, so trash it directly instead of doing a
+        // synchronous save first.
+        trashedModified = currentNoteModifiedAt > 0 ? currentNoteModifiedAt : deleted;
+        trashedTitle = noteDisplayTitle(document);
+        trashedPreview = notePreview(document.body);
+        trashedJson = serializeTrashedDocumentJSON(document, trashedModified, deleted);
+    } else {
+        // A switch snapshot may hold newer edits than the on-disk file; trash
+        // that content rather than losing the latest version.
+        const std::string contents = readLatestNoteContentsLocked(identifier);
+        if (contents.empty()) return false;
+        const Document note = parseDocument(contents);
+        trashedModified = modifiedAt(contents);
+        trashedTitle = noteDisplayTitle(note);
+        trashedPreview = notePreview(note.body);
+        trashedJson = serializeTrashedDocumentJSON(note, trashedModified, deleted);
+    }
+
     std::filesystem::create_directories(trashDirectory(), error);
     if (error || !writeAtomically(trashedNoteFile(identifier), trashedJson)) {
         return false;
@@ -985,7 +1445,10 @@ bool deleteNote(const std::string &identifier) {
             std::lock_guard stateLock(saveStateMutex);
             retiredNoteIdentifiers.insert(identifier);
         }
-        removed = std::filesystem::remove(deletedPath, error) && !error;
+        error.clear();
+        removed = !std::filesystem::exists(deletedPath, error)
+            || (std::filesystem::remove(deletedPath, error) && !error);
+        if (removed) prunePendingNoteJSONLocked(identifier);
     }
     if (!removed) {
         {
@@ -998,47 +1461,69 @@ bool deleteNote(const std::string &identifier) {
     }
     summaryCache.erase(identifier);
     removeCachedNoteSizeLocked(identifier);
-    ++cachedTrashCount;
-    cachedTrashBytes += trashedJson.size();
+    DeletedNoteSummaryItem trashSummary;
+    trashSummary.id = identifier;
+    trashSummary.title = std::move(trashedTitle);
+    trashSummary.preview = std::move(trashedPreview);
+    trashSummary.modifiedAt = trashedModified;
+    trashSummary.deletedAt = deleted;
+    addDeletedSummaryLocked(identifier, std::move(trashSummary), trashedJson.size());
+    noteLibraryTombstones.insert(identifier);
+    trashLibraryTombstones.erase(identifier);
 
-    if (identifier == currentNoteIdentifier) {
-        std::vector<std::filesystem::path> remaining;
+    if (isCurrent) {
+        std::unordered_set<std::string> candidateIds;
         error.clear();
         if (std::filesystem::exists(notesDirectory(), error)) {
             for (const auto &entry : std::filesystem::directory_iterator(notesDirectory(), error)) {
                 if (error) break;
-                if (entry.is_regular_file() && entry.path().extension() == ".json") remaining.push_back(entry.path());
-            }
-        }
-        if (!remaining.empty()) {
-            std::filesystem::path next;
-            long long nextModified = -1;
-            std::string nextContents;
-            for (const auto &path : remaining) {
-                std::string contents = readFile(path);
-                const long long modified = modifiedAt(contents);
-                if (modified > nextModified) {
-                    nextModified = modified;
-                    next = path;
-                    nextContents = std::move(contents);
+                if (entry.is_regular_file() && entry.path().extension() == ".json") {
+                    candidateIds.insert(entry.path().stem().string());
                 }
             }
-            currentNoteIdentifier = next.stem().string();
+        }
+        for (const auto &write : pendingNoteWrites) {
+            if (write.identifier != identifier) candidateIds.insert(write.identifier);
+        }
+        {
+            std::lock_guard snapshotLock(noteSnapshotMutex);
+            for (const auto &[candidate, snapshot] : inFlightNoteSnapshots) {
+                (void)snapshot;
+                if (candidate != identifier) candidateIds.insert(candidate);
+            }
+        }
+        std::string nextIdentifier;
+        long long nextModified = -1;
+        std::string nextContents;
+        for (const auto &candidate : candidateIds) {
+            if (candidate == identifier || !isValidIdentifier(candidate)) continue;
+            std::string candidateContents = readLatestNoteContentsLocked(candidate);
+            if (candidateContents.empty()) continue;
+            const long long candidateModified = modifiedAt(candidateContents);
+            if (candidateModified > nextModified) {
+                nextModified = candidateModified;
+                nextIdentifier = candidate;
+                nextContents = std::move(candidateContents);
+            }
+        }
+        if (!nextIdentifier.empty()) {
+            currentNoteIdentifier = nextIdentifier;
+            releaseDocumentBuffer(document);
             document = parseDocument(nextContents);
             currentNoteModifiedAt = modifiedAt(nextContents);
             documentDirty = false;
             ++documentGeneration;
-            writeAtomically(activeNoteFile(), currentNoteIdentifier);
-            writeAtomically(storageFile(), nextContents);
+            mirrorDirty = true;
+            scheduleImmediateSaveLocked();
         } else {
             currentNoteIdentifier = makeNoteIdentifier();
+            releaseDocumentBuffer(document);
             document = Document{};
             currentNoteModifiedAt = currentEpochSeconds();
             documentDirty = true;
             ++documentGeneration;
-            writeAtomically(activeNoteFile(), currentNoteIdentifier);
-            scheduleSaveLocked();
-            saveDirtyLocked();
+            mirrorDirty = true;
+            scheduleImmediateSaveLocked();
         }
         updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
     }
@@ -1047,20 +1532,11 @@ bool deleteNote(const std::string &identifier) {
 
 std::vector<DeletedNoteSummaryItem> deletedNotesList() {
     std::lock_guard<std::mutex> lock(documentMutex);
-    purgeExpiredTrashIfDueLocked();
-
     std::vector<DeletedNoteSummaryItem> items;
-    std::error_code error;
-    if (std::filesystem::exists(trashDirectory(), error)) {
-        for (const auto &entry : std::filesystem::directory_iterator(trashDirectory(), error)) {
-            if (error || !entry.is_regular_file() || entry.path().extension() != ".json") continue;
-            const std::string identifier = entry.path().stem().string();
-            const std::string contents = readFile(entry.path());
-            if (contents.empty()) continue;
-            const Document note = parseDocument(contents);
-            items.push_back({identifier, noteDisplayTitle(note), notePreview(note.body),
-                             modifiedAt(contents), deletedAt(contents)});
-        }
+    items.reserve(deletedSummaryCache.size());
+    for (const auto &[identifier, cached] : deletedSummaryCache) {
+        (void)identifier;
+        items.push_back(cached.summary);
     }
     std::ranges::sort(items, [](const DeletedNoteSummaryItem &left, const DeletedNoteSummaryItem &right) {
         return left.deletedAt > right.deletedAt;
@@ -1082,32 +1558,42 @@ std::string deletedNoteBodyString(const std::string &identifier) {
 bool restoreNote(const std::string &identifier) {
     if (!isValidIdentifier(identifier)) return false;
     std::lock_guard<std::mutex> lock(documentMutex);
-    if (!saveDirtyLocked()) return false;
     const auto trashedPath = trashedNoteFile(identifier);
-    if (!std::filesystem::exists(trashedPath)) return false;
+    std::error_code error;
+    if (!std::filesystem::exists(trashedPath, error)) return false;
     const std::string contents = readFile(trashedPath);
     if (contents.empty()) return false;
     const Document note = parseDocument(contents);
     const long long modified = modifiedAt(contents) > 0 ? modifiedAt(contents) : currentEpochSeconds();
     const std::string restoredJson = serializeDocumentJSON(note, modified);
-    std::error_code error;
-    std::filesystem::create_directories(notesDirectory(), error);
-    if (error || !writeAtomically(noteFile(identifier), restoredJson)) return false;
+    {
+        std::lock_guard ioLock(saveIOMutex);
+        std::filesystem::create_directories(notesDirectory(), error);
+        if (error || !writeAtomically(noteFile(identifier), restoredJson)) return false;
+        {
+            std::lock_guard stateLock(saveStateMutex);
+            retiredNoteIdentifiers.erase(identifier);
+            // Invalidate any stale switch snapshot for this identifier.
+            newestNoteWriteSequences[identifier] = ++noteWriteSequenceCounter;
+        }
+        prunePendingNoteJSONLocked(identifier);
+    }
     std::filesystem::remove(trashedPath, error);
     setCachedNoteSizeLocked(identifier, restoredJson.size());
-    if (cachedTrashCount > 0) --cachedTrashCount;
-    cachedTrashBytes = cachedTrashBytes >= contents.size() ? cachedTrashBytes - contents.size() : 0;
+    removeDeletedSummaryLocked(identifier);
+    trashLibraryTombstones.insert(identifier);
+    noteLibraryTombstones.erase(identifier);
+    // Switching to the restored note snapshots the old active note off the
+    // main thread, just like selecting any other note.
+    enqueueCurrentDocumentForSwitchLocked();
+    releaseDocumentBuffer(document);
     document = note;
     currentNoteIdentifier = identifier;
     currentNoteModifiedAt = modified;
     documentDirty = false;
+    mirrorDirty = true;
     ++documentGeneration;
-    {
-        std::lock_guard stateLock(saveStateMutex);
-        retiredNoteIdentifiers.erase(identifier);
-    }
-    writeAtomically(activeNoteFile(), currentNoteIdentifier);
-    writeAtomically(storageFile(), restoredJson);
+    scheduleImmediateSaveLocked();
     updateSummaryCacheLocked(currentNoteIdentifier, document, currentNoteModifiedAt);
     return true;
 }
@@ -1117,11 +1603,10 @@ bool permanentlyDeleteNote(const std::string &identifier) {
     std::lock_guard<std::mutex> lock(documentMutex);
     std::error_code error;
     const auto trashedPath = trashedNoteFile(identifier);
-    const auto size = std::filesystem::file_size(trashedPath, error);
-    if (error) return false;
+    if (!std::filesystem::exists(trashedPath, error) || error) return false;
     if (!std::filesystem::remove(trashedPath, error) || error) return false;
-    if (cachedTrashCount > 0) --cachedTrashCount;
-    cachedTrashBytes = cachedTrashBytes >= static_cast<std::size_t>(size) ? cachedTrashBytes - static_cast<std::size_t>(size) : 0;
+    removeDeletedSummaryLocked(identifier);
+    trashLibraryTombstones.insert(identifier);
     return true;
 }
 
@@ -1190,23 +1675,57 @@ void save() {
 }
 
 void shutdown() {
+    libraryLoadStop.store(true, std::memory_order_release);
+    bool hadAutosaveWorker = false;
     {
         std::lock_guard<std::mutex> lock(documentMutex);
-        if (!autosaveThread.joinable()) {
-            saveDirtyLocked();
-            initialized = false;
-            invalidateStorageDirectory();
-            coreLog(kLogInfo, "Core", "Shutdown complete");
-            return;
-        }
+        hadAutosaveWorker = autosaveThread.joinable();
         stopAutosave = true;
     }
     saveCondition.notify_one();
-    autosaveThread.join();
+    if (autosaveThread.joinable()) autosaveThread.join();
+    if (libraryLoadThread.joinable()) libraryLoadThread.join();
+    libraryLoadStop.store(false, std::memory_order_release);
+    libraryLoadState.store(kLibraryLoadIdle, std::memory_order_release);
+
     std::lock_guard<std::mutex> lock(documentMutex);
+    if (!hadAutosaveWorker) saveDirtyLocked();
+    releaseDocumentBuffer(document);
+    currentNoteIdentifier.clear();
+    currentNoteIdentifier.shrink_to_fit();
+    summaryCache.clear();
+    deletedSummaryCache.clear();
+    noteLibraryTombstones.clear();
+    trashLibraryTombstones.clear();
+    noteFileSizes.clear();
+    cachedTrashCount = 0;
+    cachedTrashBytes = 0;
+    cachedTotalNotesBytes = 0;
+    pendingNoteWrites.clear();
+    {
+        std::lock_guard snapshotLock(noteSnapshotMutex);
+        inFlightNoteSnapshots.clear();
+    }
     initialized = false;
     invalidateStorageDirectory();
     coreLog(kLogInfo, "Core", "Shutdown complete");
+}
+
+void releaseIdleMemory() {
+#if defined(__APPLE__)
+    vm_address_t *zones = nullptr;
+    unsigned int zoneCount = 0;
+    if (malloc_get_all_zones(mach_task_self(), nullptr, &zones, &zoneCount) == KERN_SUCCESS && zones != nullptr) {
+        for (unsigned int i = 0; i < zoneCount; ++i) {
+            auto *zone = reinterpret_cast<malloc_zone_t *>(zones[i]);
+            if (zone != nullptr) {
+                malloc_zone_pressure_relief(zone, 0);
+            }
+        }
+    } else {
+        malloc_zone_pressure_relief(nullptr, 0);
+    }
+#endif
 }
 
 std::string fontFamilyString() {
@@ -1539,6 +2058,25 @@ void setWriteGate(bool enabled) {
 void releaseWriteGate() {
     writeGateArmed.store(false, std::memory_order_release);
     writeGateReleased.store(true, std::memory_order_release);
+}
+
+bool writeGateWasReached() {
+    return writeGateReached.load(std::memory_order_acquire);
+}
+
+void setLibraryLoadGate(bool enabled) {
+    libraryLoadGateReleased.store(!enabled, std::memory_order_release);
+    libraryLoadGateReached.store(false, std::memory_order_release);
+    libraryLoadGateArmed.store(enabled, std::memory_order_release);
+}
+
+void releaseLibraryLoadGate() {
+    libraryLoadGateArmed.store(false, std::memory_order_release);
+    libraryLoadGateReleased.store(true, std::memory_order_release);
+}
+
+bool libraryLoadGateWasReached() {
+    return libraryLoadGateReached.load(std::memory_order_acquire);
 }
 
 } // namespace Testing

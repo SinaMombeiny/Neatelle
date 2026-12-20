@@ -250,6 +250,10 @@ struct WritingPreferencesView: View {
                 cachedFontFamilies = NSFontManager.shared.availableFontFamilies.sorted()
             }
         }
+        .onDisappear {
+            cachedFontFamilies.removeAll(keepingCapacity: false)
+            NeatelleCore.releaseIdleMemory()
+        }
         .onChange(of: preferences) { _, newValue in
             newValue.persist()
             guard !isApplyingUndo else {
@@ -282,7 +286,7 @@ struct WritingPreferencesView: View {
                                          actionName: String) {
         guard let undoManager else { return }
         undoManager.setActionName(actionName)
-        undoManager.registerUndo(withTarget: undoManager) { _ in
+        undoManager.registerUndo(withTarget: UndoTargetToken.shared) { _ in
             MainActor.assumeIsolated {
                 applyPreferencesWithUndo(from: current, to: previous, actionName: actionName)
             }

@@ -191,8 +191,17 @@ struct DiagnosticsSnapshot {
 };
 
 void initialize();
+/// Starts the background scan that populates the notes sidebar summaries and
+/// Recently Deleted cache after the first window frame. Idempotent.
+void startLibraryLoad();
+/// Whether the background library scan has completed for this session.
+bool isLibraryLoaded();
+/// Starts the library scan if needed and blocks until it completes. Intended
+/// for tests and non-UI callers.
+void waitForLibraryLoad();
 std::string bodyString();
 std::string noteBodyString(const std::string &identifier);
+std::size_t activeNoteByteCount();
 std::vector<NoteSummaryItem> notesList();
 /// The active note's cached sidebar summary, for targeted refreshes while
 /// typing. Empty id when there is no active note.
@@ -215,6 +224,7 @@ double noteFontSize();
 void setNoteFontSize(double value);
 void save();
 void shutdown();
+void releaseIdleMemory();
 
 std::string fontFamilyString();
 double fontSize();

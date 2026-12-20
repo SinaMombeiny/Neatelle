@@ -37,6 +37,12 @@ final class EditorCommandRelay {
     func toggleNumberedList() { guard let textView else { return }; coordinator?.toggleList(numbered: true, in: textView) }
     func requestLink() { guard let textView else { return }; coordinator?.requestLink(in: textView) }
     func applyLink(_ insertion: LinkInsertion) { guard let textView else { return }; coordinator?.applyLink(insertion, to: textView) }
+    func flushPendingSync() { coordinator?.flushPendingSync() }
+    func currentDocumentText() -> String? { coordinator?.lastSerializedMarkdown }
+    func disconnect() {
+        coordinator = nil
+        textView = nil
+    }
 }
 
 private extension NSAttributedString.Key {
@@ -537,8 +543,11 @@ final class EditorScroller: NSScroller {
 }
 
 struct EditorTextView: NSViewRepresentable {
-    @Binding var text: String
+    private static let darkAppearance = NSAppearance(named: .darkAqua)
+    private static let lightAppearance = NSAppearance(named: .aqua)
+
     let noteId: String
+    let documentRevision: Int
     let preferences: WritingPreferences
     let noteFontSize: Double
     let isDark: Bool
@@ -549,6 +558,7 @@ struct EditorTextView: NSViewRepresentable {
     @Binding var linkRequest: LinkRequest?
     let undoManager: UndoManager
     let commandRelay: EditorCommandRelay
+    let onDocumentChanged: () -> Void
     let onSelectNote: (String) -> Void
     let toggleNotes: () -> Void
     let setNotesVisible: (Bool) -> Void
@@ -563,12 +573,12 @@ struct EditorTextView: NSViewRepresentable {
         scrollView.verticalInset = topContentInset
         scrollView.setNotesVisible = setNotesVisible
         scrollView.automaticallyAdjustsContentInsets = false
-        scrollView.drawsBackground = false
+        scrollView.drawsBackground = true
         scrollView.hasVerticalScroller = true
         scrollView.scrollerStyle = .overlay
         scrollView.verticalScroller = EditorScroller()
         scrollView.borderType = .noBorder
-        scrollView.appearance = isDark ? NSAppearance(named: .darkAqua) : NSAppearance(named: .aqua)
+        scrollView.appearance = isDark ? Self.darkAppearance : Self.lightAppearance
         scrollView.backgroundColor = isDark ? .black : .white
 
         let textView = MarkdownTextView(frame: .zero)
@@ -580,12 +590,14 @@ struct EditorTextView: NSViewRepresentable {
         // manager can outlive this text view and crash when popped.
         textView.allowsUndo = false
         textView.importsGraphics = false
+        textView.allowsDocumentBackgroundColorChange = false
         textView.usesFontPanel = false
         textView.isAutomaticTextCompletionEnabled = false
         textView.isContinuousSpellCheckingEnabled = false
         textView.isGrammarCheckingEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
         textView.isAutomaticDataDetectionEnabled = false
+        textView.isAutomaticLinkDetectionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
@@ -654,7 +666,9 @@ struct EditorTextView: NSViewRepresentable {
         textView.window?.invalidateCursorRects(for: textView)
 
         scrollView.documentView = textView
-        coordinator.loadMarkdown(text, into: textView, noteId: noteId)
+        let initialMarkdown = String(NeatelleCore.bodyString())
+        let resolvedNoteId = noteId.isEmpty ? String(NeatelleCore.activeNoteIdString()) : noteId
+        coordinator.loadMarkdown(initialMarkdown, into: textView, noteId: resolvedNoteId, revision: documentRevision)
         DispatchQueue.main.async { [weak textView] in
             guard let textView, let window = textView.window else { return }
             if window.firstResponder == nil || window.firstResponder === window {
@@ -662,6 +676,17 @@ struct EditorTextView: NSViewRepresentable {
             }
         }
         return scrollView
+    }
+
+    static func dismantleNSView(_ nsView: EditorScrollView, coordinator: Coordinator) {
+        coordinator.flushPendingSync()
+        if coordinator.parent.commandRelay.coordinator === coordinator {
+            coordinator.parent.commandRelay.disconnect()
+        }
+        if let textView = nsView.documentView as? MarkdownTextView {
+            textView.disposeAllCodeBlockViews()
+            coordinator.teardown(in: textView)
+        }
     }
 
     func updateNSView(_ scrollView: EditorScrollView, context: Context) {
@@ -676,28 +701,44 @@ struct EditorTextView: NSViewRepresentable {
         scrollView.verticalInset = topContentInset
         scrollView.setNotesVisible = setNotesVisible
 
-        let targetAppearance = isDark ? NSAppearance(named: .darkAqua) : NSAppearance(named: .aqua)
-        if scrollView.appearance != targetAppearance {
+        let targetAppearance = isDark ? Self.darkAppearance : Self.lightAppearance
+        if scrollView.appearance !== targetAppearance {
             scrollView.appearance = targetAppearance
         }
 
+        let needsReload = context.coordinator.currentNoteId != noteId || context.coordinator.lastDocumentRevision != documentRevision
+        let needsStyle = !needsReload && (context.coordinator.lastPreferences != preferences || context.coordinator.lastNoteFontSize != noteFontSize || context.coordinator.lastIsDark != isDark)
+        var didSyncViews = false
+
+        let wasHidden = scrollView.isHidden
         if scrollView.isHidden != isEditorHidden || textView.isHidden != isEditorHidden {
             scrollView.isHidden = isEditorHidden
             textView.isHidden = isEditorHidden
             if isEditorHidden {
+                context.coordinator.flushPendingSync()
+                textView.disposeAllCodeBlockViews()
+                context.coordinator.releaseHiddenEditorMemory(in: textView)
                 if let window = textView.window, window.firstResponder === textView {
                     window.makeFirstResponder(nil)
                 }
                 textView.window?.invalidateCursorRects(for: textView)
                 NSCursor.arrow.set()
-            } else {
+            } else if wasHidden {
                 textView.window?.invalidateCursorRects(for: textView)
             }
         }
 
-        if context.coordinator.currentNoteId != noteId || context.coordinator.lastSerializedMarkdown != text {
-            context.coordinator.loadMarkdown(text, into: textView, noteId: noteId)
-        } else if context.coordinator.lastPreferences != preferences || context.coordinator.lastNoteFontSize != noteFontSize || context.coordinator.lastIsDark != isDark {
+        if isEditorHidden {
+            return
+        }
+
+        if needsReload {
+            let markdown = String(NeatelleCore.bodyString())
+            let loaded = context.coordinator.loadMarkdown(markdown, into: textView, noteId: noteId, revision: documentRevision)
+            if !loaded && !isEditorHidden && !didSyncViews {
+                textView.syncCodeBlockViews()
+            }
+        } else if needsStyle {
             context.coordinator.attachCodeBlockDelegates(in: textView, syncViews: false)
             context.coordinator.applyVisualStyles(to: textView)
         }
@@ -705,12 +746,40 @@ struct EditorTextView: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
-        var parent: EditorTextView
+        fileprivate var parent: EditorTextView
         var currentNoteId: String = ""
+        var lastDocumentRevision: Int = -1
         var lastSerializedMarkdown: String?
         var lastPreferences: WritingPreferences?
         var lastNoteFontSize: Double?
         var lastIsDark: Bool?
+
+        private struct StyleSignature: Equatable {
+            let preferences: WritingPreferences
+            let noteFontSize: Double
+            let isDark: Bool
+        }
+
+        private struct FontKey: Hashable {
+            let heading: Int
+            let bold: Bool
+            let italic: Bool
+            let inlineCode: Bool
+        }
+
+        private var cachedStyleSignature: StyleSignature?
+        private var cachedBaseFont: NSFont?
+        private var cachedParagraphStyle: NSParagraphStyle?
+        private var cachedInkColor: NSColor?
+        private var cachedBackgroundColor: NSColor?
+        private var cachedLinkColor: NSColor?
+        private var cachedInlineCodeBackgroundColor: NSColor?
+        private var cachedInlineCodeInkColor: NSColor?
+        private var cachedCodeFont: NSFont?
+        private var cachedCodeInkColor: NSColor?
+        private var cachedPlainRunAttributes: [NSAttributedString.Key: Any]?
+        private var cachedFonts: [FontKey: NSFont] = [:]
+        private var cachedSyntaxPalettes: [String: [String: NSColor]] = [:]
 
         private var effectiveFontSize: CGFloat {
             CGFloat(parent.noteFontSize > 0 ? parent.noteFontSize : parent.preferences.fontSize)
@@ -726,12 +795,165 @@ struct EditorTextView: NSViewRepresentable {
         private var pendingUndoBeforeMarkdown: String?
         private var pendingUndoBeforeSelection = NSRange(location: 0, length: 0)
         private var pendingUndoActionName = ""
+        private var pendingCoreSyncWorkItem: DispatchWorkItem?
+        private var pendingCoreSyncMarkdown: String?
 
         init(parent: EditorTextView) {
             self.parent = parent
         }
 
-        fileprivate func loadMarkdown(_ markdown: String, into textView: MarkdownTextView, noteId: String) {
+        /// Rebuilds the fonts, colors, and paragraph style only when appearance
+        /// or writing settings change. Style passes otherwise reuse the same
+        /// immutable objects instead of allocating fonts for every text run.
+        private func refreshStyleCacheIfNeeded() {
+            let signature = StyleSignature(
+                preferences: parent.preferences,
+                noteFontSize: parent.noteFontSize,
+                isDark: parent.isDark
+            )
+            guard cachedStyleSignature != signature else { return }
+            cachedStyleSignature = signature
+
+            let fontSize = effectiveFontSize
+            let baseFont = NSFont(name: parent.preferences.fontFamily, size: fontSize)
+                ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            cachedBaseFont = baseFont
+
+            let paragraphStyle = NSMutableParagraphStyle()
+            paragraphStyle.lineSpacing = CGFloat(parent.preferences.lineSpacing)
+            paragraphStyle.paragraphSpacing = CGFloat(parent.preferences.paragraphSpacing)
+            switch parent.preferences.textAlignment {
+            case "center": paragraphStyle.alignment = .center
+            case "right": paragraphStyle.alignment = .right
+            case "justified": paragraphStyle.alignment = .justified
+            default: paragraphStyle.alignment = .left
+            }
+            cachedParagraphStyle = paragraphStyle.copy() as? NSParagraphStyle ?? paragraphStyle
+
+            let theme = NeatelleCore.editorThemeColors(parent.isDark)
+            cachedBackgroundColor = NSColor(calibratedRed: theme.background.r,
+                                           green: theme.background.g,
+                                           blue: theme.background.b, alpha: 1)
+            cachedInkColor = NSColor(calibratedRed: theme.ink.r,
+                                     green: theme.ink.g,
+                                     blue: theme.ink.b, alpha: 1)
+            cachedInlineCodeBackgroundColor = NSColor(calibratedRed: theme.inlineCodeBackground.r,
+                                                      green: theme.inlineCodeBackground.g,
+                                                      blue: theme.inlineCodeBackground.b, alpha: 1)
+            cachedLinkColor = NSColor(calibratedRed: theme.link.r,
+                                      green: theme.link.g,
+                                      blue: theme.link.b, alpha: 1)
+            cachedInlineCodeInkColor = parent.isDark
+                ? NSColor(calibratedWhite: 0.92, alpha: 1)
+                : NSColor(calibratedWhite: 0.16, alpha: 1)
+            cachedCodeFont = NSFont.monospacedSystemFont(ofSize: max(9, fontSize - 2), weight: .regular)
+            cachedCodeInkColor = NSColor(calibratedWhite: 0.80, alpha: 1)
+            cachedPlainRunAttributes = [
+                .font: baseFont,
+                .foregroundColor: cachedInkColor ?? NSColor.labelColor,
+                .paragraphStyle: cachedParagraphStyle ?? NSParagraphStyle.default
+            ]
+            cachedFonts.removeAll(keepingCapacity: true)
+            cachedSyntaxPalettes.removeAll(keepingCapacity: true)
+        }
+
+        private func baseFont() -> NSFont {
+            refreshStyleCacheIfNeeded()
+            return cachedBaseFont ?? NSFont.systemFont(ofSize: effectiveFontSize)
+        }
+
+        private func paragraphStyle() -> NSParagraphStyle {
+            refreshStyleCacheIfNeeded()
+            return cachedParagraphStyle ?? NSParagraphStyle.default
+        }
+
+        fileprivate func releaseHiddenEditorMemory(in textView: MarkdownTextView) {
+            pendingLinkSpansAfterEdit = nil
+            pastedLinkSpans.removeAll(keepingCapacity: false)
+            pendingTypingAttributes = nil
+            pendingUndoBeforeMarkdown = nil
+            pendingUndoBeforeSelection = NSRange(location: 0, length: 0)
+            pendingUndoActionName = ""
+            lastSerializedMarkdown = nil
+            currentNoteId = ""
+            lastDocumentRevision = -1
+            cachedFonts.removeAll(keepingCapacity: false)
+            cachedSyntaxPalettes.removeAll(keepingCapacity: false)
+            cachedStyleSignature = nil
+            cachedPlainRunAttributes = nil
+            textView.textStorage?.setAttributedString(NSAttributedString())
+        }
+
+        fileprivate func teardown(in textView: MarkdownTextView) {
+            pendingCoreSyncWorkItem?.cancel()
+            pendingCoreSyncWorkItem = nil
+            pendingCoreSyncMarkdown = nil
+            pendingLinkSpansAfterEdit = nil
+            pastedLinkSpans.removeAll(keepingCapacity: false)
+            pendingTypingAttributes = nil
+            pendingUndoBeforeMarkdown = nil
+            pendingUndoBeforeSelection = NSRange(location: 0, length: 0)
+            pendingUndoActionName = ""
+            lastSerializedMarkdown = nil
+            currentNoteId = ""
+            lastDocumentRevision = -1
+            cachedFonts.removeAll(keepingCapacity: false)
+            cachedSyntaxPalettes.removeAll(keepingCapacity: false)
+            cachedStyleSignature = nil
+            cachedBaseFont = nil
+            cachedParagraphStyle = nil
+            cachedInkColor = nil
+            cachedBackgroundColor = nil
+            cachedLinkColor = nil
+            cachedInlineCodeBackgroundColor = nil
+            cachedInlineCodeInkColor = nil
+            cachedCodeFont = nil
+            cachedCodeInkColor = nil
+            cachedPlainRunAttributes = nil
+            textView.delegate = nil
+            textView.sharedUndoManager = nil
+            textView.toggleSpanAction = nil
+            textView.setHeadingAction = nil
+            textView.toggleListAction = nil
+            textView.requestLink = nil
+            textView.toggleNotes = nil
+            textView.textStorage?.setAttributedString(NSAttributedString())
+        }
+
+        fileprivate func scheduleCoreSync(markdown: String) {
+            pendingCoreSyncMarkdown = markdown
+            pendingCoreSyncWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.flushPendingSync()
+            }
+            pendingCoreSyncWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.375, execute: item)
+        }
+
+        func flushPendingSync() {
+            pendingCoreSyncWorkItem?.cancel()
+            pendingCoreSyncWorkItem = nil
+            guard let markdown = pendingCoreSyncMarkdown else { return }
+            pendingCoreSyncMarkdown = nil
+            NeatelleCore.setBody(std.string(markdown))
+            parent.onDocumentChanged()
+        }
+
+        @discardableResult
+        fileprivate func loadMarkdown(_ markdown: String, into textView: MarkdownTextView, noteId: String, revision: Int) -> Bool {
+            if currentNoteId == noteId && lastSerializedMarkdown == markdown {
+                lastDocumentRevision = revision
+                if lastPreferences != parent.preferences || lastNoteFontSize != parent.noteFontSize || lastIsDark != parent.isDark {
+                    attachCodeBlockDelegates(in: textView, syncViews: false)
+                    applyVisualStyles(to: textView)
+                }
+                return false
+            }
+            let switchingNote = !currentNoteId.isEmpty && currentNoteId != noteId
+            pendingCoreSyncWorkItem?.cancel()
+            pendingCoreSyncWorkItem = nil
+            pendingCoreSyncMarkdown = nil
             applyingMarkdown = true
             undoCoalesceState = NeatelleCore.UndoCoalesceState()
             pendingUndoBeforeMarkdown = nil
@@ -741,18 +963,23 @@ struct EditorTextView: NSViewRepresentable {
             pendingLinkSpansAfterEdit = nil
             pendingTypingAttributes = nil
             currentNoteId = noteId
+            lastDocumentRevision = revision
             NeatelleCore.clearTextUndoHistory(std.string(noteId))
             textView.disposeAllCodeBlockViews()
             let parsed = MarkdownPresentationAdapter.parse(markdown)
             let undoManager = textView.undoManager
+            if switchingNote {
+                undoManager?.removeAllActions()
+            }
             undoManager?.disableUndoRegistration()
             textView.textStorage?.setAttributedString(parsed)
             attachCodeBlockDelegates(in: textView, syncViews: false)
             textView.setSelectedRange(NSRange(location: parsed.length, length: 0))
             undoManager?.enableUndoRegistration()
             lastSerializedMarkdown = markdown
-            applyVisualStyles(to: textView)
+            applyVisualStyles(to: textView, isFreshLoad: true)
             applyingMarkdown = false
+            return true
         }
 
         fileprivate func attachCodeBlockDelegates(in textView: MarkdownTextView, syncViews: Bool = true) {
@@ -988,22 +1215,10 @@ struct EditorTextView: NSViewRepresentable {
             // AppKit otherwise carries the attachment's compact code font into
             // the empty body paragraph immediately after the block, shrinking
             // the insertion caret (and the next text typed there).
-            let fontSize = effectiveFontSize
-            let font = NSFont(name: parent.preferences.fontFamily, size: fontSize)
-                ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-            let paragraphStyle = NSMutableParagraphStyle()
-            paragraphStyle.lineSpacing = CGFloat(parent.preferences.lineSpacing)
-            paragraphStyle.paragraphSpacing = CGFloat(parent.preferences.paragraphSpacing)
-            switch parent.preferences.textAlignment {
-            case "center": paragraphStyle.alignment = .center
-            case "right": paragraphStyle.alignment = .right
-            case "justified": paragraphStyle.alignment = .justified
-            default: paragraphStyle.alignment = .left
-            }
             textView.typingAttributes = [
-                .font: font,
+                .font: baseFont(),
                 .foregroundColor: editorInkColor(),
-                .paragraphStyle: paragraphStyle
+                .paragraphStyle: paragraphStyle()
             ]
         }
 
@@ -1106,8 +1321,7 @@ struct EditorTextView: NSViewRepresentable {
                 default: break
                 }
                 let fontSize = effectiveFontSize
-                let baseFont = NSFont(name: parent.preferences.fontFamily, size: fontSize)
-                    ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+                let baseFont = baseFont()
                 next[.font] = fontFor(
                     baseFont: baseFont,
                     baseFontSize: fontSize,
@@ -1328,50 +1542,48 @@ struct EditorTextView: NSViewRepresentable {
             pastedLinkSpans = links
         }
 
-        private var isDarkAppearance: Bool {
-            parent.isDark
-        }
-
         private func editorBackgroundColor() -> NSColor {
-            let c = NeatelleCore.editorThemeColors(isDarkAppearance).background
-            return NSColor(calibratedRed: c.r, green: c.g, blue: c.b, alpha: 1)
+            refreshStyleCacheIfNeeded()
+            return cachedBackgroundColor
+                ?? NSColor(calibratedRed: 1, green: 1, blue: 1, alpha: 1)
         }
 
         private func editorInkColor() -> NSColor {
-            let c = NeatelleCore.editorThemeColors(isDarkAppearance).ink
-            return NSColor(calibratedRed: c.r, green: c.g, blue: c.b, alpha: 1)
+            refreshStyleCacheIfNeeded()
+            return cachedInkColor
+                ?? NSColor(calibratedRed: 0, green: 0, blue: 0, alpha: 1)
         }
 
         private func inlineCodeBackgroundColor() -> NSColor {
-            let c = NeatelleCore.editorThemeColors(isDarkAppearance).inlineCodeBackground
-            return NSColor(calibratedRed: c.r, green: c.g, blue: c.b, alpha: 1)
+            refreshStyleCacheIfNeeded()
+            return cachedInlineCodeBackgroundColor
+                ?? NSColor(calibratedWhite: 0.9, alpha: 1)
+        }
+
+        private func inlineCodeInkColor() -> NSColor {
+            refreshStyleCacheIfNeeded()
+            return cachedInlineCodeInkColor
+                ?? NSColor(calibratedWhite: 0.16, alpha: 1)
         }
 
         private func linkColor() -> NSColor {
-            let c = NeatelleCore.editorThemeColors(isDarkAppearance).link
-            return NSColor(calibratedRed: c.r, green: c.g, blue: c.b, alpha: 1)
+            refreshStyleCacheIfNeeded()
+            return cachedLinkColor
+                ?? NSColor(calibratedRed: 0.36, green: 0.70, blue: 1, alpha: 1)
         }
 
-        func applyVisualStyles(to textView: NSTextView, scope: NSRange? = nil) {
+        func applyVisualStyles(to textView: NSTextView, scope: NSRange? = nil, isFreshLoad: Bool = false) {
             NeatelleLogger.trackRate("Coordinator.applyVisualStyles", category: "Editor")
             let styleSettingsChanged = lastPreferences != parent.preferences
                 || lastNoteFontSize != parent.noteFontSize
                 || lastIsDark != parent.isDark
+            refreshStyleCacheIfNeeded()
             let fontSize = effectiveFontSize
-            let baseFont = NSFont(name: parent.preferences.fontFamily, size: fontSize)
-                ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            let baseFont = baseFont()
             let ink = editorInkColor()
             let background = editorBackgroundColor()
             let link = linkColor()
-            let paragraphStyle = NSMutableParagraphStyle()
-            paragraphStyle.lineSpacing = CGFloat(parent.preferences.lineSpacing)
-            paragraphStyle.paragraphSpacing = CGFloat(parent.preferences.paragraphSpacing)
-            switch parent.preferences.textAlignment {
-            case "center": paragraphStyle.alignment = .center
-            case "right": paragraphStyle.alignment = .right
-            case "justified": paragraphStyle.alignment = .justified
-            default: paragraphStyle.alignment = .left
-            }
+            let paragraphStyle = paragraphStyle()
 
             if styleSettingsChanged {
                 textView.backgroundColor = background
@@ -1401,16 +1613,23 @@ struct EditorTextView: NSViewRepresentable {
             }
             let entire = NSRange(location: 0, length: storage.length)
             let targetRange = scope.map { NSIntersectionRange($0, entire) } ?? entire
+            var hasLocalAttachment = false
             if targetRange.length > 0 {
+                if scope != nil {
+                    hasLocalAttachment = storage.containsAttachments(in: targetRange)
+                }
                 textView.undoManager?.disableUndoRegistration()
                 storage.beginEditing()
-                storage.removeAttribute(.backgroundColor, range: targetRange)
-                storage.removeAttribute(.underlineStyle, range: targetRange)
-                storage.removeAttribute(.strikethroughStyle, range: targetRange)
-                storage.addAttributes([.font: baseFont, .foregroundColor: ink, .paragraphStyle: paragraphStyle], range: targetRange)
+                if !isFreshLoad {
+                    storage.removeAttribute(.backgroundColor, range: targetRange)
+                    storage.removeAttribute(.underlineStyle, range: targetRange)
+                    storage.removeAttribute(.strikethroughStyle, range: targetRange)
+                }
 
-                applyInlineStyles(in: storage, range: targetRange, baseFont: baseFont, baseFontSize: fontSize)
-                if scope == nil || storage.containsAttachments(in: targetRange) {
+                applyInlineStyles(in: storage, range: targetRange, baseFont: baseFont,
+                                  baseFontSize: fontSize, ink: ink, link: link,
+                                  paragraphStyle: paragraphStyle)
+                if scope == nil || hasLocalAttachment {
                     applyCodeStyles(in: storage, baseFontSize: fontSize)
                 }
                 storage.endEditing()
@@ -1423,10 +1642,10 @@ struct EditorTextView: NSViewRepresentable {
                                        defaults: &nextTypingAttributes)
             }
             if let markdownTextView = textView as? MarkdownTextView,
-               !markdownTextView.subviews.isEmpty || storage.containsAttachments(in: entire) {
+               scope == nil || hasLocalAttachment {
                 markdownTextView.syncCodeBlockViews()
             }
-            var hasLinks = styleSettingsChanged
+            var hasLinks = styleSettingsChanged || scope == nil
             if !hasLinks && targetRange.length > 0 {
                 storage.enumerateAttribute(.link, in: targetRange) { value, _, stop in
                     if value != nil {
@@ -1442,6 +1661,11 @@ struct EditorTextView: NSViewRepresentable {
 
         private func fontFor(baseFont: NSFont, baseFontSize: CGFloat, heading: Int,
                              bold: Bool, italic: Bool, inlineCode: Bool) -> NSFont {
+            refreshStyleCacheIfNeeded()
+            let key = FontKey(heading: heading, bold: bold, italic: italic, inlineCode: inlineCode)
+            if let cached = cachedFonts[key] {
+                return cached
+            }
             let scale: CGFloat
             switch heading {
             case 1: scale = 1.65
@@ -1459,6 +1683,7 @@ struct EditorTextView: NSViewRepresentable {
             if italic {
                 font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
             }
+            cachedFonts[key] = font
             return font
         }
 
@@ -1500,15 +1725,24 @@ struct EditorTextView: NSViewRepresentable {
             if location < storage.length,
                let language = storage.attribute(.neatelleCodeLanguage, at: location, effectiveRange: nil) as? String {
                 defaults[.neatelleCodeLanguage] = language
-                defaults[.font] = NSFont.monospacedSystemFont(ofSize: max(9, effectiveFontSize - 2),
-                                                              weight: .regular)
+                defaults[.font] = cachedCodeFont
+                    ?? NSFont.monospacedSystemFont(ofSize: max(9, effectiveFontSize - 2),
+                                                   weight: .regular)
                 defaults[.foregroundColor] = ink
             }
             defaults[.paragraphStyle] = paragraphStyle
             textView.typingAttributes = defaults
         }
 
-        private func applyInlineStyles(in storage: NSTextStorage, range targetRange: NSRange, baseFont: NSFont, baseFontSize: CGFloat) {
+        private func applyInlineStyles(in storage: NSTextStorage, range targetRange: NSRange,
+                                       baseFont: NSFont, baseFontSize: CGFloat, ink: NSColor,
+                                       link: NSColor, paragraphStyle: NSParagraphStyle) {
+            let codeInk = inlineCodeInkColor()
+            let plainAttrs = cachedPlainRunAttributes ?? [
+                .font: baseFont,
+                .foregroundColor: ink,
+                .paragraphStyle: paragraphStyle
+            ]
             var updates: [(NSRange, [NSAttributedString.Key: Any])] = []
             storage.enumerateAttributes(in: targetRange, options: []) { attrs, range, _ in
                 let bold = attrs[.neatelleBold] as? Bool ?? false
@@ -1519,15 +1753,21 @@ struct EditorTextView: NSViewRepresentable {
                 let heading = attrs[.neatelleHeading] as? Int ?? 0
                 let hasLink = attrs[.link] != nil
 
-                var runUpdates: [NSAttributedString.Key: Any] = [:]
-                if bold || italic || heading > 0 || inlineCode {
-                    runUpdates[.font] = fontFor(baseFont: baseFont, baseFontSize: baseFontSize,
-                                                heading: heading, bold: bold, italic: italic, inlineCode: inlineCode)
+                if !(bold || italic || heading > 0 || inlineCode || underline || strike || hasLink) {
+                    updates.append((range, plainAttrs))
+                    return
                 }
+
+                var runUpdates: [NSAttributedString.Key: Any] = [
+                    .font: (bold || italic || heading > 0 || inlineCode)
+                        ? fontFor(baseFont: baseFont, baseFontSize: baseFontSize,
+                                  heading: heading, bold: bold, italic: italic, inlineCode: inlineCode)
+                        : baseFont,
+                    .foregroundColor: ink,
+                    .paragraphStyle: paragraphStyle
+                ]
                 if inlineCode {
-                    runUpdates[.foregroundColor] = isDarkAppearance
-                        ? NSColor(calibratedWhite: 0.92, alpha: 1)
-                        : NSColor(calibratedWhite: 0.16, alpha: 1)
+                    runUpdates[.foregroundColor] = codeInk
                 }
                 if underline {
                     runUpdates[.underlineStyle] = NSUnderlineStyle.single.rawValue
@@ -1536,12 +1776,10 @@ struct EditorTextView: NSViewRepresentable {
                     runUpdates[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
                 }
                 if hasLink {
-                    runUpdates[.foregroundColor] = linkColor()
+                    runUpdates[.foregroundColor] = link
                     runUpdates[.underlineStyle] = NSUnderlineStyle.single.rawValue
                 }
-                if !runUpdates.isEmpty {
-                    updates.append((range, runUpdates))
-                }
+                updates.append((range, runUpdates))
             }
             for (range, runUpdates) in updates {
                 storage.addAttributes(runUpdates, range: range)
@@ -1549,6 +1787,9 @@ struct EditorTextView: NSViewRepresentable {
         }
 
         private func applyCodeStyles(in storage: NSTextStorage, baseFontSize: CGFloat) {
+            let codeFont = cachedCodeFont
+                ?? NSFont.monospacedSystemFont(ofSize: max(9, baseFontSize - 2), weight: .regular)
+            let codeInk = cachedCodeInkColor ?? NSColor(calibratedWhite: 0.80, alpha: 1)
             var cursor = 0
             while cursor < storage.length {
                 var range = NSRange(location: 0, length: 0)
@@ -1556,21 +1797,19 @@ struct EditorTextView: NSViewRepresentable {
                     cursor = max(cursor + 1, NSMaxRange(range))
                     continue
                 }
-                let codeFont = NSFont.monospacedSystemFont(ofSize: max(9, baseFontSize - 2), weight: .regular)
                 storage.addAttributes([
                     .font: codeFont,
-                    .foregroundColor: NSColor(calibratedWhite: 0.80, alpha: 1)
+                    .foregroundColor: codeInk
                 ], range: range)
                 applySyntaxColors(in: storage, range: range, language: language)
                 cursor = max(cursor + 1, NSMaxRange(range))
             }
         }
 
-        private func applySyntaxColors(in storage: NSTextStorage, range: NSRange, language: String) {
-            let source = storage.string as NSString
-            guard range.location >= 0, NSMaxRange(range) <= source.length else { return }
-            let code = source.substring(with: range)
-            let spans = NeatelleCore.syntaxSpans(std.string(code), std.string(language))
+        private func syntaxPalette(for language: String) -> [String: NSColor] {
+            if let cached = cachedSyntaxPalettes[language] {
+                return cached
+            }
             let p = NeatelleCore.syntaxPalette(std.string(language), true)
             let palette: [String: NSColor] = [
                 "keyword": NSColor(calibratedRed: p.keyword.r, green: p.keyword.g, blue: p.keyword.b, alpha: 1),
@@ -1579,6 +1818,16 @@ struct EditorTextView: NSViewRepresentable {
                 "comment": NSColor(calibratedRed: p.comment.r, green: p.comment.g, blue: p.comment.b, alpha: 1),
                 "number": NSColor(calibratedRed: p.number.r, green: p.number.g, blue: p.number.b, alpha: 1)
             ]
+            cachedSyntaxPalettes[language] = palette
+            return palette
+        }
+
+        private func applySyntaxColors(in storage: NSTextStorage, range: NSRange, language: String) {
+            let source = storage.string as NSString
+            guard range.location >= 0, NSMaxRange(range) <= source.length else { return }
+            let code = source.substring(with: range)
+            let spans = NeatelleCore.syntaxSpans(std.string(code), std.string(language))
+            let palette = syntaxPalette(for: language)
             for span in spans {
                 guard let color = palette[String(span.kind)] else { continue }
                 let tokenRange = NSRange(location: range.location + Int(span.start), length: Int(span.length))
@@ -1613,7 +1862,7 @@ struct EditorTextView: NSViewRepresentable {
             guard let storage = textView.textStorage else { return }
             let markdown = serializedMarkdown ?? MarkdownPresentationAdapter.serialize(storage)
             lastSerializedMarkdown = markdown
-            parent.text = markdown
+            scheduleCoreSync(markdown: markdown)
         }
 
         private func flushPendingUndoDiff(for textView: NSTextView) {
@@ -1679,7 +1928,7 @@ struct EditorTextView: NSViewRepresentable {
             undoManager.setActionName(actionName)
             // Only capture lightweight references; the actual text diff lives in
             // NeatelleCore's bounded, single-note C++ undo stack.
-            undoManager.registerUndo(withTarget: undoManager) { [weak self, weak textView] _ in
+            undoManager.registerUndo(withTarget: UndoTargetToken.shared) { [weak self, weak textView] _ in
                 MainActor.assumeIsolated {
                     guard let self, let target = textView else { return }
                     self.performTextUndoOrRedo(noteId: noteId, actionName: actionName,
@@ -1727,7 +1976,7 @@ struct EditorTextView: NSViewRepresentable {
             let restoredRange = NSRange(location: location, length: selectionLength)
             target.setSelectedRange(restoredRange)
             lastSerializedMarkdown = restoredMarkdown
-            parent.text = restoredMarkdown
+            scheduleCoreSync(markdown: restoredMarkdown)
             applyVisualStyles(to: target)
             target.didChangeText()
             if let container = target.textContainer {
@@ -1758,7 +2007,7 @@ final class MarkdownTextView: NSTextView {
     var topSafeZoneHeight: CGFloat = 58
     var isSuppressingAutoScroll = false
 
-    private let fallbackUndoManager: UndoManager = {
+    private lazy var fallbackUndoManager: UndoManager = {
         let manager = UndoManager()
         manager.levelsOfUndo = 20
         return manager
@@ -1889,6 +2138,9 @@ final class MarkdownTextView: NSTextView {
     }
 
     func disposeAllCodeBlockViews() {
+        // Active code-block views are always subviews; skipping the storage walk
+        // when nothing is materialized keeps plain-text note switches cheap.
+        guard subviews.contains(where: { $0 is CodeBlockContainerView }) else { return }
         if let storage = textStorage, storage.length > 0 {
             let fullRange = NSRange(location: 0, length: storage.length)
             storage.enumerateAttribute(.attachment, in: fullRange) { value, _, _ in
@@ -1897,6 +2149,10 @@ final class MarkdownTextView: NSTextView {
                 }
             }
         }
+        removeAllCodeBlockSubviews()
+    }
+
+    private func removeAllCodeBlockSubviews() {
         for subview in subviews {
             guard let codeView = subview as? CodeBlockContainerView else { continue }
             if codeView.codeTextView.window?.firstResponder === codeView.codeTextView {
@@ -1909,13 +2165,12 @@ final class MarkdownTextView: NSTextView {
 
     func syncCodeBlockViews() {
         guard let storage = textStorage, let layoutManager, let textContainer else { return }
-        let fullRange = NSRange(location: 0, length: storage.length)
-        if storage.length == 0 || !storage.containsAttachments(in: fullRange) {
-            if subviews.contains(where: { $0 is CodeBlockContainerView }) {
-                disposeAllCodeBlockViews()
-            }
+        if storage.length == 0 {
+            removeAllCodeBlockSubviews()
             return
         }
+        guard bounds.width > 0 else { return }
+        let fullRange = NSRange(location: 0, length: storage.length)
         var attachments: [(CodeBlockAttachment, NSRange)] = []
         var validAttachmentIds = Set<ObjectIdentifier>()
         storage.enumerateAttribute(.attachment, in: fullRange) { value, range, _ in
@@ -1923,6 +2178,12 @@ final class MarkdownTextView: NSTextView {
                 attachments.append((attachment, range))
                 validAttachmentIds.insert(ObjectIdentifier(attachment))
             }
+        }
+        if attachments.isEmpty {
+            if subviews.contains(where: { $0 is CodeBlockContainerView }) {
+                removeAllCodeBlockSubviews()
+            }
+            return
         }
 
         // Materialize only blocks near the viewport. Off-screen blocks keep
@@ -1982,6 +2243,7 @@ final class MarkdownTextView: NSTextView {
             codeView.prepareForRemoval()
             codeView.removeFromSuperview()
         }
+
 
         guard !toPosition.isEmpty else { return }
         // `boundingRect` below lays out exactly the attachment's range on demand.

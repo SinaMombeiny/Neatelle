@@ -103,9 +103,7 @@ struct NotesPanel: View {
                 .padding(.bottom, 14)
         }
         .background {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .overlay(colorScheme == .dark ? Color.black.opacity(0.48) : Color.black.opacity(0.03))
+            (colorScheme == .dark ? Color(white: 0.04) : Color(white: 0.96))
                 .ignoresSafeArea()
         }
         .background {
@@ -296,18 +294,16 @@ struct NotesPanel: View {
         .padding(.vertical, 6)
 
         if #available(macOS 26.0, *) {
-            GlassEffectContainer(spacing: 8) {
-                Button {
-                    withAnimation(.spring(response: 0.18, dampingFraction: 0.88)) {
-                        showingRecentlyDeleted = false
-                        onSelectDeleted(nil)
-                    }
-                } label: {
-                    label
+            Button {
+                withAnimation(.spring(response: 0.18, dampingFraction: 0.88)) {
+                    showingRecentlyDeleted = false
+                    onSelectDeleted(nil)
                 }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .capsule)
+            } label: {
+                label
             }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .capsule)
             .onHover { isHoveringBackToNotes = $0 }
         } else {
             Button {
@@ -400,49 +396,45 @@ struct NotesPanel: View {
     }
 
     private func noteRow(_ note: NoteSummary, isActive: Bool) -> some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: "doc.text")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(Color.primary.opacity(isActive ? 0.78 : 0.55))
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "doc.text")
+                .font(.system(size: 15, weight: .regular))
+                .foregroundStyle(Color.primary.opacity(isActive ? 0.78 : 0.55))
 
-                    if renamingNoteId == note.id {
-                        TextField("Note Title", text: $renameText)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 15, weight: .medium))
-                            .focused($renameFocused)
-                            .onSubmit { commitRename(note.id) }
-                            .onExitCommand { renamingNoteId = nil }
-                            .onChange(of: renameFocused) { _, focused in
-                                if !focused && renamingNoteId == note.id {
-                                    commitRename(note.id)
-                                }
-                            }
-                    } else {
-                        Text(note.title)
-                            .font(.system(size: 15, weight: isActive ? .medium : .regular))
-                            .foregroundStyle(Color.primary.opacity(isActive ? 0.96 : 0.68))
-                            .lineLimit(1)
+            if renamingNoteId == note.id {
+                TextField("Note Title", text: $renameText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 15, weight: .medium))
+                    .focused($renameFocused)
+                    .onSubmit { commitRename(note.id) }
+                    .onExitCommand { renamingNoteId = nil }
+                    .onChange(of: renameFocused) { _, focused in
+                        if !focused && renamingNoteId == note.id {
+                            commitRename(note.id)
+                        }
                     }
-
-                    if note.pinned && renamingNoteId != note.id {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Color.primary.opacity(0.55))
-                    }
-                    Spacer(minLength: 2)
-                    if note.modifiedAt > 0 && renamingNoteId != note.id {
-                        Text(Self.shortTimeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(note.modifiedAt))))
-                            .font(.system(size: 11))
-                            .foregroundStyle(Color.primary.opacity(isActive ? 0.58 : 0.45))
-                            .lineLimit(1)
-                    }
-                }
+            } else {
+                Text(note.title)
+                    .font(.system(size: 15, weight: isActive ? .medium : .regular))
+                    .foregroundStyle(Color.primary.opacity(isActive ? 0.96 : 0.68))
+                    .lineLimit(1)
             }
-            .padding(.vertical, 11)
-            .padding(.horizontal, 14)
+
+            if note.pinned && renamingNoteId != note.id {
+                Image(systemName: "pin.fill")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color.primary.opacity(0.55))
+            }
+            Spacer(minLength: 2)
+            if note.modifiedAt > 0 && renamingNoteId != note.id {
+                Text(Self.shortTimeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(note.modifiedAt))))
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.primary.opacity(isActive ? 0.58 : 0.45))
+                    .lineLimit(1)
+            }
         }
+        .padding(.vertical, 11)
+        .padding(.horizontal, 14)
         .contentShape(Rectangle())
     }
 
@@ -483,14 +475,15 @@ struct NotesPanel: View {
                     } label: {
                         noteRow(note, isActive: isActive)
                             .background {
-                                ZStack {
+                                Group {
                                     if isHovered {
                                         RoundedRectangle(cornerRadius: 13, style: .continuous)
                                             .fill(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.045))
+                                    } else {
+                                        Color.clear
                                     }
-                                    Color.clear
-                                        .matchedGeometryEffect(id: note.id, in: activeNoteGlassNamespace, isSource: true)
                                 }
+                                .matchedGeometryEffect(id: note.id, in: activeNoteGlassNamespace, isSource: true)
                             }
                     }
                     .id(note.id)
@@ -725,8 +718,8 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
                         self.isRenaming
                     )
                     guard action != .none else { return event }
-                    DispatchQueue.main.async {
-                        self.onAction(action)
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onAction(action)
                     }
                     return nil
                 }
@@ -830,8 +823,8 @@ private struct RenameClickAwayMonitor: NSViewRepresentable {
                         return event
                     }
                 }
-                DispatchQueue.main.async {
-                    self.onDismiss()
+                DispatchQueue.main.async { [weak self] in
+                    self?.onDismiss()
                 }
                 return event
             }

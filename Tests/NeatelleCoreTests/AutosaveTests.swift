@@ -33,6 +33,8 @@ final class AutosaveTests: XCTestCase {
         XCTAssertTrue(NeatelleCore.selectNote(std.string(secondID)))
         XCTAssertEqual(String(describing: NeatelleCore.bodyString()), "Second note body")
 
+        NeatelleCore.startLibraryLoad()
+        NeatelleCore.waitForLibraryLoad()
         let notes = NeatelleCore.notesList()
         let summaries = Dictionary(uniqueKeysWithValues: notes.map { (String(describing: $0.id), String(describing: $0.preview)) })
         XCTAssertEqual(summaries[firstID], "First note body")

@@ -65,7 +65,12 @@ struct NeatelleLogsView: View {
         .background(colorScheme == .dark ? Color(white: 0.07) : Color(white: 0.97))
         .frame(minWidth: 860, minHeight: 500)
         .onAppear { logger.startMetricsPolling() }
-        .onDisappear { logger.stopMetricsPolling() }
+        .onDisappear {
+            logger.stopMetricsPolling()
+            CodeBlockContainerView.clearSyntaxPaletteCache()
+            URLCache.shared.removeAllCachedResponses()
+            NeatelleCore.releaseIdleMemory()
+        }
     }
 
     private var headerBar: some View {

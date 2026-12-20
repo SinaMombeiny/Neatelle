@@ -6,6 +6,14 @@ import Foundation
 import NeatelleCore
 import Observation
 
+/// Stateless NSObject target for closure-based undo registrations so
+/// NSUndoManager never targets itself (avoiding retain cycles / leak reports).
+@MainActor
+final class UndoTargetToken: NSObject {
+    static let shared = UndoTargetToken()
+    private override init() { super.init() }
+}
+
 @MainActor
 @Observable
 final class AppUndoController {
@@ -155,19 +163,30 @@ struct NeatelleApp: App {
                 applyAppAppearance(newValue)
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+                commandRelay.flushPendingSync()
                 NeatelleCore.save()
+                CodeBlockContainerView.clearSyntaxPaletteCache()
+                URLCache.shared.removeAllCachedResponses()
+                NeatelleCore.releaseIdleMemory()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+                commandRelay.flushPendingSync()
                 NeatelleCore.save()
+                CodeBlockContainerView.clearSyntaxPaletteCache()
+                URLCache.shared.removeAllCachedResponses()
+                NeatelleCore.releaseIdleMemory()
             }
             .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willPowerOffNotification)) { _ in
+                commandRelay.flushPendingSync()
                 NeatelleCore.save()
                 NeatelleLogger.flushSync()
             }
             .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidResignActiveNotification)) { _ in
+                commandRelay.flushPendingSync()
                 NeatelleCore.save()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                commandRelay.flushPendingSync()
                 NeatelleCore.shutdown()
                 NeatelleLogger.flushSync()
             }
@@ -299,7 +318,7 @@ struct NeatelleApp: App {
     private func setFontSizeWithUndo(from previous: Double, to updated: Double, actionName: String) {
         let manager = undoController.undoManager
         manager.setActionName(actionName)
-        manager.registerUndo(withTarget: manager) { _ in
+        manager.registerUndo(withTarget: UndoTargetToken.shared) { _ in
             MainActor.assumeIsolated {
                 setFontSizeWithUndo(from: updated, to: previous, actionName: actionName)
             }
@@ -593,15 +612,17 @@ private struct EdgeHoverView: NSViewRepresentable {
 }
 
 struct ContentView: View {
-    @State private var documentText = ""
+    @State private var documentRevision = 0
     @State private var notes: [NoteSummary] = []
     @State private var deletedNotes: [DeletedNoteSummary] = []
-    @State private var activeNote = ""
+    @State private var activeNote = String(NeatelleCore.activeNoteIdString())
     @State private var showingRecentlyDeleted = false
     @State private var selectedDeletedNoteId: String?
     @State private var deletedNotePreviewText = ""
     @State private var deletedNoteToPermanentlyDelete: DeletedNoteSummary?
     @State private var pendingLibraryRefresh: Task<Void, Never>?
+    @State private var startupLibraryTask: Task<Void, Never>?
+    @State private var hasLoadedLibrary = false
     @State private var linkRequest: LinkRequest?
     @State private var isFullScreen = false
     @State private var hoverRevealOpened = false
@@ -661,8 +682,8 @@ struct ContentView: View {
 
                 ZStack {
                     EditorTextView(
-                        text: $documentText,
                         noteId: activeNote,
+                        documentRevision: documentRevision,
                         preferences: preferences,
                         noteFontSize: noteFontSize,
                         isDark: colorScheme == .dark,
@@ -673,6 +694,7 @@ struct ContentView: View {
                         linkRequest: $linkRequest,
                         undoManager: undoController.undoManager,
                         commandRelay: commandRelay,
+                        onDocumentChanged: scheduleNotesRefresh,
                         onSelectNote: selectNote,
                         toggleNotes: { showsNotes.toggle() },
                         setNotesVisible: setNotesVisible
@@ -724,11 +746,15 @@ struct ContentView: View {
             }
         }
         .background(TahoeWindowChrome(isFullScreen: isFullScreen))
-        .background(colorScheme == .dark ? Color.black : Color.white)
         .frame(minWidth: 700, minHeight: 480)
         .onAppear {
             isFullScreen = NSApp.keyWindow?.styleMask.contains(.fullScreen) == true
-            loadCurrentNote()
+            loadCurrentNote(refreshLibrary: false)
+            if !hasLoadedLibrary {
+                // Let the editor render its first frame, then scan the sidebar
+                // and Recently Deleted library on the core worker thread.
+                scheduleLibraryLoad(delayMilliseconds: 120)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
             isFullScreen = true
@@ -739,15 +765,30 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
             isFullScreen = false
         }
-        .onChange(of: documentText) { _, newValue in
-            NeatelleCore.setBody(std.string(newValue))
-            scheduleNotesRefresh()
+        .onChange(of: showingRecentlyDeleted) { _, isShowing in
+            if isShowing {
+                if hasLoadedLibrary {
+                    refreshDeletedNotes()
+                } else {
+                    scheduleLibraryLoad()
+                }
+            } else {
+                selectedDeletedNoteId = nil
+                deletedNotePreviewText = ""
+                NeatelleCore.releaseIdleMemory()
+            }
         }
         .onChange(of: preferences) { _, newValue in
             newValue.persist()
         }
         .onChange(of: showsNotes) { _, isShowing in
-            if !isShowing { hoverRevealOpened = false }
+            if isShowing {
+                if !hasLoadedLibrary {
+                    scheduleLibraryLoad()
+                }
+            } else {
+                hoverRevealOpened = false
+            }
         }
         .onChange(of: preferences.edgeRevealNotes) { _, enabled in
             guard !enabled else { return }
@@ -781,9 +822,12 @@ struct ContentView: View {
             isWindowResizing = false
         }
         .onDisappear {
+            startupLibraryTask?.cancel()
+            startupLibraryTask = nil
             pendingLibraryRefresh?.cancel()
             hoverCloseTask?.cancel()
             hoverRevealTask?.cancel()
+            commandRelay.flushPendingSync()
             NeatelleCore.save()
         }
         .sheet(item: $linkRequest) { request in
@@ -827,11 +871,42 @@ struct ContentView: View {
         .transaction { $0.animation = nil }
     }
 
-    private func loadCurrentNote() {
-        documentText = String(NeatelleCore.bodyString())
-        activeNote = String(NeatelleCore.activeNoteIdString())
-        noteFontSize = NeatelleCore.noteFontSize()
-        refreshNotes()
+    private func loadCurrentNote(refreshLibrary: Bool = true) {
+        let nextId = String(NeatelleCore.activeNoteIdString())
+        let nextFontSize = NeatelleCore.noteFontSize()
+        let changedNote = activeNote != nextId
+        if changedNote {
+            activeNote = nextId
+        }
+        if noteFontSize != nextFontSize {
+            noteFontSize = nextFontSize
+        }
+        if changedNote || refreshLibrary {
+            documentRevision &+= 1
+        }
+        if refreshLibrary {
+            refreshNotes()
+        }
+    }
+
+    private func scheduleLibraryLoad(delayMilliseconds: Int = 0) {
+        guard !hasLoadedLibrary else { return }
+        startupLibraryTask?.cancel()
+        startupLibraryTask = Task { @MainActor in
+            if delayMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMilliseconds))
+                guard !Task.isCancelled else { return }
+            }
+            NeatelleCore.startLibraryLoad()
+            while !NeatelleCore.isLibraryLoaded() {
+                guard !Task.isCancelled else { return }
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+            guard !Task.isCancelled else { return }
+            refreshNotes()
+            hasLoadedLibrary = true
+            startupLibraryTask = nil
+        }
     }
 
     private func refreshActiveNotes() {
@@ -849,6 +924,20 @@ struct ContentView: View {
         refreshDeletedNotes()
     }
 
+    private func upsertNoteSummary(_ updated: NoteSummary) {
+        guard !updated.id.isEmpty else { return }
+        if let index = notes.firstIndex(where: { $0.id == updated.id }) {
+            notes[index] = updated
+        } else {
+            notes.append(updated)
+        }
+        notes.sort { left, right in
+            if left.pinned != right.pinned { return left.pinned }
+            if left.modifiedAt != right.modifiedAt { return left.modifiedAt > right.modifiedAt }
+            return left.title < right.title
+        }
+    }
+
     private func scheduleNotesRefresh() {
         pendingLibraryRefresh?.cancel()
         pendingLibraryRefresh = Task { @MainActor in
@@ -857,18 +946,7 @@ struct ContentView: View {
             // Typing only changes the active note's summary. Rebuilding the
             // whole list re-read and re-mapped every note on each pause, so
             // update just that row (and keep the core's sort order).
-            let updated = NoteSummary(cpp: NeatelleCore.activeNoteSummary())
-            guard !updated.id.isEmpty else { return }
-            if let index = notes.firstIndex(where: { $0.id == updated.id }) {
-                notes[index] = updated
-            } else {
-                notes.append(updated)
-            }
-            notes.sort { left, right in
-                if left.pinned != right.pinned { return left.pinned }
-                if left.modifiedAt != right.modifiedAt { return left.modifiedAt > right.modifiedAt }
-                return left.title < right.title
-            }
+            upsertNoteSummary(NoteSummary(cpp: NeatelleCore.activeNoteSummary()))
         }
     }
 
@@ -930,12 +1008,13 @@ struct ContentView: View {
     }
 
     private func createNote() {
+        commandRelay.flushPendingSync()
         let previousActive = activeNote
         let createdIdentifier = String(NeatelleCore.createNoteString())
         guard !createdIdentifier.isEmpty else { return }
         activeNote = createdIdentifier
-        documentText = ""
         noteFontSize = 0
+        documentRevision &+= 1
         refreshActiveNotes()
         NeatelleLogger.log(.info, category: "Notes", "Created note \(createdIdentifier)")
         registerCreateNoteUndo(createdId: createdIdentifier, previousActiveId: previousActive)
@@ -944,9 +1023,10 @@ struct ContentView: View {
     private func registerCreateNoteUndo(createdId: String, previousActiveId: String) {
         let manager = undoController.undoManager
         manager.setActionName("New Note")
-        manager.registerUndo(withTarget: manager) { _ in
+        manager.registerUndo(withTarget: UndoTargetToken.shared) { _ in
             MainActor.assumeIsolated {
-                let bodySnapshot = (createdId == activeNote ? documentText : readBody(for: createdId)) ?? ""
+                commandRelay.flushPendingSync()
+                let bodySnapshot = readBody(for: createdId) ?? ""
                 let wasPinned = notes.first(where: { $0.id == createdId })?.pinned ?? false
                 guard NeatelleCore.deleteNote(std.string(createdId)) else { return }
                 if !previousActiveId.isEmpty {
@@ -961,8 +1041,9 @@ struct ContentView: View {
     private func registerRestoreNoteUndo(body: String, pinned: Bool, previousActiveId: String) {
         let manager = undoController.undoManager
         manager.setActionName("Delete Note")
-        manager.registerUndo(withTarget: manager) { _ in
+        manager.registerUndo(withTarget: UndoTargetToken.shared) { _ in
             MainActor.assumeIsolated {
+                commandRelay.flushPendingSync()
                 let restoredId = String(NeatelleCore.createNoteString())
                 guard !restoredId.isEmpty else { return }
                 NeatelleCore.setBody(std.string(body))
@@ -970,7 +1051,7 @@ struct ContentView: View {
                     _ = NeatelleCore.setNotePinned(std.string(restoredId), true)
                 }
                 activeNote = restoredId
-                documentText = body
+                documentRevision &+= 1
                 refreshNotes()
                 registerCreateNoteUndo(createdId: restoredId, previousActiveId: previousActiveId)
             }
@@ -978,7 +1059,13 @@ struct ContentView: View {
     }
 
     private func readBody(for identifier: String) -> String? {
-        guard identifier != activeNote else { return documentText }
+        if identifier == activeNote {
+            if let live = commandRelay.currentDocumentText() {
+                return live
+            }
+            let body = String(NeatelleCore.bodyString())
+            return body.isEmpty ? nil : body
+        }
         let body = String(NeatelleCore.noteBodyString(std.string(identifier)))
         return body.isEmpty ? nil : body
     }
@@ -986,12 +1073,21 @@ struct ContentView: View {
     private func selectNote(_ identifier: String) {
         selectedDeletedNoteId = nil
         deletedNotePreviewText = ""
-        guard NeatelleCore.selectNote(std.string(identifier)) else { return }
+        commandRelay.flushPendingSync()
+        // Flushing may have changed the outgoing note's summary. Pack just that
+        // row instead of re-reading and re-mapping the whole library on every
+        // note click; selection only changes which note is active.
+        let previousSummary = NoteSummary(cpp: NeatelleCore.activeNoteSummary())
+        guard NeatelleCore.selectNote(std.string(identifier)) else {
+            upsertNoteSummary(previousSummary)
+            return
+        }
         activeNote = identifier
-        documentText = String(NeatelleCore.bodyString())
         noteFontSize = NeatelleCore.noteFontSize()
-        refreshActiveNotes()
-        NeatelleLogger.log(.info, category: "Notes", "Selected note \(identifier) (\(documentText.utf8.count) B)")
+        documentRevision &+= 1
+        upsertNoteSummary(previousSummary)
+        let bytes = NeatelleCore.activeNoteByteCount()
+        NeatelleLogger.log(.debug, category: "Notes", "Selected note \(identifier) (\(bytes) B)")
     }
 
     private func toggleNotePin(_ identifier: String, pinned: Bool) {
@@ -999,7 +1095,7 @@ struct ContentView: View {
         refreshActiveNotes()
         let manager = undoController.undoManager
         manager.setActionName(pinned ? "Pin Note" : "Unpin Note")
-        manager.registerUndo(withTarget: manager) { _ in
+        manager.registerUndo(withTarget: UndoTargetToken.shared) { _ in
             MainActor.assumeIsolated {
                 toggleNotePin(identifier, pinned: !pinned)
             }
@@ -1007,21 +1103,23 @@ struct ContentView: View {
     }
 
     private func renameNote(_ identifier: String, _ newTitle: String) {
+        commandRelay.flushPendingSync()
         guard NeatelleCore.renameNote(std.string(identifier), std.string(newTitle)) else { return }
         if identifier == activeNote {
-            documentText = String(NeatelleCore.bodyString())
+            documentRevision &+= 1
         }
         refreshActiveNotes()
     }
 
     private func deleteNote(_ identifier: String) {
+        commandRelay.flushPendingSync()
         let wasPinned = notes.first(where: { $0.id == identifier })?.pinned ?? false
         guard NeatelleCore.deleteNote(std.string(identifier)) else { return }
         NeatelleLogger.log(.info, category: "Notes", "Moved note \(identifier) to Trash")
         loadCurrentNote()
         let manager = undoController.undoManager
         manager.setActionName("Delete Note")
-        manager.registerUndo(withTarget: manager) { _ in
+        manager.registerUndo(withTarget: UndoTargetToken.shared) { _ in
             MainActor.assumeIsolated {
                 guard NeatelleCore.restoreNote(std.string(identifier)) else { return }
                 if wasPinned { _ = NeatelleCore.setNotePinned(std.string(identifier), true) }
@@ -1066,16 +1164,22 @@ struct ContentView: View {
     private func deletedNotePreviewView(for identifier: String) -> some View {
         let effectiveFontSize = noteFontSize > 0 ? noteFontSize : preferences.fontSize
         let summary = deletedNotes.first(where: { $0.id == identifier })
-        ScrollView {
-            Text(deletedNotePreviewText.isEmpty ? "Empty Note" : deletedNotePreviewText)
-                .font(.system(size: effectiveFontSize))
-                .foregroundStyle(Color.primary.opacity(deletedNotePreviewText.isEmpty ? 0.35 : 0.88))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
-                .padding(.horizontal, 48)
-                .padding(.top, isFullScreen ? 52 : 56)
-                .padding(.bottom, 88)
-        }
+        let previewText = deletedNotePreviewText.isEmpty
+            ? "Empty Note"
+            : String(NeatelleCore.parseMarkdownDoc(std.string(deletedNotePreviewText)).text)
+        DeletedNotePreviewTextView(
+            text: previewText,
+            isEmpty: deletedNotePreviewText.isEmpty,
+            fontFamily: preferences.fontFamily,
+            fontSize: CGFloat(effectiveFontSize),
+            editorMaxWidth: CGFloat(preferences.editorMaxWidth),
+            lineSpacing: CGFloat(preferences.lineSpacing),
+            paragraphSpacing: CGFloat(preferences.paragraphSpacing),
+            textAlignment: preferences.textAlignment,
+            isDark: colorScheme == .dark,
+            topInset: isFullScreen ? 76 : 104,
+            bottomInset: 88
+        )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .top) {
             editorEdgeFade(edge: .top, height: isFullScreen ? 44 : 58)
@@ -1259,6 +1363,141 @@ private struct RecentlyDeletedGlassButton: View {
                     isHovering = hovering
                 }
             }
+        }
+    }
+}
+
+private final class DeletedNotePreviewScrollView: NSScrollView {
+    var editorMaxWidth: CGFloat = 820 {
+        didSet { if abs(oldValue - editorMaxWidth) > 0.5 { needsLayout = true } }
+    }
+    var verticalInset: CGFloat = 104 {
+        didSet { if abs(oldValue - verticalInset) > 0.5 { needsLayout = true } }
+    }
+    private var lastWidth: CGFloat = -1
+    private var lastMaxWidth: CGFloat = -1
+    private var lastVerticalInset: CGFloat = -1
+
+    override func layout() {
+        if let textView = documentView as? NSTextView, bounds.width > 0,
+           abs(bounds.width - lastWidth) > 0.5
+            || abs(editorMaxWidth - lastMaxWidth) > 0.5
+            || abs(verticalInset - lastVerticalInset) > 0.5 {
+            lastWidth = bounds.width
+            lastMaxWidth = editorMaxWidth
+            lastVerticalInset = verticalInset
+            let targetWidth = min(max(0, bounds.width - 96), editorMaxWidth)
+            let horizontalInset = floor(max(48, (bounds.width - targetWidth) / 2))
+            textView.textContainerInset = NSSize(width: horizontalInset, height: floor(verticalInset))
+        }
+        super.layout()
+    }
+}
+
+private struct DeletedNotePreviewTextView: NSViewRepresentable {
+    let text: String
+    let isEmpty: Bool
+    let fontFamily: String
+    let fontSize: CGFloat
+    let editorMaxWidth: CGFloat
+    let lineSpacing: CGFloat
+    let paragraphSpacing: CGFloat
+    let textAlignment: String
+    let isDark: Bool
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+
+    func makeNSView(context: Context) -> DeletedNotePreviewScrollView {
+        let scrollView = DeletedNotePreviewScrollView()
+        scrollView.editorMaxWidth = editorMaxWidth
+        scrollView.verticalInset = topInset
+        scrollView.hasVerticalScroller = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.verticalScroller = EditorScroller()
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = true
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.backgroundColor = isDark ? .black : .white
+
+        let textView = NSTextView(frame: .zero)
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.allowsUndo = false
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsDocumentBackgroundColorChange = false
+        textView.usesFontPanel = false
+        textView.isAutomaticTextCompletionEnabled = false
+        textView.isContinuousSpellCheckingEnabled = false
+        textView.isGrammarCheckingEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.isAutomaticDataDetectionEnabled = false
+        textView.isAutomaticLinkDetectionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.displaysLinkToolTips = false
+        textView.drawsBackground = true
+        textView.backgroundColor = isDark ? .black : .white
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.layoutManager?.allowsNonContiguousLayout = true
+        textView.layoutManager?.backgroundLayoutEnabled = false
+        scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: bottomInset, right: 0)
+        scrollView.documentView = textView
+
+        applyContent(to: textView, in: scrollView)
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: DeletedNotePreviewScrollView, context: Context) {
+        guard let textView = scrollView.documentView as? NSTextView else { return }
+        applyContent(to: textView, in: scrollView)
+    }
+
+    static func dismantleNSView(_ scrollView: DeletedNotePreviewScrollView, coordinator: ()) {
+        if let textView = scrollView.documentView as? NSTextView {
+            textView.textStorage?.setAttributedString(NSAttributedString())
+        }
+    }
+
+    private func applyContent(to textView: NSTextView, in scrollView: DeletedNotePreviewScrollView) {
+        let bg: NSColor = isDark ? .black : .white
+        let fg: NSColor = isDark
+            ? NSColor.white.withAlphaComponent(isEmpty ? 0.35 : 0.88)
+            : NSColor.black.withAlphaComponent(isEmpty ? 0.35 : 0.88)
+        let font = NSFont(name: fontFamily, size: fontSize)
+            ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = lineSpacing
+        paragraph.paragraphSpacing = paragraphSpacing
+        switch textAlignment {
+        case "center": paragraph.alignment = .center
+        case "right": paragraph.alignment = .right
+        case "justified": paragraph.alignment = .justified
+        default: paragraph.alignment = .left
+        }
+        scrollView.editorMaxWidth = editorMaxWidth
+        scrollView.verticalInset = topInset
+        scrollView.backgroundColor = bg
+        textView.backgroundColor = bg
+        textView.font = font
+        textView.textColor = fg
+        textView.defaultParagraphStyle = paragraph
+        scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: bottomInset, right: 0)
+        if textView.string != text {
+            textView.string = text
+            textView.scrollToBeginningOfDocument(nil)
+        }
+        if let storage = textView.textStorage, storage.length > 0 {
+            storage.addAttributes([
+                .font: font,
+                .foregroundColor: fg,
+                .paragraphStyle: paragraph
+            ], range: NSRange(location: 0, length: storage.length))
         }
     }
 }
