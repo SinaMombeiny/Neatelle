@@ -120,10 +120,17 @@ struct NotesPanel: View {
         .background {
             NotesPanelKeyMonitor(
                 isRenaming: renamingNoteId != nil,
+                showingRecentlyDeleted: showingRecentlyDeleted,
                 onAction: { action in
                     handleKeyAction(action)
                 },
-                onSetNotesVisible: onSetNotesVisible
+                onSetNotesVisible: onSetNotesVisible,
+                onBackToDrafts: {
+                    withAnimation(.spring(response: 0.18, dampingFraction: 0.88)) {
+                        showingRecentlyDeleted = false
+                        onSelectDeleted(nil)
+                    }
+                }
             )
         }
         .confirmationDialog("Delete Forever?", isPresented: Binding(
@@ -633,11 +640,19 @@ struct NotesPanel: View {
 
 private struct NotesPanelKeyMonitor: NSViewRepresentable {
     let isRenaming: Bool
+    let showingRecentlyDeleted: Bool
     let onAction: (NeatelleCore.NotesPanelKeyAction) -> Void
     let onSetNotesVisible: (Bool) -> Void
+    let onBackToDrafts: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(isRenaming: isRenaming, onAction: onAction, onSetNotesVisible: onSetNotesVisible)
+        Coordinator(
+            isRenaming: isRenaming,
+            showingRecentlyDeleted: showingRecentlyDeleted,
+            onAction: onAction,
+            onSetNotesVisible: onSetNotesVisible,
+            onBackToDrafts: onBackToDrafts
+        )
     }
 
     func makeNSView(context: Context) -> NSView {
@@ -650,8 +665,10 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.hostView = nsView
         context.coordinator.isRenaming = isRenaming
+        context.coordinator.showingRecentlyDeleted = showingRecentlyDeleted
         context.coordinator.onAction = onAction
         context.coordinator.onSetNotesVisible = onSetNotesVisible
+        context.coordinator.onBackToDrafts = onBackToDrafts
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
@@ -662,8 +679,10 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
     final class Coordinator {
         weak var hostView: NSView?
         var isRenaming: Bool
+        var showingRecentlyDeleted: Bool
         var onAction: (NeatelleCore.NotesPanelKeyAction) -> Void
         var onSetNotesVisible: (Bool) -> Void
+        var onBackToDrafts: () -> Void
         private var keyMonitor: Any?
         private var mouseMonitor: Any?
         private var scrollMonitor: Any?
@@ -672,12 +691,16 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
 
         init(
             isRenaming: Bool,
+            showingRecentlyDeleted: Bool,
             onAction: @escaping (NeatelleCore.NotesPanelKeyAction) -> Void,
-            onSetNotesVisible: @escaping (Bool) -> Void
+            onSetNotesVisible: @escaping (Bool) -> Void,
+            onBackToDrafts: @escaping () -> Void
         ) {
             self.isRenaming = isRenaming
+            self.showingRecentlyDeleted = showingRecentlyDeleted
             self.onAction = onAction
             self.onSetNotesVisible = onSetNotesVisible
+            self.onBackToDrafts = onBackToDrafts
         }
 
         func startMonitoring() {
@@ -758,8 +781,16 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
                     self.swipeState = decision.state
                     if decision.shouldTogglePanel {
                         let shouldOpen = decision.openPanel
+                        let inRecentlyDeleted = self.showingRecentlyDeleted
                         DispatchQueue.main.async { [weak self] in
-                            self?.onSetNotesVisible(shouldOpen)
+                            guard let self else { return }
+                            if inRecentlyDeleted {
+                                if shouldOpen {
+                                    self.onBackToDrafts()
+                                }
+                            } else {
+                                self.onSetNotesVisible(shouldOpen)
+                            }
                         }
                     }
                     return decision.consumeEvent ? nil : event
