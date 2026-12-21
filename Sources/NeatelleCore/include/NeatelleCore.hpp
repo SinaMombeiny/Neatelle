@@ -506,6 +506,12 @@ std::string adjacentNoteId(const StringVector &orderedIds,
                            const std::string &currentId,
                            std::int32_t delta);
 
+/// Returns the nearest surviving note ID after deleting `deletedIds` from
+/// `orderedIds`: prefers the first surviving note below the first deleted
+/// item, falling back to the nearest surviving note above it.
+std::string nextNoteIdAfterDeletion(const StringVector &orderedIds,
+                                    const StringVector &deletedIds);
+
 /// Applies a left-click selection gesture following macOS Finder/Notes rules.
 NoteSelectionUpdate applyNoteSelectionClick(const NoteSelectionState &previous,
                                             const StringVector &orderedIds,

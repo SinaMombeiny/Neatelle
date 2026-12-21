@@ -1459,6 +1459,28 @@ bool deleteNote(const std::string &identifier) {
         if (wasPinned) { pinnedNoteIdentifiers.insert(identifier); savePinnedNotesLocked(); }
         return false;
     }
+    std::string preferredNextId;
+    if (isCurrent && summaryCache.size() > 1) {
+        std::vector<NoteSummaryItem> sorted;
+        sorted.reserve(summaryCache.size());
+        for (const auto &[id, item] : summaryCache) {
+            NoteSummaryItem copy = item;
+            copy.pinned = pinnedNoteIdentifiers.contains(id);
+            sorted.push_back(std::move(copy));
+        }
+        std::ranges::sort(sorted, [](const NoteSummaryItem &left, const NoteSummaryItem &right) {
+            if (left.pinned != right.pinned) return left.pinned;
+            if (left.modifiedAt != right.modifiedAt) return left.modifiedAt > right.modifiedAt;
+            return left.title < right.title;
+        });
+        StringVector orderedIds;
+        orderedIds.reserve(sorted.size());
+        for (const auto &item : sorted) {
+            orderedIds.push_back(item.id);
+        }
+        preferredNextId = nextNoteIdAfterDeletion(orderedIds, {identifier});
+    }
+
     summaryCache.erase(identifier);
     removeCachedNoteSizeLocked(identifier);
     DeletedNoteSummaryItem trashSummary;
@@ -1495,15 +1517,25 @@ bool deleteNote(const std::string &identifier) {
         std::string nextIdentifier;
         long long nextModified = -1;
         std::string nextContents;
-        for (const auto &candidate : candidateIds) {
-            if (candidate == identifier || !isValidIdentifier(candidate)) continue;
-            std::string candidateContents = readLatestNoteContentsLocked(candidate);
-            if (candidateContents.empty()) continue;
-            const long long candidateModified = modifiedAt(candidateContents);
-            if (candidateModified > nextModified) {
-                nextModified = candidateModified;
-                nextIdentifier = candidate;
+        if (!preferredNextId.empty() && preferredNextId != identifier &&
+            candidateIds.contains(preferredNextId)) {
+            std::string candidateContents = readLatestNoteContentsLocked(preferredNextId);
+            if (!candidateContents.empty()) {
+                nextIdentifier = preferredNextId;
                 nextContents = std::move(candidateContents);
+            }
+        }
+        if (nextIdentifier.empty()) {
+            for (const auto &candidate : candidateIds) {
+                if (candidate == identifier || !isValidIdentifier(candidate)) continue;
+                std::string candidateContents = readLatestNoteContentsLocked(candidate);
+                if (candidateContents.empty()) continue;
+                const long long candidateModified = modifiedAt(candidateContents);
+                if (candidateModified > nextModified) {
+                    nextModified = candidateModified;
+                    nextIdentifier = candidate;
+                    nextContents = std::move(candidateContents);
+                }
             }
         }
         if (!nextIdentifier.empty()) {
@@ -1625,22 +1657,42 @@ std::int32_t setNotesPinned(const std::vector<std::string> &identifiers, bool pi
 std::int32_t deleteNotes(const std::vector<std::string> &identifiers) {
     const std::string active = activeNoteIdString();
     std::unordered_set<std::string> seen;
+    std::vector<std::string> uniqueIds;
     std::vector<std::string> deferred;
-    std::int32_t count = 0;
     for (const auto &identifier : identifiers) {
         if (identifier.empty() || !seen.insert(identifier).second) continue;
+        uniqueIds.push_back(identifier);
         if (identifier == active) {
             deferred.push_back(identifier);
-            continue;
         }
+    }
+    if (uniqueIds.empty()) return 0;
+
+    std::string preferredNextId;
+    const auto summaries = notesList();
+    StringVector orderedIds;
+    orderedIds.reserve(summaries.size());
+    for (const auto &item : summaries) {
+        orderedIds.push_back(item.id);
+    }
+    preferredNextId = nextNoteIdAfterDeletion(orderedIds, uniqueIds);
+
+    std::int32_t count = 0;
+    for (const auto &identifier : uniqueIds) {
+        if (identifier == active) continue;
         if (deleteNote(identifier)) {
             ++count;
         }
     }
+    bool deletedActive = false;
     for (const auto &identifier : deferred) {
         if (deleteNote(identifier)) {
             ++count;
+            deletedActive = true;
         }
+    }
+    if (deletedActive && !preferredNextId.empty()) {
+        selectNote(preferredNextId);
     }
     return count;
 }
@@ -2111,6 +2163,38 @@ std::string adjacentNoteId(const StringVector &orderedIds,
         return {};
     }
     return orderedIds[static_cast<std::size_t>(nextIndex)];
+}
+
+std::string nextNoteIdAfterDeletion(const StringVector &orderedIds,
+                                    const StringVector &deletedIds) {
+    if (orderedIds.empty() || deletedIds.empty()) {
+        return {};
+    }
+    std::unordered_set<std::string> deletedSet(deletedIds.begin(), deletedIds.end());
+    std::ptrdiff_t firstDeletedIndex = -1;
+    for (std::size_t i = 0; i < orderedIds.size(); ++i) {
+        if (deletedSet.contains(orderedIds[i])) {
+            firstDeletedIndex = static_cast<std::ptrdiff_t>(i);
+            break;
+        }
+    }
+    if (firstDeletedIndex < 0) {
+        return {};
+    }
+    // Prefer the first surviving note directly below the first deleted item.
+    for (std::size_t i = static_cast<std::size_t>(firstDeletedIndex) + 1; i < orderedIds.size(); ++i) {
+        if (!deletedSet.contains(orderedIds[i])) {
+            return orderedIds[i];
+        }
+    }
+    // Otherwise fall back to the nearest surviving note directly above it.
+    for (std::ptrdiff_t i = firstDeletedIndex - 1; i >= 0; --i) {
+        const auto idx = static_cast<std::size_t>(i);
+        if (!deletedSet.contains(orderedIds[idx])) {
+            return orderedIds[idx];
+        }
+    }
+    return {};
 }
 
 namespace {

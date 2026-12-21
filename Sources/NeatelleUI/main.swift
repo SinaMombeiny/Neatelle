@@ -1179,14 +1179,18 @@ struct ContentView: View {
         let wasPinned = notes.first(where: { $0.id == identifier })?.pinned ?? false
         guard NeatelleCore.deleteNote(std.string(identifier)) else { return }
         NeatelleLogger.log(.info, category: "Drafts", "Moved draft \(identifier) to Trash")
-        loadCurrentNote()
+        withAnimation(.easeInOut(duration: 0.22)) {
+            loadCurrentNote()
+        }
         let manager = undoController.undoManager
         manager.setActionName("Delete Draft")
         manager.registerUndo(withTarget: UndoTargetToken.shared) { _ in
             MainActor.assumeIsolated {
                 guard NeatelleCore.restoreNote(std.string(identifier)) else { return }
                 if wasPinned { _ = NeatelleCore.setNotePinned(std.string(identifier), true) }
-                loadCurrentNote()
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    loadCurrentNote()
+                }
             }
         }
     }
@@ -1202,7 +1206,9 @@ struct ContentView: View {
         let deletedCount = NeatelleCore.deleteNotes(vec)
         guard deletedCount > 0 else { return }
         NeatelleLogger.log(.info, category: "Drafts", "Moved \(deletedCount) drafts to Trash")
-        loadCurrentNote()
+        withAnimation(.easeInOut(duration: 0.22)) {
+            loadCurrentNote()
+        }
         let manager = undoController.undoManager
         manager.setActionName("Delete Drafts")
         manager.registerUndo(withTarget: UndoTargetToken.shared) { _ in
@@ -1219,7 +1225,9 @@ struct ContentView: View {
                     }
                     _ = NeatelleCore.setNotesPinned(pinVec, true)
                 }
-                loadCurrentNote()
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    loadCurrentNote()
+                }
             }
         }
     }

@@ -619,6 +619,7 @@ struct NotesPanel: View {
                     }
                     .id(note.id)
                     .buttonStyle(.plain)
+                    .transition(.opacity)
                     .onAppear { materializedNoteIds.insert(note.id) }
                     .onDisappear { materializedNoteIds.remove(note.id) }
                     .onHover { hovering in
@@ -645,7 +646,7 @@ struct NotesPanel: View {
                             }
                             Divider()
                             Button(role: .destructive) {
-                                onDeleteMany(targets)
+                                performDeleteActiveTargets(targets)
                             } label: {
                                 Label("Delete \(targets.count) Drafts", systemImage: "trash")
                             }
@@ -666,7 +667,7 @@ struct NotesPanel: View {
                             }
                             Divider()
                             Button(role: .destructive) {
-                                onDelete(note.id)
+                                performDeleteActiveTargets([note.id])
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
@@ -971,15 +972,56 @@ struct NotesPanel: View {
             onSelect(nextId)
         case .deleteSelected:
             let ids = selectedActiveIds
-            if ids.count > 1 {
-                onDeleteMany(ids)
-            } else {
-                let targetId = ids.first ?? currentId
-                guard !targetId.isEmpty, notes.contains(where: { $0.id == targetId }) else { return }
-                onDelete(targetId)
-            }
+            let targets = ids.isEmpty ? [currentId] : ids
+            performDeleteActiveTargets(targets)
         default:
             break
+        }
+    }
+
+    private func performDeleteActiveTargets(_ rawTargets: [String]) {
+        pendingSelectTask?.cancel()
+        pendingSelectTask = nil
+
+        let existingIds = Set(notes.map(\.id))
+        var seen = Set<String>()
+        var targets: [String] = []
+        for id in rawTargets where !id.isEmpty && existingIds.contains(id) && seen.insert(id).inserted {
+            targets.append(id)
+        }
+        guard !targets.isEmpty else { return }
+
+        let ordered = activeOrderedIds
+        var deletedVec = NeatelleCore.StringVector()
+        for id in targets {
+            deletedVec.push_back(std.string(id))
+        }
+        let nextId = String(NeatelleCore.nextNoteIdAfterDeletion(ordered, deletedVec))
+
+        // Delete the exact captured IDs first, independent of animation timing.
+        if targets.count > 1 {
+            onDeleteMany(targets)
+        } else {
+            onDelete(targets[0])
+        }
+
+        // Update displayed selection synchronously so rapid repeated deletes always
+        // target the exact note currently selected.
+        withAnimation(.easeInOut(duration: 0.22)) {
+            if !nextId.isEmpty {
+                let update = NeatelleCore.applyNoteSelectionClick(
+                    notesSelection,
+                    ordered,
+                    std.string(nextId),
+                    false,
+                    false
+                )
+                notesSelection = update.state
+                displayedActiveNote = nextId
+            } else {
+                notesSelection = NeatelleCore.NoteSelectionState()
+                displayedActiveNote = ""
+            }
         }
     }
 
