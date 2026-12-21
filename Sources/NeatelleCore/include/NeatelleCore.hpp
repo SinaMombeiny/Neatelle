@@ -212,10 +212,14 @@ std::string activeNoteIdString();
 std::string createNoteString();
 bool selectNote(const std::string &identifier);
 bool setNotePinned(const std::string &identifier, bool pinned);
+std::int32_t setNotesPinned(const std::vector<std::string> &identifiers, bool pinned);
 bool renameNote(const std::string &identifier, const std::string &newTitle);
 bool deleteNote(const std::string &identifier);
+std::int32_t deleteNotes(const std::vector<std::string> &identifiers);
 bool restoreNote(const std::string &identifier);
+std::int32_t restoreNotes(const std::vector<std::string> &identifiers);
 bool permanentlyDeleteNote(const std::string &identifier);
+std::int32_t permanentlyDeleteNotes(const std::vector<std::string> &identifiers);
 /// Days left before a trashed note expires (30-day retention), 1...30.
 std::int32_t trashDaysRemaining(std::int64_t deletedAt, std::int64_t now);
 void setTitle(const std::string &value);
@@ -470,6 +474,25 @@ enum class NotesPanelKeyAction : std::int32_t {
     selectPrevious,
     selectNext,
     deleteSelected,
+    selectAll,
+};
+
+struct NoteSelectionState {
+    StringVector selectedIds;
+    std::string primaryId;
+    std::string anchorId;
+};
+
+struct NoteSelectionUpdate {
+    NoteSelectionState state;
+    bool selectionChanged{};
+    bool primaryChanged{};
+};
+
+struct NoteRowSelectionCorners {
+    bool isSelected{};
+    bool connectTop{};
+    bool connectBottom{};
 };
 
 /// Maps macOS virtual key codes for the left notes panel.
@@ -482,6 +505,38 @@ NotesPanelKeyAction notesPanelKeyAction(std::uint16_t keyCode, bool command,
 std::string adjacentNoteId(const StringVector &orderedIds,
                            const std::string &currentId,
                            std::int32_t delta);
+
+/// Applies a left-click selection gesture following macOS Finder/Notes rules.
+NoteSelectionUpdate applyNoteSelectionClick(const NoteSelectionState &previous,
+                                            const StringVector &orderedIds,
+                                            const std::string &clickedId,
+                                            bool shift,
+                                            bool command);
+
+/// Selects all notes in `orderedIds`.
+NoteSelectionUpdate applyNoteSelectAll(const NoteSelectionState &previous,
+                                       const StringVector &orderedIds);
+
+/// Preserves multi-selection when right-clicking a selected note; otherwise
+/// switches to a single selection on `clickedId`.
+NoteSelectionUpdate applyNoteRightClick(const NoteSelectionState &previous,
+                                        const StringVector &orderedIds,
+                                        const std::string &clickedId);
+
+/// Filters and orders selection state against the current `orderedIds`.
+NoteSelectionUpdate reconcileNoteSelection(const NoteSelectionState &previous,
+                                           const StringVector &orderedIds,
+                                           const std::string &fallbackPrimaryId = {});
+
+/// Computes whether `noteId` is selected and connects seamlessly to its
+/// immediate previous/next neighbor in `orderedIds`.
+NoteRowSelectionCorners noteRowSelectionCorners(const StringVector &orderedIds,
+                                                const StringVector &selectedIds,
+                                                const std::string &noteId);
+
+/// True when `selectedIds` is non-empty and every selected ID is pinned.
+bool allSelectedNotesPinned(const StringVector &selectedIds,
+                            const StringVector &pinnedIds);
 
 DiagnosticsSnapshot diagnostics();
 

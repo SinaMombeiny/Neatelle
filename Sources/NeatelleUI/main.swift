@@ -648,6 +648,7 @@ struct ContentView: View {
     @State private var activeNote = String(NeatelleCore.activeNoteIdString())
     @State private var showingRecentlyDeleted = false
     @State private var selectedDeletedNoteId: String?
+    @State private var selectedDeletedNoteCount = 0
     @State private var deletedNotePreviewText = ""
     @State private var deletedNoteToPermanentlyDelete: DeletedNoteSummary?
     @State private var pendingLibraryRefresh: Task<Void, Never>?
@@ -686,10 +687,15 @@ struct ContentView: View {
                         onSelect: selectNote,
                         onSelectDeleted: selectDeletedNote,
                         onTogglePin: toggleNotePin,
+                        onTogglePinMany: toggleNotesPin,
                         onRename: renameNote,
                         onDelete: deleteNote,
+                        onDeleteMany: deleteNotes,
                         onRestore: restoreNote,
+                        onRestoreMany: restoreNotes,
                         onPermanentDelete: permanentlyDeleteNote,
+                        onPermanentDeleteMany: permanentlyDeleteNotes,
+                        onDeletedSelectionCountChanged: { selectedDeletedNoteCount = $0 },
                         onEditingChanged: { isRenamingNote = $0 },
                         onSetNotesVisible: setNotesVisible
                     )
@@ -1142,6 +1148,23 @@ struct ContentView: View {
         }
     }
 
+    private func toggleNotesPin(_ identifiers: [String], pinned: Bool) {
+        guard !identifiers.isEmpty else { return }
+        var vec = NeatelleCore.StringVector()
+        for id in identifiers {
+            vec.push_back(std.string(id))
+        }
+        guard NeatelleCore.setNotesPinned(vec, pinned) > 0 else { return }
+        refreshActiveNotes()
+        let manager = undoController.undoManager
+        manager.setActionName(pinned ? "Pin Drafts" : "Unpin Drafts")
+        manager.registerUndo(withTarget: UndoTargetToken.shared) { _ in
+            MainActor.assumeIsolated {
+                toggleNotesPin(identifiers, pinned: !pinned)
+            }
+        }
+    }
+
     private func renameNote(_ identifier: String, _ newTitle: String) {
         commandRelay.flushPendingSync()
         guard NeatelleCore.renameNote(std.string(identifier), std.string(newTitle)) else { return }
@@ -1168,6 +1191,39 @@ struct ContentView: View {
         }
     }
 
+    private func deleteNotes(_ identifiers: [String]) {
+        guard !identifiers.isEmpty else { return }
+        commandRelay.flushPendingSync()
+        let pinnedBefore = Set(notes.filter { $0.pinned && identifiers.contains($0.id) }.map(\.id))
+        var vec = NeatelleCore.StringVector()
+        for id in identifiers {
+            vec.push_back(std.string(id))
+        }
+        let deletedCount = NeatelleCore.deleteNotes(vec)
+        guard deletedCount > 0 else { return }
+        NeatelleLogger.log(.info, category: "Drafts", "Moved \(deletedCount) drafts to Trash")
+        loadCurrentNote()
+        let manager = undoController.undoManager
+        manager.setActionName("Delete Drafts")
+        manager.registerUndo(withTarget: UndoTargetToken.shared) { _ in
+            MainActor.assumeIsolated {
+                var restoreVec = NeatelleCore.StringVector()
+                for id in identifiers {
+                    restoreVec.push_back(std.string(id))
+                }
+                _ = NeatelleCore.restoreNotes(restoreVec)
+                if !pinnedBefore.isEmpty {
+                    var pinVec = NeatelleCore.StringVector()
+                    for id in pinnedBefore {
+                        pinVec.push_back(std.string(id))
+                    }
+                    _ = NeatelleCore.setNotesPinned(pinVec, true)
+                }
+                loadCurrentNote()
+            }
+        }
+    }
+
     private func selectDeletedNote(_ identifier: String?) {
         guard let identifier else {
             selectedDeletedNoteId = nil
@@ -1181,16 +1237,20 @@ struct ContentView: View {
     private var recentlyDeletedPlaceholderView: some View {
         VStack(spacing: 10) {
             Spacer()
-            Image(systemName: "trash")
+            Image(systemName: selectedDeletedNoteCount > 1 ? "doc.on.doc" : "trash")
                 .font(.system(size: 40, weight: .light))
                 .foregroundStyle(Color.primary.opacity(0.24))
                 .padding(.bottom, 2)
-            Text("Recently Deleted")
+            Text(selectedDeletedNoteCount > 1 ? "\(selectedDeletedNoteCount) Drafts Selected" : "Recently Deleted")
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(Color.primary.opacity(0.70))
-            Text("Select a deleted draft to view, recover, or delete it forever.")
-                .font(.system(size: 13))
-                .foregroundStyle(Color.primary.opacity(0.45))
+            Text(
+                selectedDeletedNoteCount > 1
+                    ? "Right-click the selection or press Delete to recover or permanently remove these drafts."
+                    : "Select a deleted draft to view, recover, or delete it forever."
+            )
+            .font(.system(size: 13))
+            .foregroundStyle(Color.primary.opacity(0.45))
             Text("Drafts are permanently removed after 30 days.")
                 .font(.system(size: 12))
                 .foregroundStyle(Color.primary.opacity(0.32))
@@ -1258,12 +1318,42 @@ struct ContentView: View {
         loadCurrentNote()
     }
 
+    private func restoreNotes(_ identifiers: [String]) {
+        guard !identifiers.isEmpty else { return }
+        if let selected = selectedDeletedNoteId, identifiers.contains(selected) {
+            selectedDeletedNoteId = nil
+            deletedNotePreviewText = ""
+        }
+        selectedDeletedNoteCount = 0
+        var vec = NeatelleCore.StringVector()
+        for id in identifiers {
+            vec.push_back(std.string(id))
+        }
+        guard NeatelleCore.restoreNotes(vec) > 0 else { return }
+        loadCurrentNote()
+    }
+
     private func permanentlyDeleteNote(_ identifier: String) {
         if selectedDeletedNoteId == identifier {
             selectedDeletedNoteId = nil
             deletedNotePreviewText = ""
         }
         guard NeatelleCore.permanentlyDeleteNote(std.string(identifier)) else { return }
+        refreshDeletedNotes()
+    }
+
+    private func permanentlyDeleteNotes(_ identifiers: [String]) {
+        guard !identifiers.isEmpty else { return }
+        if let selected = selectedDeletedNoteId, identifiers.contains(selected) {
+            selectedDeletedNoteId = nil
+            deletedNotePreviewText = ""
+        }
+        selectedDeletedNoteCount = 0
+        var vec = NeatelleCore.StringVector()
+        for id in identifiers {
+            vec.push_back(std.string(id))
+        }
+        guard NeatelleCore.permanentlyDeleteNotes(vec) > 0 else { return }
         refreshDeletedNotes()
     }
 

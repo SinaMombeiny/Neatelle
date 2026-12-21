@@ -1610,6 +1610,65 @@ bool permanentlyDeleteNote(const std::string &identifier) {
     return true;
 }
 
+std::int32_t setNotesPinned(const std::vector<std::string> &identifiers, bool pinned) {
+    std::unordered_set<std::string> seen;
+    std::int32_t count = 0;
+    for (const auto &identifier : identifiers) {
+        if (identifier.empty() || !seen.insert(identifier).second) continue;
+        if (setNotePinned(identifier, pinned)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::int32_t deleteNotes(const std::vector<std::string> &identifiers) {
+    const std::string active = activeNoteIdString();
+    std::unordered_set<std::string> seen;
+    std::vector<std::string> deferred;
+    std::int32_t count = 0;
+    for (const auto &identifier : identifiers) {
+        if (identifier.empty() || !seen.insert(identifier).second) continue;
+        if (identifier == active) {
+            deferred.push_back(identifier);
+            continue;
+        }
+        if (deleteNote(identifier)) {
+            ++count;
+        }
+    }
+    for (const auto &identifier : deferred) {
+        if (deleteNote(identifier)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::int32_t restoreNotes(const std::vector<std::string> &identifiers) {
+    std::unordered_set<std::string> seen;
+    std::int32_t count = 0;
+    for (const auto &identifier : identifiers) {
+        if (identifier.empty() || !seen.insert(identifier).second) continue;
+        if (restoreNote(identifier)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::int32_t permanentlyDeleteNotes(const std::vector<std::string> &identifiers) {
+    std::unordered_set<std::string> seen;
+    std::int32_t count = 0;
+    for (const auto &identifier : identifiers) {
+        if (identifier.empty() || !seen.insert(identifier).second) continue;
+        if (permanentlyDeleteNote(identifier)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 std::int32_t trashDaysRemaining(std::int64_t deletedAt, std::int64_t now) {
     if (deletedAt <= 0) return 30;
     const std::int64_t elapsed = std::max<std::int64_t>(0, now - deletedAt);
@@ -2008,7 +2067,16 @@ NotesSwipeDecision updateNotesSwipe(const NotesSwipeState &previous,
 NotesPanelKeyAction notesPanelKeyAction(std::uint16_t keyCode, bool command,
                                         bool shift, bool option, bool control,
                                         bool isRenaming) {
-    if (isRenaming || command || shift || option || control) {
+    if (isRenaming || option || control) {
+        return NotesPanelKeyAction::none;
+    }
+    if (command) {
+        if (!shift && keyCode == 0) {
+            return NotesPanelKeyAction::selectAll; // Cmd + A
+        }
+        return NotesPanelKeyAction::none;
+    }
+    if (shift) {
         return NotesPanelKeyAction::none;
     }
     switch (keyCode) {
@@ -2043,6 +2111,237 @@ std::string adjacentNoteId(const StringVector &orderedIds,
         return {};
     }
     return orderedIds[static_cast<std::size_t>(nextIndex)];
+}
+
+namespace {
+
+std::ptrdiff_t indexOfId(const StringVector &orderedIds, const std::string &target) {
+    if (target.empty()) return -1;
+    for (std::size_t i = 0; i < orderedIds.size(); ++i) {
+        if (orderedIds[i] == target) {
+            return static_cast<std::ptrdiff_t>(i);
+        }
+    }
+    return -1;
+}
+
+StringVector orderedSelectionSubset(const StringVector &orderedIds,
+                                    const std::unordered_set<std::string> &selectedSet) {
+    StringVector result;
+    result.reserve(selectedSet.size());
+    for (const auto &id : orderedIds) {
+        if (selectedSet.contains(id)) {
+            result.push_back(id);
+        }
+    }
+    return result;
+}
+
+NoteSelectionUpdate makeSelectionUpdate(const NoteSelectionState &previous,
+                                        NoteSelectionState next) {
+    NoteSelectionUpdate update;
+    update.selectionChanged = (previous.selectedIds != next.selectedIds);
+    update.primaryChanged = (previous.primaryId != next.primaryId);
+    update.state = std::move(next);
+    return update;
+}
+
+} // namespace
+
+NoteSelectionUpdate applyNoteSelectionClick(const NoteSelectionState &previous,
+                                            const StringVector &orderedIds,
+                                            const std::string &clickedId,
+                                            bool shift,
+                                            bool command) {
+    const std::ptrdiff_t clickedIndex = indexOfId(orderedIds, clickedId);
+    if (clickedIndex < 0) {
+        return makeSelectionUpdate(previous, previous);
+    }
+
+    std::unordered_set<std::string> selectedSet(previous.selectedIds.begin(), previous.selectedIds.end());
+    NoteSelectionState next = previous;
+
+    if (shift && command) {
+        std::string anchor = previous.anchorId;
+        std::ptrdiff_t anchorIndex = indexOfId(orderedIds, anchor);
+        if (anchorIndex < 0) {
+            anchor = previous.primaryId;
+            anchorIndex = indexOfId(orderedIds, anchor);
+        }
+        if (anchorIndex < 0) {
+            anchor = clickedId;
+            anchorIndex = clickedIndex;
+        }
+        const auto lo = static_cast<std::size_t>(std::min(anchorIndex, clickedIndex));
+        const auto hi = static_cast<std::size_t>(std::max(anchorIndex, clickedIndex));
+        for (std::size_t i = lo; i <= hi; ++i) {
+            selectedSet.insert(orderedIds[i]);
+        }
+        next.selectedIds = orderedSelectionSubset(orderedIds, selectedSet);
+        next.anchorId = anchor;
+        next.primaryId = clickedId;
+        return makeSelectionUpdate(previous, std::move(next));
+    }
+
+    if (shift) {
+        std::string anchor = previous.anchorId;
+        std::ptrdiff_t anchorIndex = indexOfId(orderedIds, anchor);
+        if (anchorIndex < 0) {
+            anchor = previous.primaryId;
+            anchorIndex = indexOfId(orderedIds, anchor);
+        }
+        if (anchorIndex < 0) {
+            anchor = clickedId;
+            anchorIndex = clickedIndex;
+        }
+        const auto lo = static_cast<std::size_t>(std::min(anchorIndex, clickedIndex));
+        const auto hi = static_cast<std::size_t>(std::max(anchorIndex, clickedIndex));
+        selectedSet.clear();
+        for (std::size_t i = lo; i <= hi; ++i) {
+            selectedSet.insert(orderedIds[i]);
+        }
+        next.selectedIds = orderedSelectionSubset(orderedIds, selectedSet);
+        next.anchorId = anchor;
+        next.primaryId = clickedId;
+        return makeSelectionUpdate(previous, std::move(next));
+    }
+
+    if (command) {
+        if (selectedSet.contains(clickedId)) {
+            selectedSet.erase(clickedId);
+            next.selectedIds = orderedSelectionSubset(orderedIds, selectedSet);
+            if (next.selectedIds.empty()) {
+                next.primaryId.clear();
+                next.anchorId.clear();
+            } else {
+                if (next.primaryId == clickedId) {
+                    next.primaryId = next.selectedIds.back();
+                }
+                if (next.anchorId == clickedId) {
+                    next.anchorId = next.primaryId;
+                }
+            }
+        } else {
+            selectedSet.insert(clickedId);
+            next.selectedIds = orderedSelectionSubset(orderedIds, selectedSet);
+            next.primaryId = clickedId;
+            next.anchorId = clickedId;
+        }
+        return makeSelectionUpdate(previous, std::move(next));
+    }
+
+    next.selectedIds = {clickedId};
+    next.primaryId = clickedId;
+    next.anchorId = clickedId;
+    return makeSelectionUpdate(previous, std::move(next));
+}
+
+NoteSelectionUpdate applyNoteSelectAll(const NoteSelectionState &previous,
+                                       const StringVector &orderedIds) {
+    NoteSelectionState next;
+    if (orderedIds.empty()) {
+        return makeSelectionUpdate(previous, std::move(next));
+    }
+    next.selectedIds = orderedIds;
+    if (indexOfId(orderedIds, previous.primaryId) >= 0) {
+        next.primaryId = previous.primaryId;
+    } else {
+        next.primaryId = orderedIds.front();
+    }
+    if (indexOfId(orderedIds, previous.anchorId) >= 0) {
+        next.anchorId = previous.anchorId;
+    } else {
+        next.anchorId = next.primaryId;
+    }
+    return makeSelectionUpdate(previous, std::move(next));
+}
+
+NoteSelectionUpdate applyNoteRightClick(const NoteSelectionState &previous,
+                                        const StringVector &orderedIds,
+                                        const std::string &clickedId) {
+    if (indexOfId(orderedIds, clickedId) < 0) {
+        return makeSelectionUpdate(previous, previous);
+    }
+    const bool alreadySelected = std::ranges::find(previous.selectedIds, clickedId) != previous.selectedIds.end();
+    if (alreadySelected) {
+        return makeSelectionUpdate(previous, previous);
+    }
+    NoteSelectionState next;
+    next.selectedIds = {clickedId};
+    next.primaryId = clickedId;
+    next.anchorId = clickedId;
+    return makeSelectionUpdate(previous, std::move(next));
+}
+
+NoteSelectionUpdate reconcileNoteSelection(const NoteSelectionState &previous,
+                                           const StringVector &orderedIds,
+                                           const std::string &fallbackPrimaryId) {
+    if (orderedIds.empty()) {
+        return makeSelectionUpdate(previous, NoteSelectionState{});
+    }
+    std::unordered_set<std::string> selectedSet(previous.selectedIds.begin(), previous.selectedIds.end());
+    StringVector filtered = orderedSelectionSubset(orderedIds, selectedSet);
+
+    NoteSelectionState next;
+    if (filtered.empty() && indexOfId(orderedIds, fallbackPrimaryId) >= 0) {
+        filtered.push_back(fallbackPrimaryId);
+    }
+    next.selectedIds = std::move(filtered);
+
+    if (next.selectedIds.empty()) {
+        next.primaryId.clear();
+        next.anchorId.clear();
+    } else {
+        const auto inSelected = [&](const std::string &id) {
+            return !id.empty() && std::ranges::find(next.selectedIds, id) != next.selectedIds.end();
+        };
+        if (inSelected(previous.primaryId)) {
+            next.primaryId = previous.primaryId;
+        } else if (inSelected(fallbackPrimaryId)) {
+            next.primaryId = fallbackPrimaryId;
+        } else {
+            next.primaryId = next.selectedIds.front();
+        }
+        if (indexOfId(orderedIds, previous.anchorId) >= 0) {
+            next.anchorId = previous.anchorId;
+        } else {
+            next.anchorId = next.primaryId;
+        }
+    }
+    return makeSelectionUpdate(previous, std::move(next));
+}
+
+NoteRowSelectionCorners noteRowSelectionCorners(const StringVector &orderedIds,
+                                                const StringVector &selectedIds,
+                                                const std::string &noteId) {
+    NoteRowSelectionCorners corners;
+    const std::ptrdiff_t index = indexOfId(orderedIds, noteId);
+    if (index < 0 || selectedIds.empty()) {
+        return corners;
+    }
+    const auto isSelected = [&](const std::string &id) {
+        return std::ranges::find(selectedIds, id) != selectedIds.end();
+    };
+    if (!isSelected(noteId)) {
+        return corners;
+    }
+    corners.isSelected = true;
+    if (index > 0) {
+        corners.connectTop = isSelected(orderedIds[static_cast<std::size_t>(index - 1)]);
+    }
+    if (static_cast<std::size_t>(index + 1) < orderedIds.size()) {
+        corners.connectBottom = isSelected(orderedIds[static_cast<std::size_t>(index + 1)]);
+    }
+    return corners;
+}
+
+bool allSelectedNotesPinned(const StringVector &selectedIds,
+                            const StringVector &pinnedIds) {
+    if (selectedIds.empty()) return false;
+    std::unordered_set<std::string> pinnedSet(pinnedIds.begin(), pinnedIds.end());
+    return std::ranges::all_of(selectedIds, [&](const std::string &id) {
+        return pinnedSet.contains(id);
+    });
 }
 
 /// Test-only hooks (not declared in the public header): arm a gate that

@@ -48,16 +48,23 @@ struct NotesPanel: View {
     let onSelect: (String) -> Void
     let onSelectDeleted: (String?) -> Void
     let onTogglePin: (String, Bool) -> Void
+    let onTogglePinMany: ([String], Bool) -> Void
     let onRename: (String, String) -> Void
     let onDelete: (String) -> Void
+    let onDeleteMany: ([String]) -> Void
     let onRestore: (String) -> Void
+    let onRestoreMany: ([String]) -> Void
     let onPermanentDelete: (String) -> Void
+    let onPermanentDeleteMany: ([String]) -> Void
+    let onDeletedSelectionCountChanged: (Int) -> Void
     let onEditingChanged: (Bool) -> Void
     let onSetNotesVisible: (Bool) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Namespace private var activeNoteGlassNamespace
     @State private var displayedActiveNote = ""
+    @State private var notesSelection = NeatelleCore.NoteSelectionState()
+    @State private var deletedSelection = NeatelleCore.NoteSelectionState()
     @State private var materializedNoteIds: Set<String> = []
     @State private var hoveredNoteId: String?
     @State private var pendingSelectTask: Task<Void, Never>?
@@ -68,7 +75,7 @@ struct NotesPanel: View {
     @State private var renamingNoteId: String?
     @State private var renameText = ""
     @FocusState private var renameFocused: Bool
-    @State private var noteToPermanentlyDelete: DeletedNoteSummary?
+    @State private var notesToPermanentlyDelete: [DeletedNoteSummary] = []
 
     private static let shortTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -124,32 +131,58 @@ struct NotesPanel: View {
                 onAction: { action in
                     handleKeyAction(action)
                 },
+                onRightClick: {
+                    handleRightClickSelection()
+                },
                 onSetNotesVisible: onSetNotesVisible,
                 onBackToDrafts: {
                     withAnimation(.spring(response: 0.18, dampingFraction: 0.88)) {
                         showingRecentlyDeleted = false
                         onSelectDeleted(nil)
+                        onDeletedSelectionCountChanged(0)
                     }
                 }
             )
         }
-        .confirmationDialog("Delete Forever?", isPresented: Binding(
-            get: { noteToPermanentlyDelete != nil },
-            set: { if !$0 { noteToPermanentlyDelete = nil } }
-        ), titleVisibility: .visible) {
-            Button("Delete Forever", role: .destructive) {
-                if let noteToPermanentlyDelete {
-                    onPermanentDelete(noteToPermanentlyDelete.id)
+        .confirmationDialog(
+            notesToPermanentlyDelete.count > 1
+                ? "Delete \(notesToPermanentlyDelete.count) Drafts Forever?"
+                : "Delete Forever?",
+            isPresented: Binding(
+                get: { !notesToPermanentlyDelete.isEmpty },
+                set: { if !$0 { notesToPermanentlyDelete = [] } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button(
+                notesToPermanentlyDelete.count > 1
+                    ? "Delete \(notesToPermanentlyDelete.count) Drafts Forever"
+                    : "Delete Forever",
+                role: .destructive
+            ) {
+                let ids = notesToPermanentlyDelete.map(\.id)
+                notesToPermanentlyDelete = []
+                if ids.count == 1, let first = ids.first {
+                    onPermanentDelete(first)
+                } else if ids.count > 1 {
+                    onPermanentDeleteMany(ids)
                 }
-                noteToPermanentlyDelete = nil
             }
         } message: {
-            if let noteToPermanentlyDelete {
-                Text("\"\(noteToPermanentlyDelete.title)\" will be permanently deleted from your Mac. This cannot be undone.")
+            if notesToPermanentlyDelete.count > 1 {
+                Text("These \(notesToPermanentlyDelete.count) drafts will be permanently deleted from your Mac. This cannot be undone.")
+            } else if let target = notesToPermanentlyDelete.first {
+                Text("\"\(target.title)\" will be permanently deleted from your Mac. This cannot be undone.")
             }
         }
         .onChange(of: renamingNoteId) { _, newValue in
             onEditingChanged(newValue != nil)
+        }
+        .onChange(of: notes) { _, _ in
+            reconcileActiveSelection()
+        }
+        .onChange(of: deletedNotes) { _, _ in
+            reconcileDeletedSelection()
         }
     }
 
@@ -177,12 +210,26 @@ struct NotesPanel: View {
                     if displayedActiveNote.isEmpty {
                         displayedActiveNote = activeNote
                     }
+                    reconcileActiveSelection()
                 }
                 .onChange(of: activeNote) { _, newValue in
                     if displayedActiveNote != newValue {
                         withAnimation(.spring(response: 0.14, dampingFraction: 0.90)) {
                             displayedActiveNote = newValue
                         }
+                    }
+                    if !newValue.isEmpty && selectedActiveIds.count <= 1 {
+                        let ordered = activeOrderedIds
+                        let single = NeatelleCore.applyNoteSelectionClick(
+                            notesSelection,
+                            ordered,
+                            std.string(newValue),
+                            false,
+                            false
+                        )
+                        notesSelection = single.state
+                    } else {
+                        reconcileActiveSelection()
                     }
                     guard !newValue.isEmpty else { return }
                     withAnimation(.easeOut(duration: 0.12)) {
@@ -222,40 +269,80 @@ struct NotesPanel: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 2) {
+                        let ordered = deletedOrderedIds
+                        let selectedIds = selectedDeletedIds
+                        LazyVStack(spacing: 0) {
                             ForEach(deletedNotes) { note in
+                                let corners = NeatelleCore.noteRowSelectionCorners(
+                                    ordered,
+                                    deletedSelection.selectedIds,
+                                    std.string(note.id)
+                                )
                                 Button {
-                                    withAnimation(.spring(response: 0.16, dampingFraction: 0.88)) {
-                                        onSelectDeleted(note.id)
-                                    }
+                                    handleDeletedNoteClick(note.id)
                                 } label: {
-                                    deletedNoteRow(note)
+                                    deletedNoteRow(note, corners: corners)
                                 }
                                 .id(note.id)
                                 .buttonStyle(.plain)
                                 .contextMenu {
-                                    Button {
-                                        onSelectDeleted(nil)
-                                        onRestore(note.id)
-                                        showingRecentlyDeleted = false
-                                    } label: {
-                                        Label("Recover", systemImage: "arrow.uturn.backward")
-                                    }
-                                    Divider()
-                                    Button(role: .destructive) {
-                                        noteToPermanentlyDelete = note
-                                    } label: {
-                                        Label("Delete Forever", systemImage: "trash")
+                                    let isPartOfMulti = selectedIds.count > 1 && selectedIds.contains(note.id)
+                                    let targets = isPartOfMulti ? selectedIds : [note.id]
+                                    if targets.count > 1 {
+                                        Button {
+                                            onSelectDeleted(nil)
+                                            onDeletedSelectionCountChanged(0)
+                                            onRestoreMany(targets)
+                                            showingRecentlyDeleted = false
+                                        } label: {
+                                            Label("Recover \(targets.count) Drafts", systemImage: "arrow.uturn.backward")
+                                        }
+                                        Divider()
+                                        Button(role: .destructive) {
+                                            notesToPermanentlyDelete = deletedNotes.filter { targets.contains($0.id) }
+                                        } label: {
+                                            Label("Delete \(targets.count) Drafts Forever", systemImage: "trash")
+                                        }
+                                    } else {
+                                        Button {
+                                            onSelectDeleted(nil)
+                                            onDeletedSelectionCountChanged(0)
+                                            onRestore(note.id)
+                                            showingRecentlyDeleted = false
+                                        } label: {
+                                            Label("Recover", systemImage: "arrow.uturn.backward")
+                                        }
+                                        Divider()
+                                        Button(role: .destructive) {
+                                            notesToPermanentlyDelete = [note]
+                                        } label: {
+                                            Label("Delete Forever", systemImage: "trash")
+                                        }
                                     }
                                 }
                             }
                         }
                         .padding(.horizontal, 12)
                     }
+                    .onAppear {
+                        reconcileDeletedSelection()
+                    }
                     .onChange(of: selectedDeletedNoteId) { _, newValue in
-                        guard let newValue else { return }
-                        withAnimation(.easeOut(duration: 0.12)) {
-                            proxy.scrollTo(newValue)
+                        if let newValue {
+                            if selectedDeletedIds.count <= 1 && !selectedDeletedIds.contains(newValue) {
+                                let update = NeatelleCore.applyNoteSelectionClick(
+                                    deletedSelection,
+                                    deletedOrderedIds,
+                                    std.string(newValue),
+                                    false,
+                                    false
+                                )
+                                deletedSelection = update.state
+                                onDeletedSelectionCountChanged(selectedDeletedIds.count)
+                            }
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                proxy.scrollTo(newValue)
+                            }
                         }
                     }
                 }
@@ -306,6 +393,7 @@ struct NotesPanel: View {
                 withAnimation(.spring(response: 0.18, dampingFraction: 0.88)) {
                     showingRecentlyDeleted = false
                     onSelectDeleted(nil)
+                    onDeletedSelectionCountChanged(0)
                 }
             } label: {
                 label
@@ -319,6 +407,7 @@ struct NotesPanel: View {
                 withAnimation(.spring(response: 0.18, dampingFraction: 0.88)) {
                     showingRecentlyDeleted = false
                     onSelectDeleted(nil)
+                    onDeletedSelectionCountChanged(0)
                 }
             } label: {
                 label
@@ -363,6 +452,7 @@ struct NotesPanel: View {
                 showingRecentlyDeleted.toggle()
                 if !showingRecentlyDeleted {
                     onSelectDeleted(nil)
+                    onDeletedSelectionCountChanged(0)
                 }
             }
         } label: {
@@ -405,11 +495,35 @@ struct NotesPanel: View {
         }
     }
 
-    private func noteRow(_ note: NoteSummary, isActive: Bool) -> some View {
+    @ViewBuilder
+    private func connectedSelectionBackground(connectTop: Bool, connectBottom: Bool) -> some View {
+        let topRadius: CGFloat = connectTop ? 0 : 13
+        let bottomRadius: CGFloat = connectBottom ? 0 : 13
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: topRadius,
+            bottomLeadingRadius: bottomRadius,
+            bottomTrailingRadius: bottomRadius,
+            topTrailingRadius: topRadius,
+            style: .continuous
+        )
+        shape
+            .fill(Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.09))
+            .overlay {
+                if #available(macOS 26.0, *) {
+                    shape
+                        .strokeBorder(
+                            colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06),
+                            lineWidth: connectTop || connectBottom ? 0 : 0.5
+                        )
+                }
+            }
+    }
+
+    private func noteRow(_ note: NoteSummary, isSelected: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: "doc.text")
                 .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(Color.primary.opacity(isActive ? 0.78 : 0.55))
+                .foregroundStyle(Color.primary.opacity(isSelected ? 0.78 : 0.55))
 
             if renamingNoteId == note.id {
                 TextField("Draft Title", text: $renameText)
@@ -425,8 +539,8 @@ struct NotesPanel: View {
                     }
             } else {
                 Text(note.title)
-                    .font(.system(size: 15, weight: isActive ? .medium : .regular))
-                    .foregroundStyle(Color.primary.opacity(isActive ? 0.96 : 0.68))
+                    .font(.system(size: 15, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(Color.primary.opacity(isSelected ? 0.96 : 0.68))
                     .lineLimit(1)
             }
 
@@ -439,7 +553,7 @@ struct NotesPanel: View {
             if note.modifiedAt > 0 && renamingNoteId != note.id {
                 Text(Self.shortTimeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(note.modifiedAt))))
                     .font(.system(size: 11))
-                    .foregroundStyle(Color.primary.opacity(isActive ? 0.58 : 0.45))
+                    .foregroundStyle(Color.primary.opacity(isSelected ? 0.58 : 0.45))
                     .lineLimit(1)
             }
         }
@@ -449,46 +563,53 @@ struct NotesPanel: View {
     }
 
     private var notesListContent: some View {
-        let currentActiveId = displayedActiveNote.isEmpty ? activeNote : displayedActiveNote
-        // The lazy stack only builds rows near the viewport, so the highlight can
-        // follow its row only while that row exists; off screen it is invisible anyway.
-        let hasActiveRow = !currentActiveId.isEmpty && materializedNoteIds.contains(currentActiveId)
+        let ordered = activeOrderedIds
+        let selectedIds = selectedActiveIds
+        let singleSelectedId = selectedIds.count == 1 ? selectedIds[0] : (selectedIds.isEmpty ? (displayedActiveNote.isEmpty ? activeNote : displayedActiveNote) : "")
+        let hasSingleGlass = !singleSelectedId.isEmpty && materializedNoteIds.contains(singleSelectedId) && selectedIds.count <= 1
 
         return ZStack(alignment: .topLeading) {
-            if hasActiveRow {
+            if hasSingleGlass {
                 activeSelectionBackground
-                    .matchedGeometryEffect(id: currentActiveId, in: activeNoteGlassNamespace, isSource: false)
+                    .padding(.vertical, 1)
+                    .matchedGeometryEffect(id: singleSelectedId, in: activeNoteGlassNamespace, isSource: false)
                     .allowsHitTesting(false)
             }
 
-            // Lazy: building every row up front cost ~50 MB with a few hundred notes.
-            LazyVStack(spacing: 2) {
+            LazyVStack(spacing: 0) {
                 ForEach(notes) { note in
-                    let isActive = note.id == currentActiveId
-                    let isHovered = hoveredNoteId == note.id && !isActive
+                    let corners = NeatelleCore.noteRowSelectionCorners(
+                        ordered,
+                        notesSelection.selectedIds,
+                        std.string(note.id)
+                    )
+                    let isSelected = corners.isSelected
+                    let isConnected = corners.connectTop || corners.connectBottom
+                    let isHovered = hoveredNoteId == note.id && !isSelected
+
                     Button {
                         if let renamingNoteId, renamingNoteId != note.id {
                             commitRename(renamingNoteId)
                         }
                         if renamingNoteId != note.id {
-                            withAnimation(.spring(response: 0.14, dampingFraction: 0.90)) {
-                                displayedActiveNote = note.id
-                            }
-                            pendingSelectTask?.cancel()
-                            let targetId = note.id
-                            pendingSelectTask = Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(155))
-                                guard !Task.isCancelled else { return }
-                                onSelect(targetId)
-                            }
+                            handleActiveNoteClick(note.id)
                         }
                     } label: {
-                        noteRow(note, isActive: isActive)
+                        noteRow(note, isSelected: isSelected)
                             .background {
                                 Group {
-                                    if isHovered {
+                                    if isSelected && isConnected {
+                                        connectedSelectionBackground(
+                                            connectTop: corners.connectTop,
+                                            connectBottom: corners.connectBottom
+                                        )
+                                    } else if isSelected && !hasSingleGlass {
+                                        activeSelectionBackground
+                                            .padding(.vertical, 1)
+                                    } else if isHovered {
                                         RoundedRectangle(cornerRadius: 13, style: .continuous)
                                             .fill(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.045))
+                                            .padding(.vertical, 1)
                                     } else {
                                         Color.clear
                                     }
@@ -510,25 +631,45 @@ struct NotesPanel: View {
                         }
                     }
                     .contextMenu {
-                        Button {
-                            onTogglePin(note.id, !note.pinned)
-                        } label: {
-                            Label(note.pinned ? "Unpin" : "Pin", systemImage: note.pinned ? "pin.slash" : "pin")
-                        }
-                        Button {
-                            renameText = note.title == "New Draft" ? "" : note.title
-                            renamingNoteId = note.id
-                            DispatchQueue.main.async {
-                                renameFocused = true
+                        let isPartOfMulti = selectedIds.count > 1 && selectedIds.contains(note.id)
+                        let targets = isPartOfMulti ? selectedIds : [note.id]
+                        if targets.count > 1 {
+                            let allPinned = allPinnedInActiveSelection(targets)
+                            Button {
+                                onTogglePinMany(targets, !allPinned)
+                            } label: {
+                                Label(
+                                    allPinned ? "Unpin \(targets.count) Drafts" : "Pin \(targets.count) Drafts",
+                                    systemImage: allPinned ? "pin.slash" : "pin"
+                                )
                             }
-                        } label: {
-                            Label("Rename", systemImage: "pencil")
-                        }
-                        Divider()
-                        Button(role: .destructive) {
-                            onDelete(note.id)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
+                            Divider()
+                            Button(role: .destructive) {
+                                onDeleteMany(targets)
+                            } label: {
+                                Label("Delete \(targets.count) Drafts", systemImage: "trash")
+                            }
+                        } else {
+                            Button {
+                                onTogglePin(note.id, !note.pinned)
+                            } label: {
+                                Label(note.pinned ? "Unpin" : "Pin", systemImage: note.pinned ? "pin.slash" : "pin")
+                            }
+                            Button {
+                                renameText = note.title == "New Draft" ? "" : note.title
+                                renamingNoteId = note.id
+                                DispatchQueue.main.async {
+                                    renameFocused = true
+                                }
+                            } label: {
+                                Label("Rename", systemImage: "pencil")
+                            }
+                            Divider()
+                            Button(role: .destructive) {
+                                onDelete(note.id)
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
                         }
                     }
                 }
@@ -536,11 +677,13 @@ struct NotesPanel: View {
         }
     }
 
-    private func deletedNoteRow(_ note: DeletedNoteSummary) -> some View {
+    private func deletedNoteRow(_ note: DeletedNoteSummary, corners: NeatelleCore.NoteRowSelectionCorners) -> some View {
         let daysLeft = Int(NeatelleCore.trashDaysRemaining(note.deletedAt, Int64(Date().timeIntervalSince1970)))
         let isExpiringSoon = daysLeft <= 3
-        let isSelected = selectedDeletedNoteId == note.id
+        let isSelected = corners.isSelected
+        let isConnected = corners.connectTop || corners.connectBottom
         let isHovered = hoveredDeletedNoteId == note.id && !isSelected
+
         return HStack(spacing: 10) {
             Image(systemName: "doc.text")
                 .font(.system(size: 15, weight: .regular))
@@ -562,11 +705,18 @@ struct NotesPanel: View {
         .padding(.horizontal, 14)
         .contentShape(Rectangle())
         .background {
-            if isSelected {
+            if isSelected && isConnected {
+                connectedSelectionBackground(
+                    connectTop: corners.connectTop,
+                    connectBottom: corners.connectBottom
+                )
+            } else if isSelected {
                 activeSelectionBackground
+                    .padding(.vertical, 1)
             } else if isHovered {
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
                     .fill(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.045))
+                    .padding(.vertical, 1)
             }
         }
         .onHover { hovering in
@@ -580,26 +730,210 @@ struct NotesPanel: View {
         }
     }
 
+    // MARK: - Selection Helpers (C++ backed)
+
+    private var activeOrderedIds: NeatelleCore.StringVector {
+        var ids = NeatelleCore.StringVector()
+        for note in notes {
+            ids.push_back(std.string(note.id))
+        }
+        return ids
+    }
+
+    private var deletedOrderedIds: NeatelleCore.StringVector {
+        var ids = NeatelleCore.StringVector()
+        for note in deletedNotes {
+            ids.push_back(std.string(note.id))
+        }
+        return ids
+    }
+
+    private var selectedActiveIds: [String] {
+        var result: [String] = []
+        result.reserveCapacity(notesSelection.selectedIds.size())
+        for id in notesSelection.selectedIds {
+            result.append(String(id))
+        }
+        return result
+    }
+
+    private var selectedDeletedIds: [String] {
+        var result: [String] = []
+        result.reserveCapacity(deletedSelection.selectedIds.size())
+        for id in deletedSelection.selectedIds {
+            result.append(String(id))
+        }
+        return result
+    }
+
+    private func allPinnedInActiveSelection(_ targetIds: [String]) -> Bool {
+        var selectedVec = NeatelleCore.StringVector()
+        for id in targetIds {
+            selectedVec.push_back(std.string(id))
+        }
+        var pinnedVec = NeatelleCore.StringVector()
+        for note in notes where note.pinned {
+            pinnedVec.push_back(std.string(note.id))
+        }
+        return NeatelleCore.allSelectedNotesPinned(selectedVec, pinnedVec)
+    }
+
+    private func currentModifiers() -> (shift: Bool, command: Bool) {
+        let rawFlags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
+        let flags = rawFlags.intersection(.deviceIndependentFlagsMask)
+        return (flags.contains(.shift), flags.contains(.command))
+    }
+
+    private func handleActiveNoteClick(_ noteId: String) {
+        let modifiers = currentModifiers()
+        let update = NeatelleCore.applyNoteSelectionClick(
+            notesSelection,
+            activeOrderedIds,
+            std.string(noteId),
+            modifiers.shift,
+            modifiers.command
+        )
+        withAnimation(.spring(response: 0.14, dampingFraction: 0.90)) {
+            notesSelection = update.state
+        }
+
+        let count = update.state.selectedIds.size()
+        if count == 1 {
+            let singleId = String(update.state.selectedIds[0])
+            withAnimation(.spring(response: 0.14, dampingFraction: 0.90)) {
+                displayedActiveNote = singleId
+            }
+            pendingSelectTask?.cancel()
+            pendingSelectTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(155))
+                guard !Task.isCancelled else { return }
+                onSelect(singleId)
+            }
+        } else {
+            pendingSelectTask?.cancel()
+        }
+    }
+
+    private func handleDeletedNoteClick(_ noteId: String) {
+        let modifiers = currentModifiers()
+        let update = NeatelleCore.applyNoteSelectionClick(
+            deletedSelection,
+            deletedOrderedIds,
+            std.string(noteId),
+            modifiers.shift,
+            modifiers.command
+        )
+        withAnimation(.spring(response: 0.16, dampingFraction: 0.88)) {
+            deletedSelection = update.state
+        }
+        syncDeletedSelectionToParent()
+    }
+
+    private func handleRightClickSelection() {
+        if showingRecentlyDeleted {
+            guard let hovered = hoveredDeletedNoteId else { return }
+            let update = NeatelleCore.applyNoteRightClick(
+                deletedSelection,
+                deletedOrderedIds,
+                std.string(hovered)
+            )
+            if update.selectionChanged || update.primaryChanged {
+                withAnimation(.spring(response: 0.16, dampingFraction: 0.88)) {
+                    deletedSelection = update.state
+                }
+                syncDeletedSelectionToParent()
+            }
+        } else {
+            guard let hovered = hoveredNoteId else { return }
+            let update = NeatelleCore.applyNoteRightClick(
+                notesSelection,
+                activeOrderedIds,
+                std.string(hovered)
+            )
+            if update.selectionChanged || update.primaryChanged {
+                withAnimation(.spring(response: 0.14, dampingFraction: 0.90)) {
+                    notesSelection = update.state
+                }
+                if update.state.selectedIds.size() == 1 {
+                    let singleId = String(update.state.selectedIds[0])
+                    displayedActiveNote = singleId
+                    pendingSelectTask?.cancel()
+                    onSelect(singleId)
+                }
+            }
+        }
+    }
+
+    private func reconcileActiveSelection() {
+        let update = NeatelleCore.reconcileNoteSelection(
+            notesSelection,
+            activeOrderedIds,
+            std.string(activeNote)
+        )
+        if update.selectionChanged || update.primaryChanged || notesSelection.selectedIds.empty() {
+            notesSelection = update.state
+        }
+    }
+
+    private func reconcileDeletedSelection() {
+        let update = NeatelleCore.reconcileNoteSelection(
+            deletedSelection,
+            deletedOrderedIds,
+            std.string(selectedDeletedNoteId ?? "")
+        )
+        if update.selectionChanged || update.primaryChanged {
+            deletedSelection = update.state
+            syncDeletedSelectionToParent()
+        }
+    }
+
+    private func syncDeletedSelectionToParent() {
+        let ids = selectedDeletedIds
+        onDeletedSelectionCountChanged(ids.count)
+        if ids.count == 1, let single = ids.first {
+            onSelectDeleted(single)
+        } else {
+            onSelectDeleted(nil)
+        }
+    }
+
     private func handleKeyAction(_ action: NeatelleCore.NotesPanelKeyAction) {
         if showingRecentlyDeleted {
             switch action {
-            case .selectPrevious, .selectNext:
-                var ids = NeatelleCore.StringVector()
-                for note in deletedNotes {
-                    ids.push_back(std.string(note.id))
-                }
-                let delta: Int32 = action == .selectPrevious ? -1 : 1
-                let nextId = String(NeatelleCore.adjacentNoteId(ids, std.string(selectedDeletedNoteId ?? ""), delta))
-                guard !nextId.isEmpty else { return }
+            case .selectAll:
+                let update = NeatelleCore.applyNoteSelectAll(deletedSelection, deletedOrderedIds)
                 withAnimation(.spring(response: 0.16, dampingFraction: 0.88)) {
-                    onSelectDeleted(nextId)
+                    deletedSelection = update.state
                 }
+                syncDeletedSelectionToParent()
+            case .selectPrevious, .selectNext:
+                let delta: Int32 = action == .selectPrevious ? -1 : 1
+                let currentId = String(deletedSelection.primaryId)
+                let nextId = String(NeatelleCore.adjacentNoteId(
+                    deletedOrderedIds,
+                    std.string(currentId.isEmpty ? (selectedDeletedNoteId ?? "") : currentId),
+                    delta
+                ))
+                guard !nextId.isEmpty else { return }
+                let update = NeatelleCore.applyNoteSelectionClick(
+                    deletedSelection,
+                    deletedOrderedIds,
+                    std.string(nextId),
+                    false,
+                    false
+                )
+                withAnimation(.spring(response: 0.16, dampingFraction: 0.88)) {
+                    deletedSelection = update.state
+                }
+                syncDeletedSelectionToParent()
             case .deleteSelected:
-                guard let selectedDeletedNoteId,
-                      let target = deletedNotes.first(where: { $0.id == selectedDeletedNoteId }) else {
-                    return
+                let ids = selectedDeletedIds
+                if !ids.isEmpty {
+                    notesToPermanentlyDelete = deletedNotes.filter { ids.contains($0.id) }
+                } else if let selectedDeletedNoteId,
+                          let target = deletedNotes.first(where: { $0.id == selectedDeletedNoteId }) {
+                    notesToPermanentlyDelete = [target]
                 }
-                noteToPermanentlyDelete = target
             default:
                 break
             }
@@ -608,22 +942,42 @@ struct NotesPanel: View {
 
         let currentId = displayedActiveNote.isEmpty ? activeNote : displayedActiveNote
         switch action {
-        case .selectPrevious, .selectNext:
-            var ids = NeatelleCore.StringVector()
-            for note in notes {
-                ids.push_back(std.string(note.id))
+        case .selectAll:
+            let update = NeatelleCore.applyNoteSelectAll(notesSelection, activeOrderedIds)
+            withAnimation(.spring(response: 0.14, dampingFraction: 0.90)) {
+                notesSelection = update.state
             }
+        case .selectPrevious, .selectNext:
             let delta: Int32 = action == .selectPrevious ? -1 : 1
-            let nextId = String(NeatelleCore.adjacentNoteId(ids, std.string(currentId), delta))
+            let anchor = String(notesSelection.primaryId)
+            let nextId = String(NeatelleCore.adjacentNoteId(
+                activeOrderedIds,
+                std.string(anchor.isEmpty ? currentId : anchor),
+                delta
+            ))
             guard !nextId.isEmpty else { return }
             pendingSelectTask?.cancel()
+            let update = NeatelleCore.applyNoteSelectionClick(
+                notesSelection,
+                activeOrderedIds,
+                std.string(nextId),
+                false,
+                false
+            )
             withAnimation(.spring(response: 0.14, dampingFraction: 0.90)) {
+                notesSelection = update.state
                 displayedActiveNote = nextId
             }
             onSelect(nextId)
         case .deleteSelected:
-            guard !currentId.isEmpty, notes.contains(where: { $0.id == currentId }) else { return }
-            onDelete(currentId)
+            let ids = selectedActiveIds
+            if ids.count > 1 {
+                onDeleteMany(ids)
+            } else {
+                let targetId = ids.first ?? currentId
+                guard !targetId.isEmpty, notes.contains(where: { $0.id == targetId }) else { return }
+                onDelete(targetId)
+            }
         default:
             break
         }
@@ -642,6 +996,7 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
     let isRenaming: Bool
     let showingRecentlyDeleted: Bool
     let onAction: (NeatelleCore.NotesPanelKeyAction) -> Void
+    let onRightClick: () -> Void
     let onSetNotesVisible: (Bool) -> Void
     let onBackToDrafts: () -> Void
 
@@ -650,6 +1005,7 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
             isRenaming: isRenaming,
             showingRecentlyDeleted: showingRecentlyDeleted,
             onAction: onAction,
+            onRightClick: onRightClick,
             onSetNotesVisible: onSetNotesVisible,
             onBackToDrafts: onBackToDrafts
         )
@@ -667,6 +1023,7 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
         context.coordinator.isRenaming = isRenaming
         context.coordinator.showingRecentlyDeleted = showingRecentlyDeleted
         context.coordinator.onAction = onAction
+        context.coordinator.onRightClick = onRightClick
         context.coordinator.onSetNotesVisible = onSetNotesVisible
         context.coordinator.onBackToDrafts = onBackToDrafts
     }
@@ -681,6 +1038,7 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
         var isRenaming: Bool
         var showingRecentlyDeleted: Bool
         var onAction: (NeatelleCore.NotesPanelKeyAction) -> Void
+        var onRightClick: () -> Void
         var onSetNotesVisible: (Bool) -> Void
         var onBackToDrafts: () -> Void
         private var keyMonitor: Any?
@@ -693,12 +1051,14 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
             isRenaming: Bool,
             showingRecentlyDeleted: Bool,
             onAction: @escaping (NeatelleCore.NotesPanelKeyAction) -> Void,
+            onRightClick: @escaping () -> Void,
             onSetNotesVisible: @escaping (Bool) -> Void,
             onBackToDrafts: @escaping () -> Void
         ) {
             self.isRenaming = isRenaming
             self.showingRecentlyDeleted = showingRecentlyDeleted
             self.onAction = onAction
+            self.onRightClick = onRightClick
             self.onSetNotesVisible = onSetNotesVisible
             self.onBackToDrafts = onBackToDrafts
         }
@@ -719,6 +1079,9 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
                         if let responder = window.firstResponder as? NSTextView,
                            responder is MarkdownTextView || responder is CodeBlockTextView {
                             window.makeFirstResponder(nil)
+                        }
+                        if event.type == .rightMouseDown {
+                            self.onRightClick()
                         }
                     }
                     return event
