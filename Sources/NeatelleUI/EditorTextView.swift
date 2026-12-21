@@ -1,8 +1,46 @@
 import AppKit
+import Carbon.HIToolbox
 import CxxStdlib
 import NeatelleCore
 import Observation
 import SwiftUI
+
+private enum KeyboardInputDirection {
+    static func current() -> NSWritingDirection {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let ptr = TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages) else {
+            return .leftToRight
+        }
+        let languages = Unmanaged<CFArray>.fromOpaque(ptr).takeUnretainedValue() as? [String]
+        guard let primary = languages?.first, !primary.isEmpty else {
+            return .leftToRight
+        }
+        return NeatelleCore.writingDirectionForLanguage(std.string(primary)) == .rightToLeft
+            ? .rightToLeft
+            : .leftToRight
+    }
+
+    static func naturalDirection(in text: NSString, paragraphRange: NSRange) -> NSWritingDirection? {
+        guard paragraphRange.length > 0, paragraphRange.location >= 0,
+              NSMaxRange(paragraphRange) <= text.length else {
+            return nil
+        }
+        let direction = NeatelleCore.naturalWritingDirection(std.string(text.substring(with: paragraphRange)))
+        switch direction {
+        case .rightToLeft: return .rightToLeft
+        case .leftToRight: return .leftToRight
+        default: return nil
+        }
+    }
+
+    static func isParagraphEmpty(in text: NSString, paragraphRange: NSRange) -> Bool {
+        guard paragraphRange.length > 0, paragraphRange.location >= 0,
+              NSMaxRange(paragraphRange) <= text.length else {
+            return true
+        }
+        return NeatelleCore.isParagraphEmpty(std.string(text.substring(with: paragraphRange)))
+    }
+}
 
 struct LinkRequest: Identifiable {
     let id = UUID()
@@ -716,6 +754,7 @@ struct EditorTextView: NSViewRepresentable {
         let initialMarkdown = String(NeatelleCore.bodyString())
         let resolvedNoteId = noteId.isEmpty ? String(NeatelleCore.activeNoteIdString()) : noteId
         coordinator.loadMarkdown(initialMarkdown, into: textView, noteId: resolvedNoteId, revision: documentRevision)
+        coordinator.startObservingInputSource(for: textView)
         DispatchQueue.main.async { [weak textView] in
             guard let textView, let window = textView.window else { return }
             if window.firstResponder == nil || window.firstResponder === window {
@@ -816,6 +855,7 @@ struct EditorTextView: NSViewRepresentable {
         private var cachedStyleSignature: StyleSignature?
         private var cachedBaseFont: NSFont?
         private var cachedParagraphStyle: NSParagraphStyle?
+        private var cachedRTLParagraphStyle: NSParagraphStyle?
         private var cachedInkColor: NSColor?
         private var cachedBackgroundColor: NSColor?
         private var cachedLinkColor: NSColor?
@@ -824,8 +864,11 @@ struct EditorTextView: NSViewRepresentable {
         private var cachedCodeFont: NSFont?
         private var cachedCodeInkColor: NSColor?
         private var cachedPlainRunAttributes: [NSAttributedString.Key: Any]?
+        private var cachedRTLPlainRunAttributes: [NSAttributedString.Key: Any]?
         private var cachedFonts: [FontKey: NSFont] = [:]
         private var cachedSyntaxPalettes: [String: [String: NSColor]] = [:]
+        private var currentKeyboardDirection: NSWritingDirection = KeyboardInputDirection.current()
+        nonisolated(unsafe) private var inputSourceObserver: NSObjectProtocol?
 
         private var effectiveFontSize: CGFloat {
             CGFloat(parent.noteFontSize > 0 ? parent.noteFontSize : parent.preferences.fontSize)
@@ -865,16 +908,28 @@ struct EditorTextView: NSViewRepresentable {
                 ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
             cachedBaseFont = baseFont
 
-            let paragraphStyle = NSMutableParagraphStyle()
-            paragraphStyle.lineSpacing = CGFloat(parent.preferences.lineSpacing)
-            paragraphStyle.paragraphSpacing = CGFloat(parent.preferences.paragraphSpacing)
+            let ltrStyle = NSMutableParagraphStyle()
+            ltrStyle.lineSpacing = CGFloat(parent.preferences.lineSpacing)
+            ltrStyle.paragraphSpacing = CGFloat(parent.preferences.paragraphSpacing)
+            ltrStyle.baseWritingDirection = .leftToRight
             switch parent.preferences.textAlignment {
-            case "center": paragraphStyle.alignment = .center
-            case "right": paragraphStyle.alignment = .right
-            case "justified": paragraphStyle.alignment = .justified
-            default: paragraphStyle.alignment = .left
+            case "center": ltrStyle.alignment = .center
+            case "right": ltrStyle.alignment = .right
+            case "justified": ltrStyle.alignment = .justified
+            default: ltrStyle.alignment = .left
             }
-            cachedParagraphStyle = paragraphStyle.copy() as? NSParagraphStyle ?? paragraphStyle
+            cachedParagraphStyle = ltrStyle.copy() as? NSParagraphStyle ?? ltrStyle
+
+            let rtlStyle = NSMutableParagraphStyle()
+            rtlStyle.lineSpacing = CGFloat(parent.preferences.lineSpacing)
+            rtlStyle.paragraphSpacing = CGFloat(parent.preferences.paragraphSpacing)
+            rtlStyle.baseWritingDirection = .rightToLeft
+            switch parent.preferences.textAlignment {
+            case "center": rtlStyle.alignment = .center
+            case "justified": rtlStyle.alignment = .justified
+            default: rtlStyle.alignment = .right
+            }
+            cachedRTLParagraphStyle = rtlStyle.copy() as? NSParagraphStyle ?? rtlStyle
 
             let theme = NeatelleCore.editorThemeColors(parent.isDark)
             cachedBackgroundColor = NSColor(calibratedRed: theme.background.r,
@@ -899,6 +954,11 @@ struct EditorTextView: NSViewRepresentable {
                 .foregroundColor: cachedInkColor ?? NSColor.labelColor,
                 .paragraphStyle: cachedParagraphStyle ?? NSParagraphStyle.default
             ]
+            cachedRTLPlainRunAttributes = [
+                .font: baseFont,
+                .foregroundColor: cachedInkColor ?? NSColor.labelColor,
+                .paragraphStyle: cachedRTLParagraphStyle ?? NSParagraphStyle.default
+            ]
             cachedFonts.removeAll(keepingCapacity: true)
             cachedSyntaxPalettes.removeAll(keepingCapacity: true)
         }
@@ -908,9 +968,56 @@ struct EditorTextView: NSViewRepresentable {
             return cachedBaseFont ?? NSFont.systemFont(ofSize: effectiveFontSize)
         }
 
-        private func paragraphStyle() -> NSParagraphStyle {
+        private func paragraphStyle(for direction: NSWritingDirection = .leftToRight) -> NSParagraphStyle {
             refreshStyleCacheIfNeeded()
+            if direction == .rightToLeft {
+                return cachedRTLParagraphStyle ?? cachedParagraphStyle ?? NSParagraphStyle.default
+            }
             return cachedParagraphStyle ?? NSParagraphStyle.default
+        }
+
+        fileprivate func startObservingInputSource(for textView: MarkdownTextView) {
+            guard inputSourceObserver == nil else { return }
+            currentKeyboardDirection = KeyboardInputDirection.current()
+            inputSourceObserver = NotificationCenter.default.addObserver(
+                forName: NSTextInputContext.keyboardSelectionDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self, weak textView] _ in
+                Task { @MainActor [weak self, weak textView] in
+                    guard let self, let textView else { return }
+                    self.handleKeyboardInputSourceChanged(in: textView)
+                }
+            }
+        }
+
+        private func handleKeyboardInputSourceChanged(in textView: MarkdownTextView) {
+            let direction = KeyboardInputDirection.current()
+            currentKeyboardDirection = direction
+            let style = paragraphStyle(for: direction)
+            textView.defaultParagraphStyle = style
+            guard !applyingMarkdown else { return }
+            guard let storage = textView.textStorage else {
+                textView.typingAttributes[.paragraphStyle] = style
+                return
+            }
+            let selection = textView.selectedRange()
+            let nsString = storage.string as NSString
+            if storage.length == 0 {
+                textView.typingAttributes[.paragraphStyle] = style
+                return
+            }
+            let safeLoc = min(max(selection.location, 0), nsString.length)
+            let pRange = nsString.paragraphRange(for: NSRange(location: safeLoc, length: 0))
+            if KeyboardInputDirection.isParagraphEmpty(in: nsString, paragraphRange: pRange) {
+                textView.typingAttributes[.paragraphStyle] = style
+                if pRange.length > 0 {
+                    textView.undoManager?.disableUndoRegistration()
+                    storage.addAttribute(.paragraphStyle, value: style, range: pRange)
+                    textView.undoManager?.enableUndoRegistration()
+                }
+                textView.needsDisplay = true
+            }
         }
 
         fileprivate func releaseHiddenEditorMemory(in textView: MarkdownTextView) {
@@ -931,6 +1038,10 @@ struct EditorTextView: NSViewRepresentable {
         }
 
         fileprivate func teardown(in textView: MarkdownTextView) {
+            if let observer = inputSourceObserver {
+                NotificationCenter.default.removeObserver(observer)
+                inputSourceObserver = nil
+            }
             pendingCoreSyncWorkItem?.cancel()
             pendingCoreSyncWorkItem = nil
             pendingCoreSyncMarkdown = nil
@@ -948,6 +1059,7 @@ struct EditorTextView: NSViewRepresentable {
             cachedStyleSignature = nil
             cachedBaseFont = nil
             cachedParagraphStyle = nil
+            cachedRTLParagraphStyle = nil
             cachedInkColor = nil
             cachedBackgroundColor = nil
             cachedLinkColor = nil
@@ -956,6 +1068,7 @@ struct EditorTextView: NSViewRepresentable {
             cachedCodeFont = nil
             cachedCodeInkColor = nil
             cachedPlainRunAttributes = nil
+            cachedRTLPlainRunAttributes = nil
             textView.delegate = nil
             textView.sharedUndoManager = nil
             textView.toggleSpanAction = nil
@@ -1250,6 +1363,14 @@ struct EditorTextView: NSViewRepresentable {
                   let textView = notification.object as? MarkdownTextView,
                   let storage = textView.textStorage else { return }
             let selection = textView.selectedRange()
+            if selection.length == 0 {
+                let nsString = storage.string as NSString
+                let safeLoc = min(max(selection.location, 0), nsString.length)
+                let pRange = nsString.paragraphRange(for: NSRange(location: safeLoc, length: 0))
+                if storage.length == 0 || KeyboardInputDirection.isParagraphEmpty(in: nsString, paragraphRange: pRange) {
+                    textView.typingAttributes[.paragraphStyle] = paragraphStyle(for: currentKeyboardDirection)
+                }
+            }
             guard selection.length == 0, selection.location > 0 else { return }
             let previousIndex = selection.location - 1
             let isAfterCodeBlock = storage.attribute(.attachment, at: previousIndex, effectiveRange: nil) is CodeBlockAttachment
@@ -1264,7 +1385,7 @@ struct EditorTextView: NSViewRepresentable {
             textView.typingAttributes = [
                 .font: baseFont(),
                 .foregroundColor: editorInkColor(),
-                .paragraphStyle: paragraphStyle()
+                .paragraphStyle: paragraphStyle(for: currentKeyboardDirection)
             ]
         }
 
@@ -1629,7 +1750,7 @@ struct EditorTextView: NSViewRepresentable {
             let ink = editorInkColor()
             let background = editorBackgroundColor()
             let link = linkColor()
-            let paragraphStyle = paragraphStyle()
+            let activeParagraphStyle = paragraphStyle(for: currentKeyboardDirection)
 
             if styleSettingsChanged {
                 textView.backgroundColor = background
@@ -1637,7 +1758,7 @@ struct EditorTextView: NSViewRepresentable {
                 textView.insertionPointColor = ink
                 textView.font = baseFont
                 textView.textColor = ink
-                textView.defaultParagraphStyle = paragraphStyle
+                textView.defaultParagraphStyle = activeParagraphStyle
                 textView.linkTextAttributes = [
                     .foregroundColor: link,
                     .underlineStyle: NSUnderlineStyle.single.rawValue,
@@ -1647,7 +1768,7 @@ struct EditorTextView: NSViewRepresentable {
             var nextTypingAttributes: [NSAttributedString.Key: Any] = [
                 .font: baseFont,
                 .foregroundColor: ink,
-                .paragraphStyle: paragraphStyle
+                .paragraphStyle: activeParagraphStyle
             ]
             lastPreferences = parent.preferences
             lastNoteFontSize = parent.noteFontSize
@@ -1674,7 +1795,8 @@ struct EditorTextView: NSViewRepresentable {
 
                 applyInlineStyles(in: storage, range: targetRange, baseFont: baseFont,
                                   baseFontSize: fontSize, ink: ink, link: link,
-                                  paragraphStyle: paragraphStyle)
+                                  isFreshLoad: isFreshLoad,
+                                  caretLocation: textView.selectedRange().location)
                 if scope == nil || hasLocalAttachment {
                     applyCodeStyles(in: storage, baseFontSize: fontSize)
                 }
@@ -1684,7 +1806,7 @@ struct EditorTextView: NSViewRepresentable {
             if let pending = pendingTypingAttributes {
                 textView.typingAttributes = pending
             } else {
-                updateTypingAttributes(for: textView, baseFont: baseFont, ink: ink, paragraphStyle: paragraphStyle,
+                updateTypingAttributes(for: textView, baseFont: baseFont, ink: ink, paragraphStyle: activeParagraphStyle,
                                        defaults: &nextTypingAttributes)
             }
             if let markdownTextView = textView as? MarkdownTextView,
@@ -1776,21 +1898,64 @@ struct EditorTextView: NSViewRepresentable {
                                                    weight: .regular)
                 defaults[.foregroundColor] = ink
             }
-            defaults[.paragraphStyle] = paragraphStyle
+            let nsString = storage.string as NSString
+            let safeLoc = min(max(selection.location, 0), nsString.length)
+            let caretParagraph = nsString.paragraphRange(for: NSRange(location: safeLoc, length: 0))
+            if KeyboardInputDirection.isParagraphEmpty(in: nsString, paragraphRange: caretParagraph) {
+                defaults[.paragraphStyle] = self.paragraphStyle(for: currentKeyboardDirection)
+            } else if let existingStyle = storage.attribute(.paragraphStyle, at: probe, effectiveRange: nil) as? NSParagraphStyle {
+                defaults[.paragraphStyle] = self.paragraphStyle(for: existingStyle.baseWritingDirection)
+            } else {
+                defaults[.paragraphStyle] = paragraphStyle
+            }
             textView.typingAttributes = defaults
         }
 
         private func applyInlineStyles(in storage: NSTextStorage, range targetRange: NSRange,
                                        baseFont: NSFont, baseFontSize: CGFloat, ink: NSColor,
-                                       link: NSColor, paragraphStyle: NSParagraphStyle) {
+                                       link: NSColor, isFreshLoad: Bool, caretLocation: Int) {
             let codeInk = inlineCodeInkColor()
-            let plainAttrs = cachedPlainRunAttributes ?? [
+            let ltrStyle = paragraphStyle(for: .leftToRight)
+            let rtlStyle = paragraphStyle(for: .rightToLeft)
+            let ltrPlainAttrs = cachedPlainRunAttributes ?? [
                 .font: baseFont,
                 .foregroundColor: ink,
-                .paragraphStyle: paragraphStyle
+                .paragraphStyle: ltrStyle
             ]
+            let rtlPlainAttrs = cachedRTLPlainRunAttributes ?? [
+                .font: baseFont,
+                .foregroundColor: ink,
+                .paragraphStyle: rtlStyle
+            ]
+            let nsString = storage.string as NSString
+            var directionCache: [Int: NSWritingDirection] = [:]
+            func directionFor(location: Int) -> NSWritingDirection {
+                let pRange = nsString.paragraphRange(for: NSRange(location: min(location, nsString.length), length: 0))
+                if let cached = directionCache[pRange.location] {
+                    return cached
+                }
+                let resolved: NSWritingDirection
+                if !isFreshLoad,
+                   pRange.location < storage.length,
+                   let existing = storage.attribute(.paragraphStyle, at: pRange.location, effectiveRange: nil) as? NSParagraphStyle,
+                   existing.baseWritingDirection == .rightToLeft || existing.baseWritingDirection == .leftToRight {
+                    resolved = existing.baseWritingDirection
+                } else if let natural = KeyboardInputDirection.naturalDirection(in: nsString, paragraphRange: pRange) {
+                    resolved = natural
+                } else if KeyboardInputDirection.isParagraphEmpty(in: nsString, paragraphRange: pRange),
+                          caretLocation >= pRange.location && caretLocation <= NSMaxRange(pRange) {
+                    resolved = currentKeyboardDirection
+                } else {
+                    resolved = .leftToRight
+                }
+                directionCache[pRange.location] = resolved
+                return resolved
+            }
+
             var updates: [(NSRange, [NSAttributedString.Key: Any])] = []
             storage.enumerateAttributes(in: targetRange, options: []) { attrs, range, _ in
+                let direction = directionFor(location: range.location)
+                let runStyle = direction == .rightToLeft ? rtlStyle : ltrStyle
                 let bold = attrs[.neatelleBold] as? Bool ?? false
                 let italic = attrs[.neatelleItalic] as? Bool ?? false
                 let underline = attrs[.neatelleUnderline] as? Bool ?? false
@@ -1800,7 +1965,7 @@ struct EditorTextView: NSViewRepresentable {
                 let hasLink = attrs[.link] != nil
 
                 if !(bold || italic || heading > 0 || inlineCode || underline || strike || hasLink) {
-                    updates.append((range, plainAttrs))
+                    updates.append((range, direction == .rightToLeft ? rtlPlainAttrs : ltrPlainAttrs))
                     return
                 }
 
@@ -1810,7 +1975,7 @@ struct EditorTextView: NSViewRepresentable {
                                   heading: heading, bold: bold, italic: italic, inlineCode: inlineCode)
                         : baseFont,
                     .foregroundColor: ink,
-                    .paragraphStyle: paragraphStyle
+                    .paragraphStyle: runStyle
                 ]
                 if inlineCode {
                     runUpdates[.foregroundColor] = codeInk
@@ -2648,7 +2813,6 @@ final class MarkdownTextView: NSTextView {
         case .heading0: setHeadingAction?(0); return true
         case .toggleBulletList: toggleListAction?(false); return true
         case .toggleNumberedList: toggleListAction?(true); return true
-        case .toggleNotes: toggleNotes?(); return true
         default: return false
         }
     }

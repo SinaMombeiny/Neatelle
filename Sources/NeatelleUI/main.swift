@@ -269,6 +269,12 @@ struct NeatelleApp: App {
                 Button("Numbered List") { commandRelay.toggleNumberedList() }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
             }
+            CommandGroup(replacing: .sidebar) {
+                Button(showsNotes ? "Hide Drafts" : "Show Drafts") {
+                    showsNotes.toggle()
+                }
+                .keyboardShortcut("p", modifiers: .command)
+            }
             CommandGroup(after: .windowList) {
                 Button("Diagnostic Logs") {
                     openWindow(id: "logs")
@@ -825,6 +831,8 @@ struct ContentView: View {
             newValue.persist()
         }
         .onChange(of: showsNotes) { _, isShowing in
+            cancelHoverReveal()
+            cancelHoverClose()
             if isShowing {
                 if !hasLoadedLibrary {
                     scheduleLibraryLoad()

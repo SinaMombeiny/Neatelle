@@ -432,6 +432,20 @@ std::string textRedoActionName(const std::string &noteId);
 TextUndoResult undoText(const std::string &noteId, const std::string &currentText);
 TextUndoResult redoText(const std::string &noteId, const std::string &currentText);
 
+enum class WritingDirection : std::int32_t {
+    unspecified,
+    leftToRight,
+    rightToLeft,
+};
+
+/// Returns leftToRight or rightToLeft for a BCP-47 language tag (e.g. "fa", "fa-IR", "ar", "he", "en").
+WritingDirection writingDirectionForLanguage(const std::string &languageCode);
+/// Returns the first strong directional writing direction found in UTF-8 `text`,
+/// or `unspecified` when no strong directional character is present.
+WritingDirection naturalWritingDirection(const std::string &text);
+/// True when `text` is empty or contains only newline characters (`\n`, `\r`).
+bool isParagraphEmpty(const std::string &text);
+
 ShortcutAction formattingShortcutAction(const std::string &key, bool primary, bool shift, bool option,
                                         bool control);
 ShortcutAction undoRedoShortcutAction(const std::string &key, bool primary, bool shift, bool option,

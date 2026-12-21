@@ -1701,6 +1701,110 @@ SyntaxPalette syntaxPalette(const std::string &language, bool dark) {
                         gray(0.46), rgb(0.14, 0.52, 0.26)};
 }
 
+namespace {
+
+std::string lowercaseLanguagePrefix(const std::string &tag) {
+    std::string prefix;
+    prefix.reserve(8);
+    for (unsigned char ch : tag) {
+        if (ch == '-' || ch == '_') {
+            break;
+        }
+        if (ch >= 'A' && ch <= 'Z') {
+            prefix.push_back(static_cast<char>(ch - 'A' + 'a'));
+        } else {
+            prefix.push_back(static_cast<char>(ch));
+        }
+        if (prefix.size() >= 8) {
+            break;
+        }
+    }
+    return prefix;
+}
+
+bool decodeNextUtf8(const std::string &text, std::size_t &index, std::uint32_t &codePoint) {
+    if (index >= text.size()) {
+        return false;
+    }
+    const auto b0 = static_cast<unsigned char>(text[index]);
+    if (b0 < 0x80) {
+        codePoint = b0;
+        ++index;
+        return true;
+    }
+    if ((b0 & 0xE0) == 0xC0 && index + 1 < text.size()) {
+        const auto b1 = static_cast<unsigned char>(text[index + 1]);
+        if ((b1 & 0xC0) == 0x80) {
+            codePoint = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+            index += 2;
+            return true;
+        }
+    } else if ((b0 & 0xF0) == 0xE0 && index + 2 < text.size()) {
+        const auto b1 = static_cast<unsigned char>(text[index + 1]);
+        const auto b2 = static_cast<unsigned char>(text[index + 2]);
+        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+            codePoint = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+            index += 3;
+            return true;
+        }
+    } else if ((b0 & 0xF8) == 0xF0 && index + 3 < text.size()) {
+        const auto b1 = static_cast<unsigned char>(text[index + 1]);
+        const auto b2 = static_cast<unsigned char>(text[index + 2]);
+        const auto b3 = static_cast<unsigned char>(text[index + 3]);
+        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+            codePoint = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+            index += 4;
+            return true;
+        }
+    }
+    codePoint = b0;
+    ++index;
+    return true;
+}
+
+} // namespace
+
+WritingDirection writingDirectionForLanguage(const std::string &languageCode) {
+    const std::string prefix = lowercaseLanguagePrefix(languageCode);
+    if (prefix == "fa" || prefix == "ar" || prefix == "he" || prefix == "iw" ||
+        prefix == "ur" || prefix == "ps" || prefix == "ckb" || prefix == "ku" ||
+        prefix == "sd" || prefix == "ug" || prefix == "yi" || prefix == "dv" ||
+        prefix == "syr" || prefix == "azb" || prefix == "lrc" || prefix == "mzn" ||
+        prefix == "glk" || prefix == "prs" || prefix == "bal") {
+        return WritingDirection::rightToLeft;
+    }
+    return WritingDirection::leftToRight;
+}
+
+WritingDirection naturalWritingDirection(const std::string &text) {
+    std::size_t index = 0;
+    std::uint32_t v = 0;
+    while (decodeNextUtf8(text, index, v)) {
+        if (v == 0x0A || v == 0x0D || v == 0x20 || v == 0x09 || v == 0xFFFC) {
+            continue;
+        }
+        if ((v >= 0x0590 && v <= 0x08FF) || (v >= 0xFB1D && v <= 0xFDFF) || (v >= 0xFE70 && v <= 0xFEFF)) {
+            return WritingDirection::rightToLeft;
+        }
+        if ((v >= 0x0041 && v <= 0x005A) || (v >= 0x0061 && v <= 0x007A) ||
+            (v >= 0x00C0 && v <= 0x024F) || (v >= 0x0370 && v <= 0x03FF) ||
+            (v >= 0x0400 && v <= 0x052F) || (v >= 0x3040 && v <= 0x9FFF) ||
+            (v >= 0xAC00 && v <= 0xD7AF)) {
+            return WritingDirection::leftToRight;
+        }
+    }
+    return WritingDirection::unspecified;
+}
+
+bool isParagraphEmpty(const std::string &text) {
+    for (unsigned char ch : text) {
+        if (ch != '\n' && ch != '\r') {
+            return false;
+        }
+    }
+    return true;
+}
+
 ShortcutAction formattingShortcutAction(const std::string &key, bool primary, bool shift, bool option,
                                         bool control) {
     if (!primary || option || control) {
