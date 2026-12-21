@@ -713,7 +713,7 @@ struct ContentView: View {
                         commandRelay: commandRelay,
                         onDocumentChanged: scheduleNotesRefresh,
                         onSelectNote: selectNote,
-                        toggleNotes: { showsNotes.toggle() },
+                        toggleNotes: { setNotesVisible(!showsNotes) },
                         setNotesVisible: setNotesVisible
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -785,6 +785,12 @@ struct ContentView: View {
         }
         .onChange(of: showingRecentlyDeleted) { _, isShowing in
             if isShowing {
+                cancelHoverReveal()
+                cancelHoverClose()
+                hoverRevealOpened = false
+                if !showsNotes {
+                    showsNotes = true
+                }
                 if hasLoadedLibrary {
                     refreshDeletedNotes()
                 } else {
@@ -804,6 +810,8 @@ struct ContentView: View {
                 if !hasLoadedLibrary {
                     scheduleLibraryLoad()
                 }
+            } else if showingRecentlyDeleted {
+                showsNotes = true
             } else {
                 hoverRevealOpened = false
             }
@@ -812,7 +820,7 @@ struct ContentView: View {
             guard !enabled else { return }
             cancelHoverClose()
             cancelHoverReveal()
-            if hoverRevealOpened {
+            if hoverRevealOpened && !showingRecentlyDeleted {
                 hoverRevealOpened = false
                 showsNotes = false
             }
@@ -831,7 +839,7 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willStartLiveResizeNotification)) { _ in
             isWindowResizing = true
             cancelHoverReveal()
-            if hoverRevealOpened {
+            if hoverRevealOpened && !showingRecentlyDeleted {
                 hoverRevealOpened = false
                 showsNotes = false
             }
@@ -991,6 +999,7 @@ struct ContentView: View {
         cancelHoverReveal()
         cancelHoverClose()
         hoverRevealOpened = false
+        if showingRecentlyDeleted && !visible { return }
         guard showsNotes != visible else { return }
         withAnimation(sidebarAnimation) {
             showsNotes = visible
@@ -1008,14 +1017,14 @@ struct ContentView: View {
     /// panel's edge or opening a context menu does not flicker it shut.
     /// A manually opened panel is never touched.
     private func scheduleHoverClose() {
-        guard hoverRevealOpened, !pointerInRevealRegion else { return }
+        guard hoverRevealOpened, !showingRecentlyDeleted, !pointerInRevealRegion else { return }
         hoverCloseTask?.cancel()
         hoverCloseTask = Task { @MainActor in
             while !Task.isCancelled {
                 // Long enough for the slide-in animation to finish, so a quick
                 // move from the edge into the panel always lands first.
                 try? await Task.sleep(for: .milliseconds(500))
-                guard !Task.isCancelled, hoverRevealOpened else { return }
+                guard !Task.isCancelled, hoverRevealOpened, !showingRecentlyDeleted else { return }
                 if pointerInRevealRegion { return }
                 if isMenuTracking || isRenamingNote { continue }
                 hoverRevealOpened = false

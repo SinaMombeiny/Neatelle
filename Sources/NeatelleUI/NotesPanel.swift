@@ -292,6 +292,7 @@ struct NotesPanel: View {
         .foregroundStyle(Color.primary.opacity(isHoveringBackToNotes ? 0.96 : 0.78))
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
+        .contentShape(Capsule())
 
         if #available(macOS 26.0, *) {
             Button {
@@ -303,6 +304,7 @@ struct NotesPanel: View {
                 label
             }
             .buttonStyle(.plain)
+            .contentShape(Capsule())
             .glassEffect(.regular.interactive(), in: .capsule)
             .onHover { isHoveringBackToNotes = $0 }
         } else {
@@ -321,6 +323,7 @@ struct NotesPanel: View {
                     }
             }
             .buttonStyle(.plain)
+            .contentShape(Capsule())
             .onHover { isHoveringBackToNotes = $0 }
         }
     }
