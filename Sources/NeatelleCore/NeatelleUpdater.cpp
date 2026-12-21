@@ -423,7 +423,7 @@ void checkForUpdatesWorker(bool silent) {
 
         if (silent && !askUpdatePermission(
                 "Update Available",
-                "Neatelle " + release->tag + " is available. Would you like to update now?")) {
+                "Neatelle " + release->tag + " is available. Would you like to update now?\n\nNeatelle will restart when the update is complete.")) {
             std::error_code error;
             std::filesystem::remove_all(staging, error);
             std::lock_guard lock(updaterMutex);
