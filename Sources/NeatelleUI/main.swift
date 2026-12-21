@@ -611,7 +611,24 @@ private struct EdgeHoverView: NSViewRepresentable {
     }
 }
 
+private struct SidebarWidth: AnimatableModifier {
+    var width: CGFloat
+    nonisolated var animatableData: CGFloat {
+        get { width }
+        set { width = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .frame(width: max(0, width), alignment: .leading)
+            .clipped()
+    }
+}
+
 struct ContentView: View {
+    private var sidebarAnimation: Animation {
+        .timingCurve(0.22, 0.8, 0.25, 1, duration: 0.26)
+    }
     @State private var documentRevision = 0
     @State private var notes: [NoteSummary] = []
     @State private var deletedNotes: [DeletedNoteSummary] = []
@@ -645,8 +662,7 @@ struct ContentView: View {
             let sidebarWidth = min(310.0, geometry.size.width * 0.36)
 
             HStack(spacing: 0) {
-                if showsNotes {
-                    NotesPanel(
+                NotesPanel(
                         notes: notes,
                         deletedNotes: deletedNotes,
                         activeNote: activeNote,
@@ -672,13 +688,14 @@ struct ContentView: View {
                         pointerInPanel = hovering
                         if hovering { cancelHoverClose() } else { scheduleHoverClose() }
                     }
-                    .transition(.move(edge: .leading).combined(with: .opacity))
-
-                    Rectangle()
-                        .fill(Color.primary.opacity(0.08))
-                        .frame(width: 1)
-                        .transition(.opacity)
-                }
+                    .overlay(alignment: .trailing) {
+                        Rectangle()
+                            .fill(Color.primary.opacity(0.08))
+                            .frame(width: 1)
+                    }
+                    .modifier(SidebarWidth(width: showsNotes ? sidebarWidth + 1 : 0))
+                    .allowsHitTesting(showsNotes)
+                    .accessibilityHidden(!showsNotes)
 
                 ZStack {
                     EditorTextView(
@@ -700,6 +717,7 @@ struct ContentView: View {
                         setNotesVisible: setNotesVisible
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transaction { $0.animation = nil }
                     .overlay(alignment: .top) {
                         editorEdgeFade(edge: .top, height: isFullScreen ? 44 : 58)
                             .background { ArrowCursorResetView() }
@@ -728,7 +746,7 @@ struct ContentView: View {
             }
             .ignoresSafeArea(.container, edges: .top)
             .background(colorScheme == .dark ? Color.black : Color.white)
-            .animation(.spring(response: 0.32, dampingFraction: 1.0), value: showsNotes)
+            .animation(sidebarAnimation, value: showsNotes)
             .overlay(alignment: .leading) {
                 if preferences.edgeRevealNotes {
                     EdgeHoverView { hovering in
@@ -974,7 +992,7 @@ struct ContentView: View {
         cancelHoverClose()
         hoverRevealOpened = false
         guard showsNotes != visible else { return }
-        withAnimation(.spring(response: 0.32, dampingFraction: 1.0)) {
+        withAnimation(sidebarAnimation) {
             showsNotes = visible
         }
     }
@@ -1379,6 +1397,7 @@ private final class DeletedNotePreviewScrollView: NSScrollView {
     private var lastVerticalInset: CGFloat = -1
 
     override func layout() {
+        var needsTextRepaint = false
         if let textView = documentView as? NSTextView, bounds.width > 0,
            abs(bounds.width - lastWidth) > 0.5
             || abs(editorMaxWidth - lastMaxWidth) > 0.5
@@ -1389,8 +1408,12 @@ private final class DeletedNotePreviewScrollView: NSScrollView {
             let targetWidth = min(max(0, bounds.width - 96), editorMaxWidth)
             let horizontalInset = floor(max(48, (bounds.width - targetWidth) / 2))
             textView.textContainerInset = NSSize(width: horizontalInset, height: floor(verticalInset))
+            needsTextRepaint = true
         }
         super.layout()
+        if needsTextRepaint, let textView = documentView as? NSTextView {
+            textView.setNeedsDisplay(textView.visibleRect)
+        }
     }
 }
 

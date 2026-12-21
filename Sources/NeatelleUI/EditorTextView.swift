@@ -260,6 +260,7 @@ private final class EditorLayoutManager: NSLayoutManager {
     }
 }
 
+
 final class EditorScrollView: NSScrollView {
     var editorMaxWidth: CGFloat = 760 {
         didSet {
@@ -280,10 +281,9 @@ final class EditorScrollView: NSScrollView {
     }
 
     private struct ScrollAnchor {
-        let charIndex: Int
-        let offsetInLine: CGFloat
-        let atTop: Bool
-        let originX: CGFloat
+        let origin: NSPoint
+        let characterIndex: Int?
+        let offsetFromLine: CGFloat
     }
 
     private var lastLayoutBoundsWidth: CGFloat = -1
@@ -291,17 +291,15 @@ final class EditorScrollView: NSScrollView {
     private var lastAppliedVerticalInset: CGFloat = -1
     private var isSuppressingAutoScroll = false
     var setNotesVisible: ((Bool) -> Void)?
+
     private var swipeState = NeatelleCore.NotesSwipeState()
     /// Pinned while the editor width changes (sidebar toggle, window resize).
-    /// AppKit issues its own scrolls during the reflow; without a pin each of
-    /// them overwrote the saved position and the viewport ratcheted upwards.
+    /// AppKit issues its own scrolls and NSClipView clamps during reflow;
+    /// pinning holds the anchor line steady until layout settles.
     private var pinnedScrollAnchor: ScrollAnchor?
     private var pinReleaseTask: Task<Void, Never>?
+    var isScrollPinned: Bool { pinnedScrollAnchor != nil }
 
-    /// Pins the current top-of-viewport position for the duration of a width
-    /// change. AppKit keeps attempting scrolls (and layout) after the animation
-    /// itself ends, so the release is debounced by that activity instead of a
-    /// fixed delay: the pin lives until things have been quiet for a moment.
     private func pinScrollAnchor() {
         if pinnedScrollAnchor == nil {
             pinnedScrollAnchor = makeScrollAnchor()
@@ -313,8 +311,19 @@ final class EditorScrollView: NSScrollView {
         pinReleaseTask?.cancel()
         pinReleaseTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            self?.pinnedScrollAnchor = nil
+            guard !Task.isCancelled, let self else { return }
+            let hadPin = self.pinnedScrollAnchor != nil
+            self.pinnedScrollAnchor = nil
+            if hadPin {
+                let clipView = self.contentView
+                let constrained = clipView.constrainBoundsRect(clipView.bounds)
+                guard constrained.origin.x.isFinite, constrained.origin.y.isFinite else { return }
+                if abs(constrained.origin.x - clipView.bounds.origin.x) > 0.25
+                    || abs(constrained.origin.y - clipView.bounds.origin.y) > 0.25 {
+                    clipView.setBoundsOrigin(constrained.origin)
+                    self.reflectScrolledClipView(clipView)
+                }
+            }
         }
     }
 
@@ -326,45 +335,59 @@ final class EditorScrollView: NSScrollView {
         pinnedScrollAnchor = nil
     }
 
-    /// NSTextView reveals its insertion point as soon as its width changes, and
-    /// rewrapping changes total document height. Capture the top visible
-    /// character (and offset within its line) so `layout()` keeps the reader
-    /// pinned to the exact same line across resize/sidebar animations.
+    /// Capture the top visible character (and exact offset within its line)
+    /// before width/container invalidation so reflow keeps the same reading
+    /// position anchored across resize and sidebar animations.
     private func makeScrollAnchor() -> ScrollAnchor {
         let origin = contentView.bounds.origin
-        if origin.y <= 1 {
-            return ScrollAnchor(charIndex: 0, offsetInLine: 0, atTop: true, originX: origin.x)
+        guard origin.y > 0.5,
+              let textView = documentView as? NSTextView,
+              let storage = textView.textStorage, storage.length > 0,
+              let manager = textView.layoutManager,
+              let container = textView.textContainer else {
+            return ScrollAnchor(origin: origin, characterIndex: nil, offsetFromLine: 0)
         }
-        guard let textView = documentView as? NSTextView,
-              let storage = textView.textStorage,
-              storage.length > 0,
-              let layoutManager = textView.layoutManager,
-              let textContainer = textView.textContainer else {
-            return ScrollAnchor(charIndex: 0, offsetInLine: 0, atTop: true, originX: origin.x)
+        let visibleTop = textView.convert(contentView.bounds, from: contentView).minY
+        let visibleContainerRect = NSRect(
+            x: 0,
+            y: max(0, visibleTop - textView.textContainerOrigin.y),
+            width: max(1, container.containerSize.width),
+            height: max(1, contentView.bounds.height)
+        )
+        manager.ensureLayout(forBoundingRect: visibleContainerRect, in: container)
+        guard manager.numberOfGlyphs > 0 else {
+            return ScrollAnchor(origin: origin, characterIndex: nil, offsetFromLine: 0)
         }
-        let containerOrigin = textView.textContainerOrigin
-        let probeX = textContainer.lineFragmentPadding + 1
-        let topPoint = NSPoint(x: probeX, y: max(0, origin.y - containerOrigin.y))
-        let visibleContainerRect = contentView.bounds.offsetBy(dx: -containerOrigin.x, dy: -containerOrigin.y)
-        layoutManager.ensureLayout(forBoundingRect: visibleContainerRect, in: textContainer)
-        guard layoutManager.numberOfGlyphs > 0 else {
-            return ScrollAnchor(charIndex: 0, offsetInLine: 0, atTop: true, originX: origin.x)
-        }
-        let glyphIndex = layoutManager.glyphIndex(for: topPoint, in: textContainer)
-        let clampedGlyph = min(glyphIndex, layoutManager.numberOfGlyphs - 1)
-        let lineRect = layoutManager.lineFragmentRect(forGlyphAt: clampedGlyph, effectiveRange: nil)
-        let charIndex = layoutManager.characterIndexForGlyph(at: clampedGlyph)
+        let point = NSPoint(x: container.lineFragmentPadding + 1,
+                            y: max(0, visibleTop - textView.textContainerOrigin.y))
+        let glyph = manager.glyphIndex(for: point, in: container)
+        let index = min(glyph, manager.numberOfGlyphs - 1)
+        let line = manager.lineFragmentRect(forGlyphAt: index, effectiveRange: nil)
+        let character = min(manager.characterIndexForGlyph(at: index), storage.length - 1)
         return ScrollAnchor(
-            charIndex: min(max(0, charIndex), storage.length - 1),
-            offsetInLine: topPoint.y - lineRect.minY,
-            atTop: false,
-            originX: origin.x
+            origin: origin,
+            characterIndex: character,
+            offsetFromLine: visibleTop - (textView.textContainerOrigin.y + line.minY)
         )
     }
 
     override func setFrameSize(_ newSize: NSSize) {
-        if abs(newSize.width - frame.width) > 0.5 {
+        let widthChanged = abs(newSize.width - frame.width) > 0.5
+        let markdownTextView = documentView as? MarkdownTextView
+        if widthChanged {
             pinScrollAnchor()
+        }
+        let wasSuppressing = isSuppressingAutoScroll
+        let wasTextSuppressing = markdownTextView?.isSuppressingAutoScroll ?? false
+        if widthChanged {
+            isSuppressingAutoScroll = true
+            markdownTextView?.isSuppressingAutoScroll = true
+        }
+        defer {
+            if widthChanged {
+                isSuppressingAutoScroll = wasSuppressing
+                markdownTextView?.isSuppressingAutoScroll = wasTextSuppressing
+            }
         }
         super.setFrameSize(newSize)
     }
@@ -408,13 +431,7 @@ final class EditorScrollView: NSScrollView {
     }
 
     override func scroll(_ clipView: NSClipView, to point: NSPoint) {
-        if isSuppressingAutoScroll {
-            return
-        }
-        // Ignore AppKit's own scrolls while a width change is being pinned;
-        // keep the pin alive while it keeps trying.
-        if pinnedScrollAnchor != nil {
-            schedulePinRelease()
+        if isSuppressingAutoScroll || pinnedScrollAnchor != nil {
             return
         }
         super.scroll(clipView, to: point)
@@ -441,12 +458,8 @@ final class EditorScrollView: NSScrollView {
         )
         guard needsResizeUpdate else {
             super.layout()
-            // AppKit keeps adjusting the viewport across several layout passes
-            // after a width change; snap back to the pinned position on every
-            // one of them until the activity settles.
             if let anchor = pinnedScrollAnchor {
                 restore(anchor, in: textView)
-                schedulePinRelease()
             }
             return
         }
@@ -456,28 +469,38 @@ final class EditorScrollView: NSScrollView {
         }
         let anchor = pinnedScrollAnchor
         let markdownTextView = textView as? MarkdownTextView
+        let wasSuppressing = isSuppressingAutoScroll
+        let wasTextSuppressing = markdownTextView?.isSuppressingAutoScroll ?? false
         isSuppressingAutoScroll = true
         markdownTextView?.isSuppressingAutoScroll = true
         defer {
-            isSuppressingAutoScroll = false
-            markdownTextView?.isSuppressingAutoScroll = false
+            isSuppressingAutoScroll = wasSuppressing
+            markdownTextView?.isSuppressingAutoScroll = wasTextSuppressing
         }
 
         lastLayoutBoundsWidth = width
         lastAppliedMaxWidth = editorMaxWidth
         lastAppliedVerticalInset = verticalInset
 
-        let targetWidth = min(max(0, width - 96), editorMaxWidth)
+        // Integer-point-align wrapping width and side insets to eliminate
+        // subpixel glyph shimmer and line-wrap hysteresis during animation.
+        let targetWidth = floor(min(max(0, width - 96), editorMaxWidth))
         let horizontalInset = floor(max(48, (width - targetWidth) / 2))
         let alignedVerticalInset = floor(verticalInset)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        // Apply insets BEFORE super.layout() so TextKit rewraps once per frame
-        // instead of drawing with stale insets and immediately invalidating.
+        // Apply insets and container width before super.layout() so TextKit
+        // rewraps once per frame instead of laying out at stale geometry.
         if abs(textView.textContainerInset.width - horizontalInset) > 0.01
             || abs(textView.textContainerInset.height - alignedVerticalInset) > 0.01 {
             textView.textContainerInset = NSSize(width: horizontalInset, height: alignedVerticalInset)
+        }
+        if let container = textView.textContainer {
+            let containerWidth = max(1, targetWidth)
+            if abs(container.size.width - containerWidth) > 0.01 {
+                container.containerSize = NSSize(width: containerWidth, height: container.size.height)
+            }
         }
         super.layout()
         if let anchor {
@@ -487,35 +510,59 @@ final class EditorScrollView: NSScrollView {
         CATransaction.commit()
     }
 
-    /// Puts the viewport back on the anchor's line, after any layout or
-    /// AppKit-driven scrolling. The x origin also returns to where the reader
-    /// left it, which matters for horizontal code scrolling.
+    /// Puts the viewport back on the anchor's line after layout changes.
+    /// Ensures layout for both the anchor line and the visible rect before
+    /// restoring bounds origin so no lines render blank during reflow and
+    /// stale textView.bounds.height never clamps the scroll upward.
     private func restore(_ anchor: ScrollAnchor, in textView: NSTextView) {
         let clipView = contentView
-        let targetY: CGFloat
-        var docHeight = textView.bounds.height
-
-        if anchor.atTop {
-            targetY = 0
-        } else if let storage = textView.textStorage, storage.length > 0,
-                  let layoutManager = textView.layoutManager {
-            let safeChar = min(max(0, anchor.charIndex), storage.length - 1)
-            let newGlyph = layoutManager.glyphIndexForCharacter(at: safeChar)
-            guard layoutManager.numberOfGlyphs > 0 else { return }
-            let clampedGlyph = min(newGlyph, layoutManager.numberOfGlyphs - 1)
-            layoutManager.ensureLayout(forGlyphRange: NSRange(location: clampedGlyph, length: 1))
-            let lineRect = layoutManager.lineFragmentRect(forGlyphAt: clampedGlyph, effectiveRange: nil)
-            targetY = lineRect.minY + textView.textContainerOrigin.y + anchor.offsetInLine
-            docHeight = max(docHeight, ceil(targetY + clipView.bounds.height))
-        } else {
-            targetY = clipView.bounds.origin.y
+        var targetY = anchor.origin.y
+        if let character = anchor.characterIndex,
+           let storage = textView.textStorage, storage.length > 0,
+           let manager = textView.layoutManager,
+           let container = textView.textContainer {
+            let safeChar = min(character, storage.length - 1)
+            // Lay out from the start through the anchor so non-contiguous
+            // layout never returns a stale/estimated lineFragmentRect.minY.
+            manager.ensureLayout(forCharacterRange: NSRange(location: 0, length: safeChar + 1))
+            let glyph = manager.glyphIndexForCharacter(at: safeChar)
+            if glyph < manager.numberOfGlyphs {
+                let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                let point = NSPoint(x: 0, y: line.minY + textView.textContainerOrigin.y + anchor.offsetFromLine)
+                targetY = clipView.convert(point, from: textView).y
+            }
+            let visibleRectAtTarget = NSRect(
+                x: 0,
+                y: max(0, targetY - textView.textContainerOrigin.y - 64),
+                width: max(1, container.containerSize.width),
+                height: max(1, clipView.bounds.height + 128)
+            )
+            manager.ensureLayout(forBoundingRect: visibleRectAtTarget, in: container)
         }
-
-        let maxY = max(0, docHeight - clipView.bounds.height)
-        let clampedY = min(max(0, targetY), maxY)
-        if abs(clipView.bounds.origin.x - anchor.originX) > 0.25
+        let docHeight: CGFloat
+        if let manager = textView.layoutManager, let container = textView.textContainer {
+            docHeight = max(
+                textView.bounds.height,
+                manager.usedRect(for: container).maxY + textView.textContainerOrigin.y + textView.textContainerInset.height
+            )
+        } else {
+            docHeight = textView.bounds.height
+        }
+        let safeX = anchor.origin.x.isFinite ? anchor.origin.x : 0
+        let safeTargetY = targetY.isFinite ? targetY : (anchor.origin.y.isFinite ? anchor.origin.y : 0)
+        let safeDocHeight = docHeight.isFinite ? docHeight : 0
+        let safeClipHeight = clipView.bounds.height.isFinite ? clipView.bounds.height : 0
+        let maxY = max(0, safeDocHeight - safeClipHeight)
+        let clampedY = min(max(0, safeTargetY), maxY)
+        guard clampedY.isFinite else { return }
+        if textView.frame.height + 0.5 < safeDocHeight {
+            var frame = textView.frame
+            frame.size.height = ceil(safeDocHeight)
+            textView.frame = frame
+        }
+        if abs(clipView.bounds.origin.x - safeX) > 0.25
             || abs(clipView.bounds.origin.y - clampedY) > 0.25 {
-            clipView.setBoundsOrigin(NSPoint(x: anchor.originX, y: clampedY))
+            clipView.setBoundsOrigin(NSPoint(x: safeX, y: clampedY))
             reflectScrolledClipView(clipView)
         }
     }
@@ -627,7 +674,7 @@ struct EditorTextView: NSViewRepresentable {
         textView.usesInspectorBar = false
         textView.displaysLinkToolTips = false
         textView.isIncrementalSearchingEnabled = false
-        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.widthTracksTextView = false
         textView.textContainer?.containerSize = NSSize(
             width: scrollView.contentSize.width,
             height: CGFloat.greatestFiniteMagnitude
@@ -2042,14 +2089,14 @@ final class MarkdownTextView: NSTextView {
     }
 
     override func scrollRangeToVisible(_ range: NSRange) {
-        if isSuppressingAutoScroll {
+        if isSuppressingAutoScroll || (enclosingScrollView as? EditorScrollView)?.isScrollPinned == true {
             return
         }
         super.scrollRangeToVisible(range)
     }
 
     override func scrollToVisible(_ rect: NSRect) -> Bool {
-        if isSuppressingAutoScroll {
+        if isSuppressingAutoScroll || (enclosingScrollView as? EditorScrollView)?.isScrollPinned == true {
             return false
         }
         return super.scrollToVisible(rect)
