@@ -103,6 +103,17 @@ final class AppUndoController {
     }
 }
 
+@MainActor
+@Observable
+final class UpdateStatusController {
+    static let shared = UpdateStatusController()
+    var availableVersion: String? = {
+        let version = String(NeatelleCore.availableUpdateVersionString())
+        return version.isEmpty ? nil : version
+    }()
+    private init() {}
+}
+
 @main
 struct NeatelleApp: App {
     @Environment(\.openWindow) private var openWindow
@@ -111,6 +122,7 @@ struct NeatelleApp: App {
     @State private var showsNotes = false
     @State private var undoController = AppUndoController()
     @State private var commandRelay = EditorCommandRelay()
+    @State private var updateStatus = UpdateStatusController.shared
 
     init() {
         UserDefaults.standard.register(defaults: [
@@ -121,6 +133,7 @@ struct NeatelleApp: App {
         NeatelleCore.initializeLogging(std.string(NeatelleLogger.logFileURL.path))
         NeatelleCore.setUpdateMessageCallback(neatelleUpdateMessage)
         NeatelleCore.setUpdatePromptCallback(neatelleUpdatePrompt)
+        NeatelleCore.setUpdateAvailableCallback(neatelleUpdateAvailable)
         _ = NeatelleCore.runInstallerIfNeeded()
         NeatelleCore.initialize()
         NeatelleCore.checkForUpdatesOnLaunch()
@@ -200,7 +213,7 @@ struct NeatelleApp: App {
                 }
             }
             CommandGroup(after: .appSettings) {
-                Button("Check for Updates...") {
+                Button(updateStatus.availableVersion != nil ? "New Update is Available..." : "Check for Updates...") {
                     NeatelleCore.checkForUpdates()
                 }
             }
@@ -1634,7 +1647,7 @@ private func neatelleUpdatePrompt(_ title: UnsafePointer<CChar>?, _ message: Uns
         let alert = NSAlert()
         alert.messageText = alertTitle
         alert.informativeText = alertMessage
-        alert.addButton(withTitle: "Update Now")
+        alert.addButton(withTitle: "Install Update")
         alert.addButton(withTitle: "Later")
         return alert.runModal() == .alertFirstButtonReturn
     }
@@ -1643,5 +1656,16 @@ private func neatelleUpdatePrompt(_ title: UnsafePointer<CChar>?, _ message: Uns
     }
     return DispatchQueue.main.sync {
         MainActor.assumeIsolated { presentPrompt() }
+    }
+}
+
+@_cdecl("NeatelleUpdateAvailable")
+private func neatelleUpdateAvailable(_ version: UnsafePointer<CChar>?) {
+    let raw = version.map(String.init(cString:)) ?? ""
+    let nextVersion: String? = raw.isEmpty ? nil : raw
+    DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+            UpdateStatusController.shared.availableVersion = nextVersion
+        }
     }
 }

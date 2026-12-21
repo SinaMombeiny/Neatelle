@@ -43,8 +43,10 @@ constexpr char kUpdatePackageName[] = "Neatelle-macOS.pkg";
 
 std::mutex updaterMutex;
 bool updaterRunning = false;
+std::string availableUpdateVersion;
 std::atomic<UpdateMessageCallback> messageCallback{nullptr};
 std::atomic<UpdatePromptCallback> promptCallback{nullptr};
+std::atomic<UpdateAvailableCallback> updateAvailableCallback{nullptr};
 
 #if defined(__APPLE__)
 struct CFReleaser {
@@ -409,6 +411,13 @@ void checkForUpdatesWorker(bool silent) {
         const std::string installed = currentVersion();
         if (installed.empty()) throw std::runtime_error("Could not read Neatelle's installed version.");
         if (!isNewer(release->tag, installed)) {
+            {
+                std::lock_guard lock(updaterMutex);
+                availableUpdateVersion.clear();
+            }
+            if (const auto callback = updateAvailableCallback.load()) {
+                callback("");
+            }
             if (!silent) showMessage("Update Neatelle", "Neatelle is already up to date.");
             std::error_code error;
             std::filesystem::remove_all(staging, error);
@@ -417,13 +426,21 @@ void checkForUpdatesWorker(bool silent) {
             return;
         }
 
+        {
+            std::lock_guard lock(updaterMutex);
+            availableUpdateVersion = release->tag;
+        }
+        if (const auto callback = updateAvailableCallback.load()) {
+            callback(release->tag.c_str());
+        }
+
         if (release->packageURL.empty()) {
             throw std::runtime_error("The latest Neatelle release does not include a macOS installer package.");
         }
 
-        if (silent && !askUpdatePermission(
+        if (!askUpdatePermission(
                 "Update Available",
-                "Neatelle " + release->tag + " is available. Would you like to update now?\n\nNeatelle will restart when the update is complete.")) {
+                "Version " + normalizedVersion(release->tag) + " is ready to download and install.\n\nNeatelle will restart once the update is complete.")) {
             std::error_code error;
             std::filesystem::remove_all(staging, error);
             std::lock_guard lock(updaterMutex);
@@ -489,6 +506,15 @@ void setUpdateMessageCallback(UpdateMessageCallback callback) {
 
 void setUpdatePromptCallback(UpdatePromptCallback callback) {
     promptCallback.store(callback);
+}
+
+void setUpdateAvailableCallback(UpdateAvailableCallback callback) {
+    updateAvailableCallback.store(callback);
+}
+
+std::string availableUpdateVersionString() {
+    std::lock_guard lock(updaterMutex);
+    return availableUpdateVersion;
 }
 
 void checkForUpdates() {
