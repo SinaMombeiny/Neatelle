@@ -301,25 +301,44 @@ std::string stripMarkdownForTitle(std::string line) {
     return line;
 }
 
+void truncateUtf8(std::string &value, size_t maxBytes) {
+    if (value.size() <= maxBytes) return;
+    size_t length = maxBytes;
+    while (length > 0 && (static_cast<unsigned char>(value[length]) & 0xC0) == 0x80) {
+        --length;
+    }
+    value.resize(length);
+}
+
 std::string noteDisplayTitle(const Document &note) {
     if (!note.title.empty() && note.title != "Untitled") {
         std::string cleaned = stripMarkdownForTitle(note.title);
         if (!cleaned.empty()) {
-            if (cleaned.size() > 120) cleaned.resize(120);
+            truncateUtf8(cleaned, 120);
             return cleaned;
         }
     }
-    const size_t newline = note.body.find_first_of("\r\n");
-    std::string firstLine = note.body.substr(0, newline);
-    const size_t first = firstLine.find_first_not_of(" \t");
-    if (first != std::string::npos) {
-        firstLine.erase(0, first);
-        const size_t last = firstLine.find_last_not_of(" \t");
-        firstLine.resize(last + 1);
-        std::string cleaned = stripMarkdownForTitle(firstLine);
-        if (!cleaned.empty()) {
-            if (cleaned.size() > 120) cleaned.resize(120);
-            return cleaned;
+    size_t pos = 0;
+    const size_t len = note.body.size();
+    while (pos < len) {
+        const size_t lineEnd = note.body.find_first_of("\r\n", pos);
+        const size_t end = (lineEnd == std::string::npos) ? len : lineEnd;
+        std::string line = note.body.substr(pos, end - pos);
+        const size_t first = line.find_first_not_of(" \t");
+        if (first != std::string::npos) {
+            line.erase(0, first);
+            const size_t last = line.find_last_not_of(" \t");
+            line.resize(last + 1);
+            std::string cleaned = stripMarkdownForTitle(line);
+            if (!cleaned.empty()) {
+                truncateUtf8(cleaned, 120);
+                return cleaned;
+            }
+        }
+        if (lineEnd == std::string::npos) break;
+        pos = lineEnd + 1;
+        if (pos < len && note.body[lineEnd] == '\r' && note.body[pos] == '\n') {
+            ++pos;
         }
     }
     return "New Draft";
@@ -1370,6 +1389,72 @@ bool renameNote(const std::string &identifier, const std::string &newTitle) {
     }
     setCachedNoteSizeLocked(identifier, updatedJson.size());
     updateSummaryCacheLocked(identifier, target, seconds);
+    return true;
+}
+
+bool isNoteBodyEmpty(const std::string &body) {
+    size_t i = 0;
+    const size_t n = body.size();
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(body[i]);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f') {
+            ++i;
+            continue;
+        }
+        // UTF-8 non-breaking space (U+00A0): C2 A0
+        if (c == 0xC2 && i + 1 < n && static_cast<unsigned char>(body[i + 1]) == 0xA0) {
+            i += 2;
+            continue;
+        }
+        // UTF-8 zero-width space (U+200B): E2 80 8B
+        if (c == 0xE2 && i + 2 < n && static_cast<unsigned char>(body[i + 1]) == 0x80 &&
+            static_cast<unsigned char>(body[i + 2]) == 0x8B) {
+            i += 3;
+            continue;
+        }
+        // Any other character (visible text, fenced code block markers, U+FFFC attachment) counts as non-empty.
+        return false;
+    }
+    return true;
+}
+
+bool discardEmptyDraft(const std::string &identifier) {
+    if (!isValidIdentifier(identifier)) return false;
+    std::lock_guard<std::mutex> lock(documentMutex);
+    if (identifier == currentNoteIdentifier) return false;
+    if (summaryCache.size() <= 1) return false;
+
+    const std::string contents = readLatestNoteContentsLocked(identifier);
+    if (!contents.empty()) {
+        const Document note = parseDocument(contents);
+        if (!isNoteBodyEmpty(note.body)) return false;
+    }
+
+    const bool wasPinned = pinnedNoteIdentifiers.erase(identifier) > 0;
+    if (wasPinned) savePinnedNotesLocked();
+
+    const auto path = noteFile(identifier);
+    std::error_code error;
+    {
+        std::lock_guard ioLock(saveIOMutex);
+        {
+            std::lock_guard stateLock(saveStateMutex);
+            retiredNoteIdentifiers.insert(identifier);
+        }
+        error.clear();
+        const bool removed = !std::filesystem::exists(path, error)
+            || (std::filesystem::remove(path, error) && !error);
+        if (!removed) {
+            std::lock_guard stateLock(saveStateMutex);
+            retiredNoteIdentifiers.erase(identifier);
+            return false;
+        }
+        prunePendingNoteJSONLocked(identifier);
+    }
+
+    summaryCache.erase(identifier);
+    removeCachedNoteSizeLocked(identifier);
+    noteLibraryTombstones.insert(identifier);
     return true;
 }
 

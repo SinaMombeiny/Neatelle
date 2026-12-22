@@ -644,6 +644,7 @@ struct EditorTextView: NSViewRepresentable {
     let undoManager: UndoManager
     let commandRelay: EditorCommandRelay
     let onDocumentChanged: () -> Void
+    var onContentEmptyChanged: ((Bool) -> Void)? = nil
     let onSelectNote: (String) -> Void
     let toggleNotes: () -> Void
     let setNotesVisible: (Bool) -> Void
@@ -886,6 +887,15 @@ struct EditorTextView: NSViewRepresentable {
         private var pendingUndoActionName = ""
         private var pendingCoreSyncWorkItem: DispatchWorkItem?
         private var pendingCoreSyncMarkdown: String?
+        private var lastReportedEmpty: Bool?
+
+        private func reportContentEmptyIfNeeded(for markdown: String) {
+            let isEmpty = NeatelleCore.isNoteBodyEmpty(std.string(markdown))
+            if lastReportedEmpty != isEmpty {
+                lastReportedEmpty = isEmpty
+                parent.onContentEmptyChanged?(isEmpty)
+            }
+        }
 
         init(parent: EditorTextView) {
             self.parent = parent
@@ -1136,6 +1146,7 @@ struct EditorTextView: NSViewRepresentable {
             textView.setSelectedRange(NSRange(location: parsed.length, length: 0))
             undoManager?.enableUndoRegistration()
             lastSerializedMarkdown = markdown
+            reportContentEmptyIfNeeded(for: markdown)
             applyVisualStyles(to: textView, isFreshLoad: true)
             applyingMarkdown = false
             return true
@@ -1484,7 +1495,7 @@ struct EditorTextView: NSViewRepresentable {
                 case "strike":
                     next[.strikethroughStyle] = !current ? NSUnderlineStyle.single.rawValue : nil
                 case "inlineCode":
-                    next[.backgroundColor] = !current ? inlineCodeBackgroundColor() : nil
+                    next[.backgroundColor] = nil
                 default: break
                 }
                 let fontSize = effectiveFontSize
@@ -1512,9 +1523,15 @@ struct EditorTextView: NSViewRepresentable {
             applyingMarkdown = true
             storage.beginEditing()
             storage.removeAttribute(attrKey, range: NSRange(location: 0, length: storage.length))
+            let nsString = storage.string as NSString
             for span in updatedSpans where span.kind == kind {
                 let range = NSRange(location: span.start, length: span.length)
-                if range.location >= 0, NSMaxRange(range) <= storage.length {
+                guard range.location >= 0, NSMaxRange(range) <= storage.length else { continue }
+                if kind == "inlineCode" {
+                    for subRange in MarkdownTextView.nonNewlineSubranges(in: nsString, range: range) {
+                        storage.addAttribute(attrKey, value: true, range: subRange)
+                    }
+                } else {
                     storage.addAttribute(attrKey, value: true, range: range)
                 }
             }
@@ -1862,22 +1879,27 @@ struct EditorTextView: NSViewRepresentable {
                 textView.typingAttributes = defaults
                 return
             }
+            let nsString = storage.string as NSString
             let selection = textView.selectedRange()
             let location = min(max(selection.location, 0), storage.length)
             let probe = location == storage.length ? location - 1 : location
+            let caretParagraph = nsString.paragraphRange(for: NSRange(location: location, length: 0))
+            let isCaretParagraphEmpty = KeyboardInputDirection.isParagraphEmpty(in: nsString, paragraphRange: caretParagraph)
+            let probeChar = nsString.character(at: probe)
+            let probeIsNewline = (probeChar == 10 || probeChar == 13)
 
             let bold = storage.attribute(.neatelleBold, at: probe, effectiveRange: nil) as? Bool ?? false
             let italic = storage.attribute(.neatelleItalic, at: probe, effectiveRange: nil) as? Bool ?? false
             let underline = storage.attribute(.neatelleUnderline, at: probe, effectiveRange: nil) as? Bool ?? false
             let strike = storage.attribute(.neatelleStrike, at: probe, effectiveRange: nil) as? Bool ?? false
-            let inlineCode = storage.attribute(.neatelleInlineCode, at: probe, effectiveRange: nil) as? Bool ?? false
+            let inlineCode = !isCaretParagraphEmpty && !probeIsNewline && (storage.attribute(.neatelleInlineCode, at: probe, effectiveRange: nil) as? Bool ?? false)
             let heading = storage.attribute(.neatelleHeading, at: probe, effectiveRange: nil) as? Int ?? 0
 
             if bold { defaults[.neatelleBold] = true }
             if italic { defaults[.neatelleItalic] = true }
             if underline { defaults[.neatelleUnderline] = true; defaults[.underlineStyle] = NSUnderlineStyle.single.rawValue }
             if strike { defaults[.neatelleStrike] = true; defaults[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-            if inlineCode { defaults[.neatelleInlineCode] = true; defaults[.backgroundColor] = inlineCodeBackgroundColor() }
+            if inlineCode { defaults[.neatelleInlineCode] = true }
             if heading > 0 { defaults[.neatelleHeading] = heading }
 
             defaults[.font] = fontFor(baseFont: baseFont, baseFontSize: effectiveFontSize,
@@ -1898,10 +1920,7 @@ struct EditorTextView: NSViewRepresentable {
                                                    weight: .regular)
                 defaults[.foregroundColor] = ink
             }
-            let nsString = storage.string as NSString
-            let safeLoc = min(max(selection.location, 0), nsString.length)
-            let caretParagraph = nsString.paragraphRange(for: NSRange(location: safeLoc, length: 0))
-            if KeyboardInputDirection.isParagraphEmpty(in: nsString, paragraphRange: caretParagraph) {
+            if isCaretParagraphEmpty {
                 defaults[.paragraphStyle] = self.paragraphStyle(for: currentKeyboardDirection)
             } else if let existingStyle = storage.attribute(.paragraphStyle, at: probe, effectiveRange: nil) as? NSParagraphStyle {
                 defaults[.paragraphStyle] = self.paragraphStyle(for: existingStyle.baseWritingDirection)
@@ -1953,6 +1972,7 @@ struct EditorTextView: NSViewRepresentable {
             }
 
             var updates: [(NSRange, [NSAttributedString.Key: Any])] = []
+            var inlineCodeNewlineRemovals: [NSRange] = []
             storage.enumerateAttributes(in: targetRange, options: []) { attrs, range, _ in
                 let direction = directionFor(location: range.location)
                 let runStyle = direction == .rightToLeft ? rtlStyle : ltrStyle
@@ -1969,17 +1989,43 @@ struct EditorTextView: NSViewRepresentable {
                     return
                 }
 
+                if inlineCode {
+                    let subRanges = MarkdownTextView.nonNewlineSubranges(in: nsString, range: range)
+                    let nonNewlineCoversAll = subRanges.count == 1 && subRanges[0] == range
+                    if !nonNewlineCoversAll {
+                        let newlineRanges = MarkdownTextView.newlineSubranges(in: nsString, range: range)
+                        inlineCodeNewlineRemovals.append(contentsOf: newlineRanges)
+                        let plainAttrs = direction == .rightToLeft ? rtlPlainAttrs : ltrPlainAttrs
+                        for nlRange in newlineRanges {
+                            updates.append((nlRange, plainAttrs))
+                        }
+                    }
+                    var codeRunUpdates: [NSAttributedString.Key: Any] = [
+                        .font: fontFor(baseFont: baseFont, baseFontSize: baseFontSize,
+                                       heading: heading, bold: bold, italic: italic, inlineCode: true),
+                        .foregroundColor: hasLink ? link : codeInk,
+                        .paragraphStyle: runStyle
+                    ]
+                    if underline || hasLink {
+                        codeRunUpdates[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                    }
+                    if strike {
+                        codeRunUpdates[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                    }
+                    for subRange in subRanges {
+                        updates.append((subRange, codeRunUpdates))
+                    }
+                    return
+                }
+
                 var runUpdates: [NSAttributedString.Key: Any] = [
-                    .font: (bold || italic || heading > 0 || inlineCode)
+                    .font: (bold || italic || heading > 0)
                         ? fontFor(baseFont: baseFont, baseFontSize: baseFontSize,
-                                  heading: heading, bold: bold, italic: italic, inlineCode: inlineCode)
+                                  heading: heading, bold: bold, italic: italic, inlineCode: false)
                         : baseFont,
                     .foregroundColor: ink,
                     .paragraphStyle: runStyle
                 ]
-                if inlineCode {
-                    runUpdates[.foregroundColor] = codeInk
-                }
                 if underline {
                     runUpdates[.underlineStyle] = NSUnderlineStyle.single.rawValue
                 }
@@ -1991,6 +2037,9 @@ struct EditorTextView: NSViewRepresentable {
                     runUpdates[.underlineStyle] = NSUnderlineStyle.single.rawValue
                 }
                 updates.append((range, runUpdates))
+            }
+            for nlRange in inlineCodeNewlineRemovals {
+                storage.removeAttribute(.neatelleInlineCode, range: nlRange)
             }
             for (range, runUpdates) in updates {
                 storage.addAttributes(runUpdates, range: range)
@@ -2073,6 +2122,7 @@ struct EditorTextView: NSViewRepresentable {
             guard let storage = textView.textStorage else { return }
             let markdown = serializedMarkdown ?? MarkdownPresentationAdapter.serialize(storage)
             lastSerializedMarkdown = markdown
+            reportContentEmptyIfNeeded(for: markdown)
             scheduleCoreSync(markdown: markdown)
         }
 
@@ -2187,6 +2237,7 @@ struct EditorTextView: NSViewRepresentable {
             let restoredRange = NSRange(location: location, length: selectionLength)
             target.setSelectedRange(restoredRange)
             lastSerializedMarkdown = restoredMarkdown
+            reportContentEmptyIfNeeded(for: restoredMarkdown)
             scheduleCoreSync(markdown: restoredMarkdown)
             applyVisualStyles(to: target)
             target.didChangeText()
@@ -2297,6 +2348,52 @@ final class MarkdownTextView: NSTextView {
         syncCodeBlockViews()
     }
 
+    static func nonNewlineSubranges(in text: NSString, range: NSRange) -> [NSRange] {
+        let end = min(NSMaxRange(range), text.length)
+        var result: [NSRange] = []
+        var runStart: Int?
+        var i = max(0, range.location)
+        while i < end {
+            let ch = text.character(at: i)
+            if ch == 10 || ch == 13 {
+                if let start = runStart {
+                    result.append(NSRange(location: start, length: i - start))
+                    runStart = nil
+                }
+            } else if runStart == nil {
+                runStart = i
+            }
+            i += 1
+        }
+        if let start = runStart {
+            result.append(NSRange(location: start, length: end - start))
+        }
+        return result
+    }
+
+    static func newlineSubranges(in text: NSString, range: NSRange) -> [NSRange] {
+        let end = min(NSMaxRange(range), text.length)
+        var result: [NSRange] = []
+        var runStart: Int?
+        var i = max(0, range.location)
+        while i < end {
+            let ch = text.character(at: i)
+            if ch == 10 || ch == 13 {
+                if runStart == nil {
+                    runStart = i
+                }
+            } else if let start = runStart {
+                result.append(NSRange(location: start, length: i - start))
+                runStart = nil
+            }
+            i += 1
+        }
+        if let start = runStart {
+            result.append(NSRange(location: start, length: end - start))
+        }
+        return result
+    }
+
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
         guard let storage = textStorage, let layoutManager, let textContainer, storage.length > 0 else { return }
@@ -2310,19 +2407,23 @@ final class MarkdownTextView: NSTextView {
         let visibleRange = layoutManager.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
         guard visibleRange.length > 0 else { return }
 
+        let nsString = storage.string as NSString
         storage.enumerateAttribute(.neatelleInlineCode, in: visibleRange) { value, charRange, _ in
             guard (value as? Bool) == true, charRange.length > 0 else { return }
-            let glyphRange = layoutManager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
-            layoutManager.enumerateLineFragments(forGlyphRange: glyphRange) { _, _, _, lineGlyphRange, _ in
-                let segmentGlyphs = NSIntersectionRange(glyphRange, lineGlyphRange)
-                guard segmentGlyphs.length > 0 else { return }
-                var pillRect = layoutManager.boundingRect(forGlyphRange: segmentGlyphs, in: textContainer)
-                    .offsetBy(dx: origin.x, dy: origin.y)
-                pillRect = pillRect.insetBy(dx: -2.5, dy: 0.5)
-                guard pillRect.intersects(rect) else { return }
-                let path = NSBezierPath(roundedRect: pillRect, xRadius: 4, yRadius: 4)
-                pillFill.setFill()
-                path.fill()
+            for subRange in Self.nonNewlineSubranges(in: nsString, range: charRange) {
+                let glyphRange = layoutManager.glyphRange(forCharacterRange: subRange, actualCharacterRange: nil)
+                guard glyphRange.length > 0 else { continue }
+                layoutManager.enumerateLineFragments(forGlyphRange: glyphRange) { _, _, _, lineGlyphRange, _ in
+                    let segmentGlyphs = NSIntersectionRange(glyphRange, lineGlyphRange)
+                    guard segmentGlyphs.length > 0 else { return }
+                    var pillRect = layoutManager.boundingRect(forGlyphRange: segmentGlyphs, in: textContainer)
+                        .offsetBy(dx: origin.x, dy: origin.y)
+                    pillRect = pillRect.insetBy(dx: -2.5, dy: 0.5)
+                    guard pillRect.intersects(rect) else { return }
+                    let path = NSBezierPath(roundedRect: pillRect, xRadius: 4, yRadius: 4)
+                    pillFill.setFill()
+                    path.fill()
+                }
             }
         }
     }

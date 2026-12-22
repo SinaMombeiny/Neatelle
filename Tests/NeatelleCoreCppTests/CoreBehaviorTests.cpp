@@ -560,6 +560,124 @@ void testSidebarTitleStripsInlineMarkupAndOrphanTags() {
     restoreHome(home);
 }
 
+/// Inline Monostyled spans around Enter/newlines must never wrap newlines or
+/// emit empty backticks, and must stay separate from fenced code blocks.
+void testMonostyledAroundNewlinesRoundTripsCleanly() {
+    const std::string text = "\n\n\nNot verified here\n\nNext line";
+    NeatelleCore::SpanVector spans = {
+        {0, static_cast<std::int64_t>(text.size()), "inlineCode", ""}
+    };
+    const std::string serialized = NeatelleCore::serializeMarkdownDoc(text, spans);
+    CHECK(serialized.find("``") == std::string::npos);
+    CHECK(serialized.find("`Not verified here`") != std::string::npos);
+    CHECK(serialized.find("`Next line`") != std::string::npos);
+
+    const auto parsed = NeatelleCore::parseMarkdownDoc(serialized);
+    CHECK(parsed.text == text);
+    for (const auto &span : parsed.spans) {
+        if (span.kind != "inlineCode") continue;
+        const std::string slice = parsed.text.substr(
+            static_cast<std::size_t>(span.start),
+            static_cast<std::size_t>(span.length)
+        );
+        CHECK(!slice.empty());
+        CHECK(slice.find('\n') == std::string::npos);
+        CHECK(slice.find('\r') == std::string::npos);
+    }
+
+    // Fenced code blocks remain distinct from inline Monostyled spans.
+    const std::string withCodeBlock = "`inline`\n```swift\nlet x = 1\n```\n`after`";
+    const auto parsedMixed = NeatelleCore::parseMarkdownDoc(withCodeBlock);
+    int inlineCount = 0;
+    int blockCount = 0;
+    for (const auto &span : parsedMixed.spans) {
+        if (span.kind == "inlineCode") ++inlineCount;
+        if (span.kind == "code") ++blockCount;
+    }
+    CHECK(inlineCount == 2);
+    CHECK(blockCount == 1);
+}
+
+/// Automatic titles must skip leading blank/whitespace-only lines and strip
+/// inline formatting styles before falling back to "New Draft".
+void testSidebarTitleSkipsLeadingBlankLines() {
+    const std::string home = isolatedHome("NeatelleTitleBlankLines");
+    NeatelleCore::initialize();
+
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"", "New Draft"},
+        {"   \t  \n\n  ", "New Draft"},
+        {"\nFull macOS app packaging", "Full macOS app packaging"},
+        {"\n\n\n   Full macOS app packaging  ", "Full macOS app packaging"},
+        {"\r\n\r\n\tTitle after CRLF", "Title after CRLF"},
+        {"\n\n**Bold** and *Italic*", "Bold and Italic"},
+        {"\n\n<u>Underlined</u>", "Underlined"},
+        {"\n\n~~Strikethrough~~", "Strikethrough"},
+        {"\n\n`Monostyled title`", "Monostyled title"},
+        {"\n<u></u>\n   \nActual visible title", "Actual visible title"},
+    };
+    for (const auto &[body, expected] : cases) {
+        NeatelleCore::setBody(body);
+        const auto summary = NeatelleCore::activeNoteSummary();
+        CHECK(summary.title == expected);
+    }
+
+    // Persists across save and re-selecting another note.
+    NeatelleCore::setBody("\n\nPersisted Heading");
+    const std::string firstId = NeatelleCore::activeNoteIdString();
+    NeatelleCore::save();
+    const std::string secondId = NeatelleCore::createNoteString();
+    NeatelleCore::setBody("Other note");
+    NeatelleCore::save();
+    CHECK(NeatelleCore::selectNote(firstId));
+    CHECK(NeatelleCore::activeNoteSummary().title == "Persisted Heading");
+    (void)secondId;
+
+    NeatelleCore::shutdown();
+    restoreHome(home);
+}
+
+/// Empty-note detection treats whitespace-only bodies as empty, preserves
+/// code blocks/attachments as non-empty, and discardEmptyDraft never deletes
+/// the active note or any note with content.
+void testEmptyDraftDetectionAndDiscardSafety() {
+    CHECK(NeatelleCore::isNoteBodyEmpty(""));
+    CHECK(NeatelleCore::isNoteBodyEmpty("   "));
+    CHECK(NeatelleCore::isNoteBodyEmpty("\n\n\t\r\n  "));
+    CHECK(NeatelleCore::isNoteBodyEmpty("\xC2\xA0\xE2\x80\x8B "));
+    CHECK(!NeatelleCore::isNoteBodyEmpty("hello"));
+    CHECK(!NeatelleCore::isNoteBodyEmpty("\n\n  a  "));
+    CHECK(!NeatelleCore::isNoteBodyEmpty("```python\n\n```"));
+    CHECK(!NeatelleCore::isNoteBodyEmpty("\xEF\xBF\xBC")); // U+FFFC attachment
+
+    const std::string home = isolatedHome("NeatelleEmptyDrafts");
+    NeatelleCore::initialize();
+    NeatelleCore::setBody("Existing saved note");
+    NeatelleCore::save();
+    const std::string existingId = NeatelleCore::activeNoteIdString();
+
+    const std::string draftId = NeatelleCore::createNoteString();
+    NeatelleCore::setBody("   \n\n");
+    NeatelleCore::save();
+    // Cannot discard the currently active note.
+    CHECK(!NeatelleCore::discardEmptyDraft(draftId));
+    // Cannot discard a non-empty existing note.
+    CHECK(!NeatelleCore::discardEmptyDraft(existingId));
+
+    // After switching back to the existing note, the empty draft can be
+    // discarded cleanly without adding it to Recently Deleted.
+    CHECK(NeatelleCore::selectNote(existingId));
+    CHECK(NeatelleCore::discardEmptyDraft(draftId));
+    CHECK(NeatelleCore::notesList().size() == 1);
+    CHECK(NeatelleCore::notesList()[0].id == existingId);
+    CHECK(NeatelleCore::deletedNotesList().empty());
+    // Existing saved note remains untouched.
+    CHECK(NeatelleCore::bodyString() == "Existing saved note");
+
+    NeatelleCore::shutdown();
+    restoreHome(home);
+}
+
 } // namespace
 
 int runCoreBehaviorTests() {
@@ -575,5 +693,8 @@ int runCoreBehaviorTests() {
     testJsonKeysInsideBodyAreIgnored();
     testFormattingAcrossNewlinesNeverLeaksMarkers();
     testSidebarTitleStripsInlineMarkupAndOrphanTags();
+    testMonostyledAroundNewlinesRoundTripsCleanly();
+    testSidebarTitleSkipsLeadingBlankLines();
+    testEmptyDraftDetectionAndDiscardSafety();
     return failures;
 }

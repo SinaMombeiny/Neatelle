@@ -670,6 +670,8 @@ struct ContentView: View {
     @State private var isMenuTracking = false
     @State private var isRenamingNote = false
     @State private var isWindowResizing = false
+    @State private var currentDraftIsEmpty = false
+    @State private var createdEmptyDraftId: String?
     @Binding var preferences: WritingPreferences
     @Binding var noteFontSize: Double
     @Binding var showsNotes: Bool
@@ -690,6 +692,7 @@ struct ContentView: View {
                         showingRecentlyDeleted: $showingRecentlyDeleted,
                         isVisible: showsNotes,
                         isFullScreen: isFullScreen,
+                        isNewNoteDisabled: currentDraftIsEmpty,
                         onCreate: createNote,
                         onSelect: selectNote,
                         onSelectDeleted: selectDeletedNote,
@@ -738,6 +741,9 @@ struct ContentView: View {
                         undoManager: undoController.undoManager,
                         commandRelay: commandRelay,
                         onDocumentChanged: scheduleNotesRefresh,
+                        onContentEmptyChanged: { isEmpty in
+                            currentDraftIsEmpty = isEmpty
+                        },
                         onSelectNote: selectNote,
                         toggleNotes: { setNotesVisible(!showsNotes) },
                         setNotesVisible: setNotesVisible
@@ -935,6 +941,7 @@ struct ContentView: View {
         if noteFontSize != nextFontSize {
             noteFontSize = nextFontSize
         }
+        currentDraftIsEmpty = NeatelleCore.isNoteBodyEmpty(NeatelleCore.bodyString())
         if changedNote || refreshLibrary {
             documentRevision &+= 1
         }
@@ -1062,12 +1069,25 @@ struct ContentView: View {
         }
     }
 
+    private func isCurrentNoteEmptyForCreation() -> Bool {
+        if currentDraftIsEmpty { return true }
+        let live = commandRelay.currentDocumentText() ?? String(NeatelleCore.bodyString())
+        return NeatelleCore.isNoteBodyEmpty(std.string(live))
+    }
+
     private func createNote() {
+        guard !isCurrentNoteEmptyForCreation() else { return }
         commandRelay.flushPendingSync()
+        guard !NeatelleCore.isNoteBodyEmpty(NeatelleCore.bodyString()) else {
+            currentDraftIsEmpty = true
+            return
+        }
         let previousActive = activeNote
         let createdIdentifier = String(NeatelleCore.createNoteString())
         guard !createdIdentifier.isEmpty else { return }
         activeNote = createdIdentifier
+        createdEmptyDraftId = createdIdentifier
+        currentDraftIsEmpty = true
         noteFontSize = 0
         documentRevision &+= 1
         refreshActiveNotes()
@@ -1129,6 +1149,13 @@ struct ContentView: View {
         selectedDeletedNoteId = nil
         deletedNotePreviewText = ""
         commandRelay.flushPendingSync()
+        let outgoingEmptyDraftId: String?
+        if let draftId = createdEmptyDraftId, draftId != identifier,
+           NeatelleCore.isNoteBodyEmpty(NeatelleCore.noteBodyString(std.string(draftId))) {
+            outgoingEmptyDraftId = draftId
+        } else {
+            outgoingEmptyDraftId = nil
+        }
         // Flushing may have changed the outgoing note's summary. Pack just that
         // row instead of re-reading and re-mapping the whole library on every
         // note click; selection only changes which note is active.
@@ -1139,8 +1166,17 @@ struct ContentView: View {
         }
         activeNote = identifier
         noteFontSize = NeatelleCore.noteFontSize()
+        currentDraftIsEmpty = NeatelleCore.isNoteBodyEmpty(NeatelleCore.bodyString())
         documentRevision &+= 1
-        upsertNoteSummary(previousSummary)
+        if let outgoingEmptyDraftId, NeatelleCore.discardEmptyDraft(std.string(outgoingEmptyDraftId)) {
+            createdEmptyDraftId = nil
+            notes.removeAll { $0.id == outgoingEmptyDraftId }
+        } else {
+            if let draftId = createdEmptyDraftId, draftId != identifier {
+                createdEmptyDraftId = nil
+            }
+            upsertNoteSummary(previousSummary)
+        }
         let bytes = NeatelleCore.activeNoteByteCount()
         NeatelleLogger.log(.debug, category: "Drafts", "Selected draft \(identifier) (\(bytes) B)")
     }

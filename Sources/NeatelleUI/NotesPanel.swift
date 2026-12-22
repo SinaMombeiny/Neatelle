@@ -45,6 +45,7 @@ struct NotesPanel: View {
     @Binding var showingRecentlyDeleted: Bool
     let isVisible: Bool
     let isFullScreen: Bool
+    var isNewNoteDisabled: Bool = false
     let onCreate: () -> Void
     let onSelect: (String) -> Void
     let onSelectDeleted: (String?) -> Void
@@ -354,12 +355,14 @@ struct NotesPanel: View {
 
     @ViewBuilder
     private var newNoteButton: some View {
+        let isDisabled = isNewNoteDisabled
         let label = Image(systemName: "square.and.pencil")
             .font(.system(size: 16))
-            .foregroundStyle(Color.primary.opacity(isHoveringNewNote ? 0.95 : 0.76))
+            .foregroundStyle(Color.primary.opacity(isDisabled ? 0.28 : (isHoveringNewNote ? 0.95 : 0.76)))
             .frame(width: 34, height: 34)
 
         Button {
+            guard !isDisabled else { return }
             if let renamingNoteId {
                 commitRename(renamingNoteId)
             }
@@ -367,14 +370,15 @@ struct NotesPanel: View {
         } label: {
             label
                 .background {
-                    if isHoveringNewNote {
+                    if isHoveringNewNote && !isDisabled {
                         hoverCircleBackground
                     }
                 }
         }
         .buttonStyle(.plain)
-        .onHover { isHoveringNewNote = $0 }
-        .help("New Draft")
+        .disabled(isDisabled)
+        .onHover { isHoveringNewNote = isDisabled ? false : $0 }
+        .help(isDisabled ? "New Draft (current draft is empty)" : "New Draft")
     }
 
     @ViewBuilder
