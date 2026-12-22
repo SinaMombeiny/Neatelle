@@ -471,6 +471,95 @@ void testShutdownDuringLibraryLoadResetsCleanly() {
     restoreHome(home);
 }
 
+/// Inline formatting spans that cross newlines (e.g. pressing Enter at the
+/// start, middle, or end of formatted text) must never wrap line terminators
+/// in Markdown/HTML delimiters or leak raw markers back into parsed plain text.
+void testFormattingAcrossNewlinesNeverLeaksMarkers() {
+    const std::string text = "Lorem ipsum dolor sit amet\n\nconsectetuer adipiscing elit.";
+    const std::int64_t len = static_cast<std::int64_t>(text.size());
+    const std::vector<std::vector<std::string>> styleSets = {
+        {"bold"},
+        {"italic"},
+        {"underline"},
+        {"strike"},
+        {"inlineCode"},
+        {"bold", "italic"},
+        {"bold", "underline"},
+        {"bold", "strike"},
+        {"italic", "underline"},
+        {"bold", "italic", "underline", "strike"},
+    };
+    const std::vector<std::pair<std::int64_t, std::int64_t>> ranges = {
+        {0, 27},       // first line + trailing '\n'
+        {0, 28},       // first line + '\n\n'
+        {0, len},      // entire document across blank line
+        {6, 21},       // middle of line 1 across '\n'
+        {26, 2},       // pure '\n\n'
+        {26, 15},      // leading '\n\n' + start of line 2
+    };
+
+    for (const auto &styles : styleSets) {
+        for (const auto &[start, length] : ranges) {
+            NeatelleCore::SpanVector spans;
+            for (const auto &kind : styles) {
+                spans.push_back({start, length, kind, ""});
+            }
+            const std::string serialized = NeatelleCore::serializeMarkdownDoc(text, spans);
+            CHECK(serialized.find("<u>\n") == std::string::npos);
+            CHECK(serialized.find("\n</u>") == std::string::npos);
+            CHECK(serialized.find("<u></u>") == std::string::npos);
+            CHECK(serialized.find("****") == std::string::npos);
+            CHECK(serialized.find("~~~~") == std::string::npos);
+            CHECK(serialized.find("``") == std::string::npos);
+            const auto parsed = NeatelleCore::parseMarkdownDoc(serialized);
+            CHECK(parsed.text == text);
+            CHECK(parsed.text.find("<u>") == std::string::npos);
+            CHECK(parsed.text.find("</u>") == std::string::npos);
+            CHECK(parsed.text.find("**") == std::string::npos);
+            CHECK(parsed.text.find("~~") == std::string::npos);
+        }
+    }
+
+    // Link spanning a newline should also stay clean on round-trip.
+    NeatelleCore::SpanVector linkSpans = {{0, 28, "link", "https://example.com"}};
+    const std::string linkSerialized = NeatelleCore::serializeMarkdownDoc(text, linkSpans);
+    const auto linkParsed = NeatelleCore::parseMarkdownDoc(linkSerialized);
+    CHECK(linkParsed.text == text);
+    CHECK(linkParsed.text.find("](") == std::string::npos);
+
+    // CRLF must also stay outside inline delimiters.
+    const std::string crlfText = "First\r\nSecond";
+    NeatelleCore::SpanVector crlfSpans = {{0, static_cast<std::int64_t>(crlfText.size()), "underline", ""}};
+    const std::string crlfSerialized = NeatelleCore::serializeMarkdownDoc(crlfText, crlfSpans);
+    CHECK(crlfSerialized == "<u>First</u>\r\n<u>Second</u>");
+    CHECK(NeatelleCore::parseMarkdownDoc(crlfSerialized).text == crlfText);
+}
+
+/// Sidebar display titles must strip HTML underline tags, inline Markdown
+/// delimiters, headings, links, and orphaned tags left by older notes.
+void testSidebarTitleStripsInlineMarkupAndOrphanTags() {
+    const std::string home = isolatedHome("NeatelleTitleStrip");
+    NeatelleCore::initialize();
+
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"<u>Lorem ipsum dolor sit amet</u>", "Lorem ipsum dolor sit amet"},
+        {"<u>Lorem ipsum dolor sit amet", "Lorem ipsum dolor sit amet"},
+        {"</u>Lorem ipsum dolor sit amet", "Lorem ipsum dolor sit amet"},
+        {"**Bold** and *Italic*", "Bold and Italic"},
+        {"~~Strike~~ and `code`", "Strike and code"},
+        {"# **Heading** [Link](https://example.com)", "Heading Link"},
+        {"***Bold Italic***", "Bold Italic"},
+    };
+    for (const auto &[body, expected] : cases) {
+        NeatelleCore::setBody(body);
+        const auto summary = NeatelleCore::activeNoteSummary();
+        CHECK(summary.title == expected);
+    }
+
+    NeatelleCore::shutdown();
+    restoreHome(home);
+}
+
 } // namespace
 
 int runCoreBehaviorTests() {
@@ -484,5 +573,7 @@ int runCoreBehaviorTests() {
     testRangeIndentationMatchesFullScan();
     testSerializeWithMultipleCodeBlocks();
     testJsonKeysInsideBodyAreIgnored();
+    testFormattingAcrossNewlinesNeverLeaksMarkers();
+    testSidebarTitleStripsInlineMarkupAndOrphanTags();
     return failures;
 }

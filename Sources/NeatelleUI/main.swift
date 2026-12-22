@@ -688,6 +688,7 @@ struct ContentView: View {
                         activeNote: activeNote,
                         selectedDeletedNoteId: selectedDeletedNoteId,
                         showingRecentlyDeleted: $showingRecentlyDeleted,
+                        isVisible: showsNotes,
                         isFullScreen: isFullScreen,
                         onCreate: createNote,
                         onSelect: selectNote,

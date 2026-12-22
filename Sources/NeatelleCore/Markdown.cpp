@@ -727,14 +727,33 @@ std::string serializeMarkdownDoc(const std::string &plainText, const std::vector
 
         const auto begin = offsets.at(cursor);
         const auto end = offsets.at(next);
-        std::string segment(plain.substr(begin, end - begin));
-        if (hasInlineCode) segment = "`" + segment + "`";
-        if (hasUnderline) segment = "<u>" + segment + "</u>";
-        if (hasStrike) segment = "~~" + segment + "~~";
-        if (hasItalic) segment = "*" + segment + "*";
-        if (hasBold) segment = "**" + segment + "**";
-        if (linkSpan) segment = "[" + segment + "](" + linkSpan->value + ")";
-        result += segment;
+        const std::string_view fullSegment = plain.substr(begin, end - begin);
+        const bool hasInlineStyle = hasInlineCode || hasUnderline || hasStrike || hasItalic || hasBold || linkSpan != nullptr;
+        if (!hasInlineStyle) {
+            result += fullSegment;
+        } else {
+            // Never wrap line terminators inside inline formatting delimiters;
+            // parseInline splits on '\n' first, so cross-line delimiters leak
+            // raw Markdown/HTML markers back into the editor.
+            std::size_t segPos = 0;
+            while (segPos < fullSegment.size()) {
+                const std::size_t termPos = fullSegment.find_first_of("\r\n", segPos);
+                const std::size_t chunkEnd = termPos == std::string_view::npos ? fullSegment.size() : termPos;
+                if (chunkEnd > segPos) {
+                    std::string chunk(fullSegment.substr(segPos, chunkEnd - segPos));
+                    if (hasInlineCode) chunk = "`" + chunk + "`";
+                    if (hasUnderline) chunk = "<u>" + chunk + "</u>";
+                    if (hasStrike) chunk = "~~" + chunk + "~~";
+                    if (hasItalic) chunk = "*" + chunk + "*";
+                    if (hasBold) chunk = "**" + chunk + "**";
+                    if (linkSpan) chunk = "[" + chunk + "](" + linkSpan->value + ")";
+                    result += chunk;
+                }
+                if (termPos == std::string_view::npos) break;
+                result += fullSegment[termPos];
+                segPos = termPos + 1;
+            }
+        }
         cursor = next;
     }
     return result;

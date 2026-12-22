@@ -43,6 +43,7 @@ struct NotesPanel: View {
     let activeNote: String
     let selectedDeletedNoteId: String?
     @Binding var showingRecentlyDeleted: Bool
+    let isVisible: Bool
     let isFullScreen: Bool
     let onCreate: () -> Void
     let onSelect: (String) -> Void
@@ -126,6 +127,7 @@ struct NotesPanel: View {
         }
         .background {
             NotesPanelKeyMonitor(
+                isVisible: isVisible,
                 isRenaming: renamingNoteId != nil,
                 showingRecentlyDeleted: showingRecentlyDeleted,
                 onAction: { action in
@@ -899,6 +901,13 @@ struct NotesPanel: View {
     }
 
     private func handleKeyAction(_ action: NeatelleCore.NotesPanelKeyAction) {
+        if action == .deleteSelected {
+            guard isVisible, renamingNoteId == nil else { return }
+            if let responder = NSApp.keyWindow?.firstResponder,
+               responder is NSTextView || responder is NSText {
+                return
+            }
+        }
         if showingRecentlyDeleted {
             switch action {
             case .selectAll:
@@ -1035,6 +1044,7 @@ struct NotesPanel: View {
 }
 
 private struct NotesPanelKeyMonitor: NSViewRepresentable {
+    let isVisible: Bool
     let isRenaming: Bool
     let showingRecentlyDeleted: Bool
     let onAction: (NeatelleCore.NotesPanelKeyAction) -> Void
@@ -1044,6 +1054,7 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
+            isVisible: isVisible,
             isRenaming: isRenaming,
             showingRecentlyDeleted: showingRecentlyDeleted,
             onAction: onAction,
@@ -1062,6 +1073,10 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.hostView = nsView
+        context.coordinator.isVisible = isVisible
+        if !isVisible {
+            context.coordinator.hasPanelFocus = false
+        }
         context.coordinator.isRenaming = isRenaming
         context.coordinator.showingRecentlyDeleted = showingRecentlyDeleted
         context.coordinator.onAction = onAction
@@ -1077,6 +1092,7 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
     @MainActor
     final class Coordinator {
         weak var hostView: NSView?
+        var isVisible: Bool
         var isRenaming: Bool
         var showingRecentlyDeleted: Bool
         var onAction: (NeatelleCore.NotesPanelKeyAction) -> Void
@@ -1086,10 +1102,11 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
         private var keyMonitor: Any?
         private var mouseMonitor: Any?
         private var scrollMonitor: Any?
-        private var hasPanelFocus = false
+        var hasPanelFocus = false
         private var swipeState = NeatelleCore.NotesSwipeState()
 
         init(
+            isVisible: Bool,
             isRenaming: Bool,
             showingRecentlyDeleted: Bool,
             onAction: @escaping (NeatelleCore.NotesPanelKeyAction) -> Void,
@@ -1097,12 +1114,21 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
             onSetNotesVisible: @escaping (Bool) -> Void,
             onBackToDrafts: @escaping () -> Void
         ) {
+            self.isVisible = isVisible
             self.isRenaming = isRenaming
             self.showingRecentlyDeleted = showingRecentlyDeleted
             self.onAction = onAction
             self.onRightClick = onRightClick
             self.onSetNotesVisible = onSetNotesVisible
             self.onBackToDrafts = onBackToDrafts
+        }
+
+        private func isTextEditorResponder(_ responder: NSResponder?) -> Bool {
+            responder is NSTextView || responder is NSText
+        }
+
+        private func isPanelEffectivelyVisible(_ hostView: NSView) -> Bool {
+            isVisible && !hostView.isHiddenOrHasHiddenAncestor && hostView.bounds.width > 1 && hostView.visibleRect.width > 1
         }
 
         func startMonitoring() {
@@ -1112,6 +1138,10 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
                           let hostView = self.hostView,
                           let window = hostView.window,
                           event.window === window else {
+                        return event
+                    }
+                    guard self.isPanelEffectivelyVisible(hostView) else {
+                        self.hasPanelFocus = false
                         return event
                     }
                     let point = hostView.convert(event.locationInWindow, from: nil)
@@ -1134,9 +1164,15 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
                 keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                     guard let self,
                           self.hasPanelFocus,
-                          let window = self.hostView?.window,
+                          let hostView = self.hostView,
+                          let window = hostView.window,
                           event.window === window,
                           window.attachedSheet == nil else {
+                        return event
+                    }
+                    guard self.isPanelEffectivelyVisible(hostView),
+                          !self.isTextEditorResponder(window.firstResponder) else {
+                        self.hasPanelFocus = false
                         return event
                     }
                     let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -1150,7 +1186,17 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
                     )
                     guard action != .none else { return event }
                     DispatchQueue.main.async { [weak self] in
-                        self?.onAction(action)
+                        guard let self,
+                              self.hasPanelFocus,
+                              !self.isRenaming,
+                              let hostView = self.hostView,
+                              let window = hostView.window,
+                              window.attachedSheet == nil,
+                              self.isPanelEffectivelyVisible(hostView),
+                              !self.isTextEditorResponder(window.firstResponder) else {
+                            return
+                        }
+                        self.onAction(action)
                     }
                     return nil
                 }
@@ -1162,7 +1208,8 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
                           let hostView = self.hostView,
                           let window = hostView.window,
                           event.window === window,
-                          window.attachedSheet == nil else {
+                          window.attachedSheet == nil,
+                          self.isPanelEffectivelyVisible(hostView) else {
                         return event
                     }
                     let point = hostView.convert(event.locationInWindow, from: nil)

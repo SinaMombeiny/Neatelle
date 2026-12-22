@@ -282,31 +282,11 @@ long long deletedAt(std::string_view json) {
 }
 
 std::string stripMarkdownForTitle(std::string line) {
-    size_t pos = 0;
-    while (pos < line.size() && line[pos] == '#') ++pos;
-    if (pos > 0 && pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
-        line.erase(0, pos + 1);
-    }
+    // Parse inline/heading Markdown first so headings, links, bold, italic,
+    // underline, strikethrough, inline code, and nested styles render cleanly.
+    line = NeatelleCore::parseMarkdownDoc(line).text;
 
-    size_t searchPos = 0;
-    while (true) {
-        size_t openBracket = line.find('[', searchPos);
-        if (openBracket == std::string::npos) break;
-        size_t closeBracket = line.find(']', openBracket + 1);
-        if (closeBracket == std::string::npos) break;
-        if (closeBracket + 1 < line.size() && line[closeBracket + 1] == '(') {
-            size_t closeParen = line.find(')', closeBracket + 2);
-            if (closeParen != std::string::npos) {
-                std::string label = line.substr(openBracket + 1, closeBracket - openBracket - 1);
-                line.replace(openBracket, closeParen - openBracket + 1, label);
-                searchPos = openBracket + label.size();
-                continue;
-            }
-        }
-        searchPos = closeBracket + 1;
-    }
-
-    for (std::string_view needle : {"**", "__", "~~", "`"}) {
+    for (std::string_view needle : {"<u>", "</u>", "**", "__", "~~", "`"}) {
         size_t found = 0;
         while ((found = line.find(needle, found)) != std::string::npos) {
             line.erase(found, needle.size());
