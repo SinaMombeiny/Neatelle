@@ -64,16 +64,18 @@ struct NotesPanel: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Namespace private var activeNoteGlassNamespace
+    @Namespace private var deletedNoteGlassNamespace
     @State private var displayedActiveNote = ""
     @State private var notesSelection = NeatelleCore.NoteSelectionState()
     @State private var deletedSelection = NeatelleCore.NoteSelectionState()
     @State private var materializedNoteIds: Set<String> = []
+    @State private var materializedDeletedNoteIds: Set<String> = []
     @State private var hoveredNoteId: String?
     @State private var pendingSelectTask: Task<Void, Never>?
     @State private var isHoveringNewNote = false
     @State private var isHoveringRecentlyDeleted = false
     @State private var isHoveringBackToNotes = false
-    @State private var hoveredDeletedNoteId: String?
+    @State private var deletedHoverTracker = DeletedHoverTracker()
     @State private var renamingNoteId: String?
     @State private var renameText = ""
     @FocusState private var renameFocused: Bool
@@ -272,60 +274,8 @@ struct NotesPanel: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        let ordered = deletedOrderedIds
-                        let selectedIds = selectedDeletedIds
-                        LazyVStack(spacing: 0) {
-                            ForEach(deletedNotes) { note in
-                                let corners = NeatelleCore.noteRowSelectionCorners(
-                                    ordered,
-                                    deletedSelection.selectedIds,
-                                    std.string(note.id)
-                                )
-                                Button {
-                                    handleDeletedNoteClick(note.id)
-                                } label: {
-                                    deletedNoteRow(note, corners: corners)
-                                }
-                                .id(note.id)
-                                .buttonStyle(.plain)
-                                .contextMenu {
-                                    let isPartOfMulti = selectedIds.count > 1 && selectedIds.contains(note.id)
-                                    let targets = isPartOfMulti ? selectedIds : [note.id]
-                                    if targets.count > 1 {
-                                        Button {
-                                            onSelectDeleted(nil)
-                                            onDeletedSelectionCountChanged(0)
-                                            onRestoreMany(targets)
-                                            showingRecentlyDeleted = false
-                                        } label: {
-                                            Label("Recover \(targets.count) Drafts", systemImage: "arrow.uturn.backward")
-                                        }
-                                        Divider()
-                                        Button(role: .destructive) {
-                                            notesToPermanentlyDelete = deletedNotes.filter { targets.contains($0.id) }
-                                        } label: {
-                                            Label("Delete \(targets.count) Drafts Forever", systemImage: "trash")
-                                        }
-                                    } else {
-                                        Button {
-                                            onSelectDeleted(nil)
-                                            onDeletedSelectionCountChanged(0)
-                                            onRestore(note.id)
-                                            showingRecentlyDeleted = false
-                                        } label: {
-                                            Label("Recover", systemImage: "arrow.uturn.backward")
-                                        }
-                                        Divider()
-                                        Button(role: .destructive) {
-                                            notesToPermanentlyDelete = [note]
-                                        } label: {
-                                            Label("Delete Forever", systemImage: "trash")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 12)
+                        recentlyDeletedListContent
+                            .padding(.horizontal, 12)
                     }
                     .onAppear {
                         reconcileDeletedSelection()
@@ -684,54 +634,94 @@ struct NotesPanel: View {
         }
     }
 
-    private func deletedNoteRow(_ note: DeletedNoteSummary, corners: NeatelleCore.NoteRowSelectionCorners) -> some View {
-        let daysLeft = Int(NeatelleCore.trashDaysRemaining(note.deletedAt, Int64(Date().timeIntervalSince1970)))
-        let isExpiringSoon = daysLeft <= 3
-        let isSelected = corners.isSelected
-        let isConnected = corners.connectTop || corners.connectBottom
-        let isHovered = hoveredDeletedNoteId == note.id && !isSelected
+    private var recentlyDeletedListContent: some View {
+        let nowEpoch = Int64(Date().timeIntervalSince1970)
+        let selectedIds = selectedDeletedIds
+        let selectedSet = Set(selectedIds)
+        let singleSelectedId = selectedIds.count == 1 ? selectedIds[0] : (selectedDeletedNoteId ?? "")
+        let hasSingleGlass = !singleSelectedId.isEmpty && materializedDeletedNoteIds.contains(singleSelectedId) && selectedIds.count <= 1
+        let isDark = colorScheme == .dark
 
-        return HStack(spacing: 10) {
-            Image(systemName: "doc.text")
-                .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(Color.primary.opacity(isSelected ? 0.78 : (isHovered ? 0.68 : 0.45)))
-            Text(note.title)
-                .font(.system(size: 15, weight: isSelected ? .medium : .regular))
-                .foregroundStyle(Color.primary.opacity(isSelected ? 0.96 : (isHovered ? 0.88 : 0.75)))
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            Text("\(daysLeft)d")
-                .font(.system(size: 11.5, weight: isExpiringSoon ? .semibold : .regular))
-                .foregroundStyle(
-                    isExpiringSoon
-                        ? Color.red.opacity(isSelected ? 1.0 : 0.90)
-                        : Color.primary.opacity(isSelected ? 0.58 : (isHovered ? 0.50 : 0.40))
-                )
-        }
-        .padding(.vertical, 11)
-        .padding(.horizontal, 14)
-        .contentShape(Rectangle())
-        .background {
-            if isSelected && isConnected {
-                connectedSelectionBackground(
-                    connectTop: corners.connectTop,
-                    connectBottom: corners.connectBottom
-                )
-            } else if isSelected {
+        return ZStack(alignment: .topLeading) {
+            if hasSingleGlass {
                 activeSelectionBackground
                     .padding(.vertical, 1)
-            } else if isHovered {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.045))
-                    .padding(.vertical, 1)
+                    .matchedGeometryEffect(id: singleSelectedId, in: deletedNoteGlassNamespace, isSource: false)
+                    .allowsHitTesting(false)
             }
-        }
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
-                if hovering {
-                    hoveredDeletedNoteId = note.id
-                } else if hoveredDeletedNoteId == note.id {
-                    hoveredDeletedNoteId = nil
+
+            LazyVStack(spacing: 0) {
+                ForEach(deletedNotes.indices, id: \.self) { index in
+                    let note = deletedNotes[index]
+                    let isSelected = selectedSet.contains(note.id)
+                    let connectTop = isSelected && index > 0 && selectedSet.contains(deletedNotes[index - 1].id)
+                    let connectBottom = isSelected && index + 1 < deletedNotes.count && selectedSet.contains(deletedNotes[index + 1].id)
+                    let daysLeft = Int(NeatelleCore.trashDaysRemaining(note.deletedAt, nowEpoch))
+
+                    Button {
+                        handleDeletedNoteClick(note.id)
+                    } label: {
+                        DeletedNoteRowView(
+                            title: note.title,
+                            daysLeft: daysLeft,
+                            isSelected: isSelected,
+                            connectTop: connectTop,
+                            connectBottom: connectBottom,
+                            hasSharedSingleGlass: hasSingleGlass,
+                            isDark: isDark,
+                            onHoverChanged: { hovering in
+                                if hovering {
+                                    deletedHoverTracker.hoveredId = note.id
+                                } else if deletedHoverTracker.hoveredId == note.id {
+                                    deletedHoverTracker.hoveredId = nil
+                                }
+                            }
+                        )
+                        .background {
+                            Color.clear
+                                .matchedGeometryEffect(id: note.id, in: deletedNoteGlassNamespace, isSource: true)
+                        }
+                    }
+                    .id(note.id)
+                    .buttonStyle(.plain)
+                    .onAppear { materializedDeletedNoteIds.insert(note.id) }
+                    .onDisappear { materializedDeletedNoteIds.remove(note.id) }
+                    .contextMenu {
+                        let isPartOfMulti = selectedIds.count > 1 && selectedSet.contains(note.id)
+                        let targets = isPartOfMulti ? selectedIds : [note.id]
+                        if targets.count > 1 {
+                            Button {
+                                onSelectDeleted(nil)
+                                onDeletedSelectionCountChanged(0)
+                                onRestoreMany(targets)
+                                showingRecentlyDeleted = false
+                            } label: {
+                                Label("Recover \(targets.count) Drafts", systemImage: "arrow.uturn.backward")
+                            }
+                            Divider()
+                            Button(role: .destructive) {
+                                let targetSet = Set(targets)
+                                notesToPermanentlyDelete = deletedNotes.filter { targetSet.contains($0.id) }
+                            } label: {
+                                Label("Delete \(targets.count) Drafts Forever", systemImage: "trash")
+                            }
+                        } else {
+                            Button {
+                                onSelectDeleted(nil)
+                                onDeletedSelectionCountChanged(0)
+                                onRestore(note.id)
+                                showingRecentlyDeleted = false
+                            } label: {
+                                Label("Recover", systemImage: "arrow.uturn.backward")
+                            }
+                            Divider()
+                            Button(role: .destructive) {
+                                notesToPermanentlyDelete = [note]
+                            } label: {
+                                Label("Delete Forever", systemImage: "trash")
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -838,7 +828,7 @@ struct NotesPanel: View {
 
     private func handleRightClickSelection() {
         if showingRecentlyDeleted {
-            guard let hovered = hoveredDeletedNoteId else { return }
+            guard let hovered = deletedHoverTracker.hoveredId else { return }
             let update = NeatelleCore.applyNoteRightClick(
                 deletedSelection,
                 deletedOrderedIds,
@@ -1324,6 +1314,81 @@ private struct RenameClickAwayMonitor: NSViewRepresentable {
             if let monitor {
                 NSEvent.removeMonitor(monitor)
                 self.monitor = nil
+            }
+        }
+    }
+}
+
+@MainActor
+private final class DeletedHoverTracker {
+    var hoveredId: String?
+}
+
+private struct DeletedNoteRowView: View {
+    let title: String
+    let daysLeft: Int
+    let isSelected: Bool
+    let connectTop: Bool
+    let connectBottom: Bool
+    let hasSharedSingleGlass: Bool
+    let isDark: Bool
+    let onHoverChanged: (Bool) -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        let isExpiringSoon = daysLeft <= 3
+        let isConnected = connectTop || connectBottom
+        let isHovered = isHovering && !isSelected
+
+        HStack(spacing: 10) {
+            Image(systemName: "doc.text")
+                .font(.system(size: 15, weight: .regular))
+                .foregroundStyle(Color.primary.opacity(isSelected ? 0.78 : (isHovered ? 0.68 : 0.45)))
+            Text(title)
+                .font(.system(size: 15, weight: isSelected ? .medium : .regular))
+                .foregroundStyle(Color.primary.opacity(isSelected ? 0.96 : (isHovered ? 0.88 : 0.75)))
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text("\(daysLeft)d")
+                .font(.system(size: 11.5, weight: isExpiringSoon ? .semibold : .regular))
+                .foregroundStyle(
+                    isExpiringSoon
+                        ? Color.red.opacity(isSelected ? 1.0 : 0.90)
+                        : Color.primary.opacity(isSelected ? 0.58 : (isHovered ? 0.50 : 0.40))
+                )
+        }
+        .padding(.vertical, 11)
+        .padding(.horizontal, 14)
+        .contentShape(Rectangle())
+        .background {
+            if isSelected && isConnected {
+                let topRadius: CGFloat = connectTop ? 0 : 13
+                let bottomRadius: CGFloat = connectBottom ? 0 : 13
+                UnevenRoundedRectangle(
+                    topLeadingRadius: topRadius,
+                    bottomLeadingRadius: bottomRadius,
+                    bottomTrailingRadius: bottomRadius,
+                    topTrailingRadius: topRadius,
+                    style: .continuous
+                )
+                .fill(Color.primary.opacity(isDark ? 0.11 : 0.09))
+            } else if isSelected && !hasSharedSingleGlass {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(Color.primary.opacity(isDark ? 0.11 : 0.09))
+                    .padding(.vertical, 1)
+            } else if isHovered {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(Color.primary.opacity(isDark ? 0.055 : 0.045))
+                    .padding(.vertical, 1)
+            }
+        }
+        .onHover { hovering in
+            onHoverChanged(hovering)
+            if isHovering != hovering {
+                withAnimation(.easeOut(duration: 0.12)) {
+                    isHovering = hovering
+                }
             }
         }
     }
