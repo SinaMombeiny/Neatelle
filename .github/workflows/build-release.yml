@@ -22,6 +22,7 @@ jobs:
   build-macos:
     # Xcode 27 standard runners use Apple silicon (arm64).
     runs-on: xcode-27
+    environment: release
     timeout-minutes: 30
     permissions:
       actions: read
@@ -231,10 +232,12 @@ jobs:
               "$PKG_PATH"
 
             xcrun notarytool store-credentials "Neatelle-notary" \
+              --keychain "$KEYCHAIN_PATH" \
               --apple-id "$NOTARIZATION_APPLE_ID" \
               --password "$NOTARIZATION_PASSWORD" \
               --team-id "$NOTARIZATION_TEAM_ID"
             xcrun notarytool submit "$PKG_PATH" \
+              --keychain "$KEYCHAIN_PATH" \
               --keychain-profile "Neatelle-notary" \
               --wait
             xcrun stapler staple "$PKG_PATH"
@@ -277,26 +280,16 @@ jobs:
           set -euo pipefail
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            for old_asset in Neatelle-macOS.pkg Neatelle-macOS.zip Neatelle-macOS.zip.sig; do
-              if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-                --jq ".assets[].name" | grep -Fxq "$old_asset"; then
-                gh release delete-asset "$TAG" "$old_asset" \
-                  --repo "$GITHUB_REPOSITORY" \
-                  --yes
-              fi
-            done
-            gh release upload "$TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --clobber \
-              "$PKG_PATH"
-          else
-            gh release create "$TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Neatelle $TAG" \
-              --notes "Apple silicon (ARM64) Neatelle release." \
-              --draft \
-              "$PKG_PATH"
-            gh release edit "$TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --draft=false
+            echo "::error::Release $TAG already exists. Bump the version tag instead of overwriting a published release."
+            exit 1
           fi
+
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Neatelle $TAG" \
+            --notes "Apple silicon (ARM64) Neatelle release." \
+            --draft \
+            "$PKG_PATH"
+          gh release edit "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft=false
