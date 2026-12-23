@@ -131,6 +131,7 @@ struct NotesPanel: View {
                 isVisible: isVisible,
                 isRenaming: renamingNoteId != nil,
                 showingRecentlyDeleted: showingRecentlyDeleted,
+                interactionTracker: deletedHoverTracker,
                 onAction: { action in
                     handleKeyAction(action)
                 },
@@ -756,7 +757,13 @@ struct NotesPanel: View {
     }
 
     private func currentModifiers() -> (shift: Bool, command: Bool) {
-        let rawFlags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
+        let rawFlags: NSEvent.ModifierFlags
+        if let captured = deletedHoverTracker.lastMouseDownModifiers {
+            deletedHoverTracker.lastMouseDownModifiers = nil
+            rawFlags = captured
+        } else {
+            rawFlags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
+        }
         let flags = rawFlags.intersection(.deviceIndependentFlagsMask)
         return (flags.contains(.shift), flags.contains(.command))
     }
@@ -1021,6 +1028,7 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
     let isVisible: Bool
     let isRenaming: Bool
     let showingRecentlyDeleted: Bool
+    let interactionTracker: DeletedHoverTracker
     let onAction: (NeatelleCore.NotesPanelKeyAction) -> Void
     let onRightClick: () -> Void
     let onSetNotesVisible: (Bool) -> Void
@@ -1031,6 +1039,7 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
             isVisible: isVisible,
             isRenaming: isRenaming,
             showingRecentlyDeleted: showingRecentlyDeleted,
+            interactionTracker: interactionTracker,
             onAction: onAction,
             onRightClick: onRightClick,
             onSetNotesVisible: onSetNotesVisible,
@@ -1050,9 +1059,11 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
         context.coordinator.isVisible = isVisible
         if !isVisible {
             context.coordinator.hasPanelFocus = false
+            interactionTracker.lastMouseDownModifiers = nil
         }
         context.coordinator.isRenaming = isRenaming
         context.coordinator.showingRecentlyDeleted = showingRecentlyDeleted
+        context.coordinator.interactionTracker = interactionTracker
         context.coordinator.onAction = onAction
         context.coordinator.onRightClick = onRightClick
         context.coordinator.onSetNotesVisible = onSetNotesVisible
@@ -1069,6 +1080,7 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
         var isVisible: Bool
         var isRenaming: Bool
         var showingRecentlyDeleted: Bool
+        var interactionTracker: DeletedHoverTracker
         var onAction: (NeatelleCore.NotesPanelKeyAction) -> Void
         var onRightClick: () -> Void
         var onSetNotesVisible: (Bool) -> Void
@@ -1083,6 +1095,7 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
             isVisible: Bool,
             isRenaming: Bool,
             showingRecentlyDeleted: Bool,
+            interactionTracker: DeletedHoverTracker,
             onAction: @escaping (NeatelleCore.NotesPanelKeyAction) -> Void,
             onRightClick: @escaping () -> Void,
             onSetNotesVisible: @escaping (Bool) -> Void,
@@ -1091,6 +1104,7 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
             self.isVisible = isVisible
             self.isRenaming = isRenaming
             self.showingRecentlyDeleted = showingRecentlyDeleted
+            self.interactionTracker = interactionTracker
             self.onAction = onAction
             self.onRightClick = onRightClick
             self.onSetNotesVisible = onSetNotesVisible
@@ -1110,17 +1124,27 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
                 mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
                     guard let self,
                           let hostView = self.hostView,
-                          let window = hostView.window,
-                          event.window === window else {
+                          let window = hostView.window else {
+                        return event
+                    }
+                    guard event.window === window else {
+                        self.hasPanelFocus = false
+                        self.interactionTracker.lastMouseDownModifiers = nil
                         return event
                     }
                     guard self.isPanelEffectivelyVisible(hostView) else {
                         self.hasPanelFocus = false
+                        self.interactionTracker.lastMouseDownModifiers = nil
                         return event
                     }
                     let point = hostView.convert(event.locationInWindow, from: nil)
                     let inside = hostView.bounds.contains(point)
                     self.hasPanelFocus = inside
+                    if event.type == .leftMouseDown {
+                        self.interactionTracker.lastMouseDownModifiers = inside
+                            ? event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                            : nil
+                    }
                     if inside && !self.isRenaming {
                         if let responder = window.firstResponder as? NSTextView,
                            responder is MarkdownTextView || responder is CodeBlockTextView {
@@ -1140,6 +1164,7 @@ private struct NotesPanelKeyMonitor: NSViewRepresentable {
                           self.hasPanelFocus,
                           let hostView = self.hostView,
                           let window = hostView.window,
+                          window.isKeyWindow,
                           event.window === window,
                           window.attachedSheet == nil else {
                         return event
@@ -1302,6 +1327,7 @@ private struct RenameClickAwayMonitor: NSViewRepresentable {
 @MainActor
 private final class DeletedHoverTracker {
     var hoveredId: String?
+    var lastMouseDownModifiers: NSEvent.ModifierFlags?
 }
 
 private struct DeletedNoteRowView: View {

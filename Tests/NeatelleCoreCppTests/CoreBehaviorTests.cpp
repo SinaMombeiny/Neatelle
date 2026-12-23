@@ -678,6 +678,119 @@ void testEmptyDraftDetectionAndDiscardSafety() {
     restoreHome(home);
 }
 
+/// Multi-selection gestures (Click, Shift+Click, Cmd+Click, Cmd+Shift+Click,
+/// Cmd+A) and sidebar key actions must behave consistently for both Drafts and
+/// Recently Deleted, including with non-Latin keyboard layouts.
+void testMultiSelectionAndPanelKeyActions() {
+    const NeatelleCore::StringVector ordered = {"n1", "n2", "n3", "n4", "n5"};
+    NeatelleCore::NoteSelectionState state;
+
+    // Click selects one note and sets the anchor.
+    auto u = NeatelleCore::applyNoteSelectionClick(state, ordered, "n2", false, false);
+    state = u.state;
+    CHECK(state.selectedIds == (NeatelleCore::StringVector{"n2"}));
+    CHECK(state.primaryId == "n2");
+    CHECK(state.anchorId == "n2");
+
+    // Shift+Click selects contiguous range from anchor.
+    u = NeatelleCore::applyNoteSelectionClick(state, ordered, "n4", true, false);
+    state = u.state;
+    CHECK(state.selectedIds == (NeatelleCore::StringVector{"n2", "n3", "n4"}));
+    CHECK(state.primaryId == "n4");
+    CHECK(state.anchorId == "n2");
+
+    // Cmd+Click toggles an individual note while preserving others.
+    u = NeatelleCore::applyNoteSelectionClick(state, ordered, "n3", false, true);
+    state = u.state;
+    CHECK(state.selectedIds == (NeatelleCore::StringVector{"n2", "n4"}));
+
+    // Cmd+Click on an unselected note adds it.
+    u = NeatelleCore::applyNoteSelectionClick(state, ordered, "n1", false, true);
+    state = u.state;
+    CHECK(state.selectedIds == (NeatelleCore::StringVector{"n1", "n2", "n4"}));
+    CHECK(state.anchorId == "n1");
+
+    // Cmd+Shift+Click extends selection from anchor while preserving existing selection.
+    u = NeatelleCore::applyNoteSelectionClick(state, ordered, "n2", true, true);
+    state = u.state;
+    CHECK(state.selectedIds == (NeatelleCore::StringVector{"n1", "n2", "n4"}));
+
+    // Cmd+Shift+Click to n5 unions [n1..n5] with existing selection.
+    u = NeatelleCore::applyNoteSelectionClick(state, ordered, "n5", true, true);
+    state = u.state;
+    CHECK(state.selectedIds == ordered);
+
+    // Clicking a single note without modifiers clears multi-selection.
+    u = NeatelleCore::applyNoteSelectionClick(state, ordered, "n3", false, false);
+    state = u.state;
+    CHECK(state.selectedIds == (NeatelleCore::StringVector{"n3"}));
+
+    // Cmd+A selects all notes.
+    u = NeatelleCore::applyNoteSelectAll(state, ordered);
+    state = u.state;
+    CHECK(state.selectedIds == ordered);
+
+    // Hardware keyCode-based sidebar actions (layout-independent for Persian/Arabic).
+    using Action = NeatelleCore::NotesPanelKeyAction;
+    CHECK(NeatelleCore::notesPanelKeyAction(0, true, false, false, false, false) == Action::selectAll);
+    CHECK(NeatelleCore::notesPanelKeyAction(0, true, false, false, false, true) == Action::none); // renaming
+    CHECK(NeatelleCore::notesPanelKeyAction(0, true, false, true, false, false) == Action::none); // option held
+    CHECK(NeatelleCore::notesPanelKeyAction(0, true, false, false, true, false) == Action::none); // control held
+    CHECK(NeatelleCore::notesPanelKeyAction(126, false, false, false, false, false) == Action::selectPrevious);
+    CHECK(NeatelleCore::notesPanelKeyAction(125, false, false, false, false, false) == Action::selectNext);
+    CHECK(NeatelleCore::notesPanelKeyAction(51, false, false, false, false, false) == Action::deleteSelected);
+    CHECK(NeatelleCore::notesPanelKeyAction(117, false, false, false, false, false) == Action::deleteSelected);
+    CHECK(NeatelleCore::notesPanelKeyAction(51, false, false, false, false, true) == Action::none); // renaming
+}
+
+/// ANSI virtual keyCode fallback keeps all formatting and undo/redo shortcuts
+/// working under non-Latin layouts such as Persian and Arabic.
+void testShortcutKeyCodeFallbackAndMappings() {
+    using SA = NeatelleCore::ShortcutAction;
+    // Key codes map to lowercase ASCII shortcut keys.
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(11) == "b");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(34) == "i");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(32) == "u");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(7) == "x");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(14) == "e");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(40) == "k");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(18) == "1");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(19) == "2");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(20) == "3");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(29) == "0");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(37) == "l");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(31) == "o");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(35) == "p");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(6) == "z");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(16) == "y");
+    CHECK(NeatelleCore::shortcutKeyForKeyCode(0) == "a");
+
+    // Formatting actions resolve via mapped keyCode keys.
+    CHECK(NeatelleCore::formattingShortcutAction(NeatelleCore::shortcutKeyForKeyCode(11), true, false, false, false) == SA::toggleBold);
+    CHECK(NeatelleCore::formattingShortcutAction(NeatelleCore::shortcutKeyForKeyCode(34), true, false, false, false) == SA::toggleItalic);
+    CHECK(NeatelleCore::formattingShortcutAction(NeatelleCore::shortcutKeyForKeyCode(32), true, false, false, false) == SA::toggleUnderline);
+    CHECK(NeatelleCore::formattingShortcutAction(NeatelleCore::shortcutKeyForKeyCode(7), true, true, false, false) == SA::toggleStrike);
+    CHECK(NeatelleCore::formattingShortcutAction(NeatelleCore::shortcutKeyForKeyCode(14), true, false, false, false) == SA::toggleInlineCode);
+    CHECK(NeatelleCore::formattingShortcutAction(NeatelleCore::shortcutKeyForKeyCode(40), true, false, false, false) == SA::requestLink);
+    CHECK(NeatelleCore::formattingShortcutAction(NeatelleCore::shortcutKeyForKeyCode(18), true, false, false, false) == SA::heading1);
+    CHECK(NeatelleCore::formattingShortcutAction(NeatelleCore::shortcutKeyForKeyCode(19), true, false, false, false) == SA::heading2);
+    CHECK(NeatelleCore::formattingShortcutAction(NeatelleCore::shortcutKeyForKeyCode(20), true, false, false, false) == SA::heading3);
+    CHECK(NeatelleCore::formattingShortcutAction(NeatelleCore::shortcutKeyForKeyCode(29), true, false, false, false) == SA::heading0);
+    CHECK(NeatelleCore::formattingShortcutAction(NeatelleCore::shortcutKeyForKeyCode(37), true, true, false, false) == SA::toggleBulletList);
+    CHECK(NeatelleCore::formattingShortcutAction(NeatelleCore::shortcutKeyForKeyCode(31), true, true, false, false) == SA::toggleNumberedList);
+    CHECK(NeatelleCore::formattingShortcutAction(NeatelleCore::shortcutKeyForKeyCode(35), true, false, false, false) == SA::toggleNotes);
+
+    // Undo/Redo work with Command on mapped keyCode, and reject Ctrl-only on macOS caller path.
+    CHECK(NeatelleCore::undoRedoShortcutAction(NeatelleCore::shortcutKeyForKeyCode(6), true, false, false, false) == SA::undo);
+    CHECK(NeatelleCore::undoRedoShortcutAction(NeatelleCore::shortcutKeyForKeyCode(6), true, true, false, false) == SA::redo);
+    CHECK(NeatelleCore::undoRedoShortcutAction(NeatelleCore::shortcutKeyForKeyCode(16), true, false, false, false) == SA::redo);
+    CHECK(NeatelleCore::undoRedoShortcutAction(NeatelleCore::shortcutKeyForKeyCode(16), false, false, false, false) == SA::none);
+
+    // Non-ASCII Persian/Arabic characters directly fail the ASCII check (caller falls back to keyCode).
+    CHECK(NeatelleCore::formattingShortcutAction("\xD8\xB0", true, false, false, false) == SA::none);
+    CHECK(NeatelleCore::undoRedoShortcutAction("\xD8\xB8", true, false, false, false) == SA::none);
+}
+
 } // namespace
 
 int runCoreBehaviorTests() {
@@ -696,5 +809,7 @@ int runCoreBehaviorTests() {
     testMonostyledAroundNewlinesRoundTripsCleanly();
     testSidebarTitleSkipsLeadingBlankLines();
     testEmptyDraftDetectionAndDiscardSafety();
+    testMultiSelectionAndPanelKeyActions();
+    testShortcutKeyCodeFallbackAndMappings();
     return failures;
 }

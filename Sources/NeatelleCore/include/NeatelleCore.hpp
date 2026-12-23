@@ -448,6 +448,9 @@ WritingDirection naturalWritingDirection(const std::string &text);
 /// True when `text` is empty or contains only newline characters (`\n`, `\r`).
 bool isParagraphEmpty(const std::string &text);
 
+/// Maps macOS ANSI virtual key codes to lowercase ASCII shortcut keys so
+/// editing shortcuts keep working on non-Latin layouts (e.g. Persian, Arabic).
+std::string shortcutKeyForKeyCode(std::uint16_t keyCode);
 ShortcutAction formattingShortcutAction(const std::string &key, bool primary, bool shift, bool option,
                                         bool control);
 ShortcutAction undoRedoShortcutAction(const std::string &key, bool primary, bool shift, bool option,

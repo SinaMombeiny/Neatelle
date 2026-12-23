@@ -1824,6 +1824,28 @@ bool isParagraphEmpty(const std::string &text) {
     return true;
 }
 
+std::string shortcutKeyForKeyCode(std::uint16_t keyCode) {
+    switch (keyCode) {
+    case 0:  return "a";
+    case 6:  return "z";
+    case 7:  return "x";
+    case 11: return "b";
+    case 14: return "e";
+    case 16: return "y";
+    case 18: return "1";
+    case 19: return "2";
+    case 20: return "3";
+    case 29: return "0";
+    case 31: return "o";
+    case 32: return "u";
+    case 34: return "i";
+    case 35: return "p";
+    case 37: return "l";
+    case 40: return "k";
+    default: return {};
+    }
+}
+
 ShortcutAction formattingShortcutAction(const std::string &key, bool primary, bool shift, bool option,
                                         bool control) {
     if (!primary || option || control) {

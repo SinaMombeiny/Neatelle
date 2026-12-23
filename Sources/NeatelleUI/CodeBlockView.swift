@@ -1511,7 +1511,16 @@ final class CodeBlockTextView: NSTextView {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if let key = event.charactersIgnoringModifiers, let manager = undoManager {
+        let key: String
+        if let chars = event.charactersIgnoringModifiers,
+           chars.utf8.count == 1,
+           let byte = chars.utf8.first,
+           byte < 0x80 {
+            key = chars
+        } else {
+            key = String(NeatelleCore.shortcutKeyForKeyCode(event.keyCode))
+        }
+        if !key.isEmpty, let manager = undoManager {
             let action = NeatelleCore.undoRedoShortcutAction(
                 std.string(key),
                 modifiers.contains(.command),

@@ -2938,9 +2938,21 @@ final class MarkdownTextView: NSTextView {
         super.keyDown(with: event)
     }
 
+    private static func shortcutKey(from event: NSEvent) -> String {
+        if let chars = event.charactersIgnoringModifiers,
+           chars.utf8.count == 1,
+           let byte = chars.utf8.first,
+           byte < 0x80 {
+            return chars
+        }
+        return String(NeatelleCore.shortcutKeyForKeyCode(event.keyCode))
+    }
+
     private func handleFormattingShortcut(_ event: NSEvent) -> Bool {
+        guard window?.firstResponder === self else { return false }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard let key = event.charactersIgnoringModifiers else { return false }
+        let key = Self.shortcutKey(from: event)
+        guard !key.isEmpty else { return false }
         let action = NeatelleCore.formattingShortcutAction(
             std.string(key),
             modifiers.contains(.command),
@@ -2977,13 +2989,14 @@ final class MarkdownTextView: NSTextView {
 
     private func handleUndoRedoShortcut(_ event: NSEvent, allowCommand: Bool) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard let key = event.charactersIgnoringModifiers else { return false }
+        let key = Self.shortcutKey(from: event)
+        guard !key.isEmpty else { return false }
         let action = NeatelleCore.undoRedoShortcutAction(
             std.string(key),
             allowCommand && modifiers.contains(.command),
             modifiers.contains(.shift),
             modifiers.contains(.option),
-            modifiers.contains(.control)
+            false
         )
         guard action == .undo || action == .redo, let manager = activeUndoManager else { return false }
         if action == .redo {
