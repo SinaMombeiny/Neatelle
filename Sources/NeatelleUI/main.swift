@@ -228,6 +228,13 @@ struct NeatelleApp: App {
                 }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
             }
+            CommandGroup(replacing: .newItem) {
+                Button("New Draft") {
+                    commandRelay.createNote()
+                }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(commandRelay.isNewNoteDisabled)
+            }
             CommandGroup(replacing: .printItem) {}
             CommandGroup(after: .textEditing) {
                 Button("Make Text Bigger") {
@@ -672,6 +679,7 @@ struct ContentView: View {
     @State private var isWindowResizing = false
     @State private var currentDraftIsEmpty = false
     @State private var createdEmptyDraftId: String?
+    @State private var editorFocusRequest = 0
     @Binding var preferences: WritingPreferences
     @Binding var noteFontSize: Double
     @Binding var showsNotes: Bool
@@ -737,12 +745,14 @@ struct ContentView: View {
                         topSafeZoneHeight: isFullScreen ? 44 : 58,
                         bottomContentInset: 56,
                         isEditorHidden: showingRecentlyDeleted,
+                        focusRequestRevision: editorFocusRequest,
                         linkRequest: $linkRequest,
                         undoManager: undoController.undoManager,
                         commandRelay: commandRelay,
                         onDocumentChanged: scheduleNotesRefresh,
                         onContentEmptyChanged: { isEmpty in
                             currentDraftIsEmpty = isEmpty
+                            commandRelay.isNewNoteDisabled = isEmpty
                         },
                         onSelectNote: selectNote,
                         toggleNotes: { setNotesVisible(!showsNotes) },
@@ -799,6 +809,7 @@ struct ContentView: View {
         .frame(minWidth: 700, minHeight: 480)
         .onAppear {
             isFullScreen = NSApp.keyWindow?.styleMask.contains(.fullScreen) == true
+            commandRelay.onCreateNote = { createNote() }
             loadCurrentNote(refreshLibrary: false)
             if !hasLoadedLibrary {
                 // Let the editor render its first frame, then scan the sidebar
@@ -814,6 +825,9 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
             isFullScreen = false
+        }
+        .onChange(of: currentDraftIsEmpty) { _, isEmpty in
+            commandRelay.isNewNoteDisabled = isEmpty
         }
         .onChange(of: showingRecentlyDeleted) { _, isShowing in
             if isShowing {
@@ -882,6 +896,7 @@ struct ContentView: View {
             isWindowResizing = false
         }
         .onDisappear {
+            commandRelay.onCreateNote = nil
             startupLibraryTask?.cancel()
             startupLibraryTask = nil
             pendingLibraryRefresh?.cancel()
@@ -1085,11 +1100,16 @@ struct ContentView: View {
         let previousActive = activeNote
         let createdIdentifier = String(NeatelleCore.createNoteString())
         guard !createdIdentifier.isEmpty else { return }
+        if showingRecentlyDeleted {
+            showingRecentlyDeleted = false
+        }
         activeNote = createdIdentifier
         createdEmptyDraftId = createdIdentifier
         currentDraftIsEmpty = true
+        commandRelay.isNewNoteDisabled = true
         noteFontSize = 0
         documentRevision &+= 1
+        editorFocusRequest &+= 1
         refreshActiveNotes()
         NeatelleLogger.log(.info, category: "Drafts", "Created draft \(createdIdentifier)")
         registerCreateNoteUndo(createdId: createdIdentifier, previousActiveId: previousActive)

@@ -64,6 +64,14 @@ struct LinkInsertion: Identifiable {
 final class EditorCommandRelay {
     weak var coordinator: EditorTextView.Coordinator?
     weak var textView: MarkdownTextView?
+    var onCreateNote: (() -> Void)?
+    var isNewNoteDisabled: Bool = false
+
+    func createNote() { onCreateNote?() }
+    func focusEditor(placeCursorAtStart: Bool = false) {
+        guard let textView else { return }
+        coordinator?.focusEditor(textView, placeCursorAtStart: placeCursorAtStart)
+    }
 
     func toggleBold() { guard let textView else { return }; coordinator?.toggleSpan("bold", in: textView) }
     func toggleItalic() { guard let textView else { return }; coordinator?.toggleSpan("italic", in: textView) }
@@ -640,6 +648,7 @@ struct EditorTextView: NSViewRepresentable {
     var topSafeZoneHeight: CGFloat = 58
     var bottomContentInset: CGFloat = 56
     var isEditorHidden: Bool = false
+    var focusRequestRevision: Int = 0
     @Binding var linkRequest: LinkRequest?
     let undoManager: UndoManager
     let commandRelay: EditorCommandRelay
@@ -756,10 +765,15 @@ struct EditorTextView: NSViewRepresentable {
         let resolvedNoteId = noteId.isEmpty ? String(NeatelleCore.activeNoteIdString()) : noteId
         coordinator.loadMarkdown(initialMarkdown, into: textView, noteId: resolvedNoteId, revision: documentRevision)
         coordinator.startObservingInputSource(for: textView)
-        DispatchQueue.main.async { [weak textView] in
-            guard let textView, let window = textView.window else { return }
-            if window.firstResponder == nil || window.firstResponder === window {
-                window.makeFirstResponder(textView)
+        if focusRequestRevision > 0 && !isEditorHidden {
+            coordinator.lastHandledFocusRequest = focusRequestRevision
+            coordinator.focusEditor(textView, placeCursorAtStart: true)
+        } else {
+            DispatchQueue.main.async { [weak textView] in
+                guard let textView, let window = textView.window else { return }
+                if window.firstResponder == nil || window.firstResponder === window {
+                    window.makeFirstResponder(textView)
+                }
             }
         }
         return scrollView
@@ -828,6 +842,11 @@ struct EditorTextView: NSViewRepresentable {
             context.coordinator.attachCodeBlockDelegates(in: textView, syncViews: false)
             context.coordinator.applyVisualStyles(to: textView)
         }
+
+        if context.coordinator.lastHandledFocusRequest != focusRequestRevision {
+            context.coordinator.lastHandledFocusRequest = focusRequestRevision
+            context.coordinator.focusEditor(textView, placeCursorAtStart: true)
+        }
     }
 
     @MainActor
@@ -835,6 +854,7 @@ struct EditorTextView: NSViewRepresentable {
         fileprivate var parent: EditorTextView
         var currentNoteId: String = ""
         var lastDocumentRevision: Int = -1
+        var lastHandledFocusRequest: Int = 0
         var lastSerializedMarkdown: String?
         var lastPreferences: WritingPreferences?
         var lastNoteFontSize: Double?
@@ -1107,6 +1127,33 @@ struct EditorTextView: NSViewRepresentable {
             pendingCoreSyncMarkdown = nil
             NeatelleCore.setBody(std.string(markdown))
             parent.onDocumentChanged()
+        }
+
+        func focusEditor(_ textView: MarkdownTextView, placeCursorAtStart: Bool) {
+            let targetRange = NSRange(location: 0, length: 0)
+            let applyFocus = { @MainActor [weak self, weak textView] in
+                guard let self, let textView, !textView.isHidden,
+                      textView.enclosingScrollView?.isHidden != true,
+                      let window = textView.window,
+                      window.attachedSheet == nil else { return }
+                if placeCursorAtStart {
+                    if textView.selectedRange() != targetRange {
+                        textView.setSelectedRange(targetRange)
+                    }
+                    textView.scrollRangeToVisible(targetRange)
+                }
+                if window.firstResponder !== textView {
+                    window.makeFirstResponder(textView)
+                }
+                if textView.typingAttributes[.paragraphStyle] == nil {
+                    textView.typingAttributes[.paragraphStyle] = self.paragraphStyle(for: self.currentKeyboardDirection)
+                }
+                textView.needsDisplay = true
+            }
+            applyFocus()
+            DispatchQueue.main.async {
+                applyFocus()
+            }
         }
 
         @discardableResult
