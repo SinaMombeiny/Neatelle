@@ -25,6 +25,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Lint GitHub workflows
+        run: |
+          brew install actionlint
+          actionlint
+
       - name: Build release configuration
         run: swift build -c release --arch arm64 --jobs 2
 
