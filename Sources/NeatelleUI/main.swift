@@ -1303,8 +1303,9 @@ struct ContentView: View {
             deletedNotePreviewText = ""
             return
         }
+        let rawBody = NeatelleCore.deletedNoteBodyString(std.string(identifier))
         selectedDeletedNoteId = identifier
-        deletedNotePreviewText = String(NeatelleCore.deletedNoteBodyString(std.string(identifier)))
+        deletedNotePreviewText = rawBody.empty() ? "" : String(NeatelleCore.parseMarkdownDoc(rawBody).text)
     }
 
     private var recentlyDeletedPlaceholderView: some View {
@@ -1337,9 +1338,7 @@ struct ContentView: View {
     private func deletedNotePreviewView(for identifier: String) -> some View {
         let effectiveFontSize = noteFontSize > 0 ? noteFontSize : preferences.fontSize
         let summary = deletedNotes.first(where: { $0.id == identifier })
-        let previewText = deletedNotePreviewText.isEmpty
-            ? "Empty Draft"
-            : String(NeatelleCore.parseMarkdownDoc(std.string(deletedNotePreviewText)).text)
+        let previewText = deletedNotePreviewText.isEmpty ? "Empty Draft" : deletedNotePreviewText
         DeletedNotePreviewTextView(
             text: previewText,
             isEmpty: deletedNotePreviewText.isEmpty,

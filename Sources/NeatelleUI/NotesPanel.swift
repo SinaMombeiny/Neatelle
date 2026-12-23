@@ -64,12 +64,10 @@ struct NotesPanel: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Namespace private var activeNoteGlassNamespace
-    @Namespace private var deletedNoteGlassNamespace
     @State private var displayedActiveNote = ""
     @State private var notesSelection = NeatelleCore.NoteSelectionState()
     @State private var deletedSelection = NeatelleCore.NoteSelectionState()
     @State private var materializedNoteIds: Set<String> = []
-    @State private var materializedDeletedNoteIds: Set<String> = []
     @State private var hoveredNoteId: String?
     @State private var pendingSelectTask: Task<Void, Never>?
     @State private var isHoveringNewNote = false
@@ -638,55 +636,38 @@ struct NotesPanel: View {
         let nowEpoch = Int64(Date().timeIntervalSince1970)
         let selectedIds = selectedDeletedIds
         let selectedSet = Set(selectedIds)
-        let singleSelectedId = selectedIds.count == 1 ? selectedIds[0] : (selectedDeletedNoteId ?? "")
-        let hasSingleGlass = !singleSelectedId.isEmpty && materializedDeletedNoteIds.contains(singleSelectedId) && selectedIds.count <= 1
         let isDark = colorScheme == .dark
 
-        return ZStack(alignment: .topLeading) {
-            if hasSingleGlass {
-                activeSelectionBackground
-                    .padding(.vertical, 1)
-                    .matchedGeometryEffect(id: singleSelectedId, in: deletedNoteGlassNamespace, isSource: false)
-                    .allowsHitTesting(false)
-            }
+        return LazyVStack(spacing: 0) {
+            ForEach(deletedNotes.indices, id: \.self) { index in
+                let note = deletedNotes[index]
+                let isSelected = selectedSet.contains(note.id)
+                let connectTop = isSelected && index > 0 && selectedSet.contains(deletedNotes[index - 1].id)
+                let connectBottom = isSelected && index + 1 < deletedNotes.count && selectedSet.contains(deletedNotes[index + 1].id)
+                let daysLeft = Int(NeatelleCore.trashDaysRemaining(note.deletedAt, nowEpoch))
 
-            LazyVStack(spacing: 0) {
-                ForEach(deletedNotes.indices, id: \.self) { index in
-                    let note = deletedNotes[index]
-                    let isSelected = selectedSet.contains(note.id)
-                    let connectTop = isSelected && index > 0 && selectedSet.contains(deletedNotes[index - 1].id)
-                    let connectBottom = isSelected && index + 1 < deletedNotes.count && selectedSet.contains(deletedNotes[index + 1].id)
-                    let daysLeft = Int(NeatelleCore.trashDaysRemaining(note.deletedAt, nowEpoch))
-
-                    Button {
-                        handleDeletedNoteClick(note.id)
-                    } label: {
-                        DeletedNoteRowView(
-                            title: note.title,
-                            daysLeft: daysLeft,
-                            isSelected: isSelected,
-                            connectTop: connectTop,
-                            connectBottom: connectBottom,
-                            hasSharedSingleGlass: hasSingleGlass,
-                            isDark: isDark,
-                            onHoverChanged: { hovering in
-                                if hovering {
-                                    deletedHoverTracker.hoveredId = note.id
-                                } else if deletedHoverTracker.hoveredId == note.id {
-                                    deletedHoverTracker.hoveredId = nil
-                                }
+                Button {
+                    handleDeletedNoteClick(note.id)
+                } label: {
+                    DeletedNoteRowView(
+                        title: note.title,
+                        daysLeft: daysLeft,
+                        isSelected: isSelected,
+                        connectTop: connectTop,
+                        connectBottom: connectBottom,
+                        isDark: isDark,
+                        onHoverChanged: { hovering in
+                            if hovering {
+                                deletedHoverTracker.hoveredId = note.id
+                            } else if deletedHoverTracker.hoveredId == note.id {
+                                deletedHoverTracker.hoveredId = nil
                             }
-                        )
-                        .background {
-                            Color.clear
-                                .matchedGeometryEffect(id: note.id, in: deletedNoteGlassNamespace, isSource: true)
                         }
-                    }
-                    .id(note.id)
-                    .buttonStyle(.plain)
-                    .onAppear { materializedDeletedNoteIds.insert(note.id) }
-                    .onDisappear { materializedDeletedNoteIds.remove(note.id) }
-                    .contextMenu {
+                    )
+                }
+                .id(note.id)
+                .buttonStyle(.plain)
+                .contextMenu {
                         let isPartOfMulti = selectedIds.count > 1 && selectedSet.contains(note.id)
                         let targets = isPartOfMulti ? selectedIds : [note.id]
                         if targets.count > 1 {
@@ -725,7 +706,6 @@ struct NotesPanel: View {
                 }
             }
         }
-    }
 
     // MARK: - Selection Helpers (C++ backed)
 
@@ -1330,7 +1310,6 @@ private struct DeletedNoteRowView: View {
     let isSelected: Bool
     let connectTop: Bool
     let connectBottom: Bool
-    let hasSharedSingleGlass: Bool
     let isDark: Bool
     let onHoverChanged: (Bool) -> Void
 
@@ -1373,9 +1352,19 @@ private struct DeletedNoteRowView: View {
                     style: .continuous
                 )
                 .fill(Color.primary.opacity(isDark ? 0.11 : 0.09))
-            } else if isSelected && !hasSharedSingleGlass {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
+            } else if isSelected {
+                let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+                shape
                     .fill(Color.primary.opacity(isDark ? 0.11 : 0.09))
+                    .overlay {
+                        if #available(macOS 26.0, *) {
+                            shape
+                                .strokeBorder(
+                                    isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06),
+                                    lineWidth: 0.5
+                                )
+                        }
+                    }
                     .padding(.vertical, 1)
             } else if isHovered {
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
