@@ -27,8 +27,9 @@ jobs:
 
       - name: Lint GitHub workflows
         run: |
-          brew install actionlint
+          brew install actionlint zizmor
           actionlint
+          zizmor .github/workflows
 
       - name: Build release configuration
         run: swift build -c release --arch arm64 --jobs 2
