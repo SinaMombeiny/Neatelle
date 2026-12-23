@@ -4,9 +4,21 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - "LICENSE.*"
+      - ".gitignore"
+      - ".gitattributes"
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - "LICENSE.*"
+      - ".gitignore"
+      - ".gitattributes"
   schedule:
     - cron: "30 4 * * 1"
 
