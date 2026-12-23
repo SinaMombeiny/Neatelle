@@ -2,6 +2,7 @@
 #include "JsonSupport.hpp"
 
 #if defined(__APPLE__)
+#include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <crt_externs.h>
 #endif
@@ -174,9 +175,110 @@ std::vector<std::string> jsonObjectsInArray(
     return objects;
 }
 
+std::string strictJsonStringValue(std::string_view json, std::string_view key) {
+    const size_t keyPosition = Json::findKey(json, key);
+    if (keyPosition == std::string_view::npos) return {};
+    const size_t colon = json.find(':', keyPosition + key.size() + 2);
+    if (colon == std::string_view::npos) return {};
+    size_t valueStart = colon + 1;
+    while (valueStart < json.size() &&
+           (json[valueStart] == ' ' || json[valueStart] == '\n' ||
+            json[valueStart] == '\r' || json[valueStart] == '\t')) {
+        ++valueStart;
+    }
+    if (valueStart >= json.size() || json[valueStart] != '"') return {};
+    size_t closingQuote = valueStart + 1;
+    bool escaped = false;
+    for (; closingQuote < json.size(); ++closingQuote) {
+        if (json[closingQuote] == '\\' && !escaped) {
+            escaped = true;
+            continue;
+        }
+        if (json[closingQuote] == '"' && !escaped) break;
+        escaped = false;
+    }
+    if (closingQuote >= json.size()) return {};
+    return Json::unescape(json.substr(valueStart + 1, closingQuote - valueStart - 1));
+}
+
+bool isHexSha256(std::string_view value) {
+    if (value.size() != 64) return false;
+    for (char ch : value) {
+        const bool hex = (ch >= '0' && ch <= '9') ||
+                         (ch >= 'a' && ch <= 'f') ||
+                         (ch >= 'A' && ch <= 'F');
+        if (!hex) return false;
+    }
+    return true;
+}
+
+std::string lowercaseCopy(std::string value) {
+    for (char &ch : value) {
+        if (ch >= 'A' && ch <= 'F') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return value;
+}
+
+std::string extractExpectedSha256(std::string_view digest) {
+    constexpr std::string_view kPrefix = "sha256:";
+    if (digest.rfind(kPrefix, 0) != 0) return {};
+    const std::string_view hex = digest.substr(kPrefix.size());
+    if (!isHexSha256(hex)) return {};
+    return lowercaseCopy(std::string(hex));
+}
+
+bool constantTimeEquals(std::string_view left, std::string_view right) {
+    if (left.size() != right.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < left.size(); ++i) {
+        diff |= static_cast<unsigned char>(left[i] ^ right[i]);
+    }
+    return diff == 0;
+}
+
+std::string sha256HexOfFile(const std::filesystem::path &path) {
+#if defined(__APPLE__)
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return {};
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    char buffer[65536];
+    while (input) {
+        input.read(buffer, sizeof(buffer));
+        const std::streamsize count = input.gcount();
+        if (count > 0) {
+            CC_SHA256_Update(&ctx, buffer, static_cast<CC_LONG>(count));
+        }
+    }
+    if (!input.eof()) return {};
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(CC_SHA256_DIGEST_LENGTH * 2);
+    for (unsigned char byte : digest) {
+        hex.push_back(kHex[byte >> 4]);
+        hex.push_back(kHex[byte & 0x0f]);
+    }
+    return hex;
+#else
+    (void)path;
+    return {};
+#endif
+}
+
+bool verifyPackageSha256(const std::filesystem::path &packagePath,
+                         const std::string &expectedSha256) {
+    if (!isHexSha256(expectedSha256)) return false;
+    const std::string actual = sha256HexOfFile(packagePath);
+    if (actual.empty()) return false;
+    return constantTimeEquals(actual, lowercaseCopy(expectedSha256));
+}
+
 struct ReleaseInfo {
     std::string tag;
     std::string packageURL;
+    std::string expectedSha256;
 };
 
 std::optional<ReleaseInfo> latestRelease(const std::filesystem::path &staging) {
@@ -193,27 +295,31 @@ std::optional<ReleaseInfo> latestRelease(const std::filesystem::path &staging) {
 
     const auto json = readText(jsonPath);
     if (!json) return std::nullopt;
-    const auto tag = Json::stringValue(*json, "tag_name");
+    const auto tag = strictJsonStringValue(*json, "tag_name");
     if (tag.empty()) return std::nullopt;
 
     std::string packageURL;
+    std::string expectedSha256;
     const std::string expectedPrefix = std::string("https://github.com/") + kRepository + "/";
     const std::string preferredName = "Neatelle-" + normalizedVersion(tag) + "-MacOS.pkg";
     for (const auto &asset : jsonObjectsInArray(*json, "assets")) {
-        const auto name = Json::stringValue(asset, "name");
-        const auto url = Json::stringValue(asset, "browser_download_url");
+        const auto name = strictJsonStringValue(asset, "name");
+        const auto url = strictJsonStringValue(asset, "browser_download_url");
+        const auto digest = extractExpectedSha256(strictJsonStringValue(asset, "digest"));
         if (name.empty() || url.empty() || url.rfind(expectedPrefix, 0) != 0) continue;
         if (name == preferredName) {
             packageURL = url;
+            expectedSha256 = digest;
             break;
         }
         if (packageURL.empty() && (name == kUpdatePackageName ||
             (name.rfind("Neatelle-", 0) == 0 && name.size() > 4 &&
              name.compare(name.size() - 4, 4, ".pkg") == 0))) {
             packageURL = url;
+            expectedSha256 = digest;
         }
     }
-    return ReleaseInfo{tag, packageURL};
+    return ReleaseInfo{tag, packageURL, expectedSha256};
 }
 
 std::filesystem::path currentAppPath() {
@@ -294,6 +400,16 @@ std::filesystem::path extractedAppPath(const std::filesystem::path &expanded) {
     return expanded / "Payload" / "Neatelle.app";
 }
 
+bool verifyAppSignature(const std::filesystem::path &appPath) {
+#if defined(__APPLE__)
+    return runCommand({"/usr/bin/codesign", "--verify", "--strict", "--deep",
+                       appPath.string()});
+#else
+    (void)appPath;
+    return false;
+#endif
+}
+
 bool prepareReplacement(const std::filesystem::path &source,
                         const std::filesystem::path &replacement) {
 #if defined(__APPLE__)
@@ -336,12 +452,14 @@ std::string executablePath() {
 }
 
 void launchInstaller(const std::filesystem::path &packagePath,
-                     const std::filesystem::path &destination) {
+                     const std::filesystem::path &destination,
+                     const std::string &expectedSha256) {
     const std::string executable = executablePath();
     if (executable.empty()) throw std::runtime_error("Could not locate Neatelle's executable.");
     const std::string pid = std::to_string(getpid());
     std::vector<std::string> arguments{
-        executable, "--neatelle-install-update", packagePath.string(), destination.string(), pid
+        executable, "--neatelle-install-update", packagePath.string(), destination.string(),
+        pid, expectedSha256
     };
     std::vector<char *> argv;
     for (auto &argument : arguments) argv.push_back(argument.data());
@@ -353,7 +471,12 @@ void launchInstaller(const std::filesystem::path &packagePath,
 
 void installUpdatePackage(const std::filesystem::path &packagePath,
                           const std::filesystem::path &destination,
-                          pid_t oldPID) {
+                          pid_t oldPID,
+                          const std::string &expectedSha256) {
+    if (!verifyPackageSha256(packagePath, expectedSha256)) {
+        throw std::runtime_error("The downloaded update failed SHA-256 integrity verification.");
+    }
+
     const auto staging = makeStagingDirectory("Neatelle-install");
     if (staging.empty()) throw std::runtime_error("Could not create a temporary update folder.");
     const auto expanded = staging / "expanded";
@@ -373,6 +496,9 @@ void installUpdatePackage(const std::filesystem::path &packagePath,
         bundleString(destination, "CFBundleIdentifier") != kBundleIdentifier ||
         newVersion.empty() || !isNewer(newVersion, oldVersion)) {
         throw std::runtime_error("The downloaded package is not a newer Neatelle application.");
+    }
+    if (!verifyAppSignature(extracted)) {
+        throw std::runtime_error("The downloaded update failed macOS code signature verification.");
     }
 
     while (kill(oldPID, 0) == 0 || errno == EPERM) {
@@ -437,6 +563,9 @@ void checkForUpdatesWorker(bool silent) {
         if (release->packageURL.empty()) {
             throw std::runtime_error("The latest Neatelle release does not include a macOS installer package.");
         }
+        if (!isHexSha256(release->expectedSha256)) {
+            throw std::runtime_error("The latest Neatelle release is missing a SHA-256 integrity digest.");
+        }
 
         if (!askUpdatePermission(
                 "Update Available",
@@ -455,6 +584,9 @@ void checkForUpdatesWorker(bool silent) {
                          "--output", packagePath.string(), release->packageURL})) {
             throw std::runtime_error("Could not download the Neatelle update.");
         }
+        if (!verifyPackageSha256(packagePath, release->expectedSha256)) {
+            throw std::runtime_error("The downloaded update failed SHA-256 integrity verification.");
+        }
 
         const auto expanded = staging / "expanded";
         if (!extractPackage(packagePath, expanded)) {
@@ -467,6 +599,9 @@ void checkForUpdatesWorker(bool silent) {
             newVersion.empty() || !isNewer(newVersion, installed) ||
             normalizedVersion(release->tag) != normalizedVersion(newVersion)) {
             throw std::runtime_error("The downloaded package is not the expected newer Neatelle app.");
+        }
+        if (!verifyAppSignature(extracted)) {
+            throw std::runtime_error("The downloaded update failed macOS code signature verification.");
         }
 
         const auto destination = currentAppPath();
@@ -482,7 +617,7 @@ void checkForUpdatesWorker(bool silent) {
         }
 
         std::filesystem::remove_all(expanded);
-        launchInstaller(packagePath, destination);
+        launchInstaller(packagePath, destination, release->expectedSha256);
         if (kill(getpid(), SIGTERM) != 0) {
             throw std::runtime_error("Could not quit Neatelle to finish installing the update.");
         }
@@ -543,13 +678,14 @@ bool runInstallerIfNeeded(int argc, char **arguments) {
     argc = *processArgc;
     arguments = *processArgv;
 #endif
-    if (argc != 5 || arguments == nullptr ||
+    if (argc != 6 || arguments == nullptr ||
         std::strcmp(arguments[1], "--neatelle-install-update") != 0) return false;
 
     const long oldPID = std::strtol(arguments[4], nullptr, 10);
-    if (oldPID <= 0) std::exit(EXIT_FAILURE);
+    const std::string expectedSha256 = arguments[5] ? arguments[5] : "";
+    if (oldPID <= 0 || !isHexSha256(expectedSha256)) std::exit(EXIT_FAILURE);
     try {
-        installUpdatePackage(arguments[2], arguments[3], static_cast<pid_t>(oldPID));
+        installUpdatePackage(arguments[2], arguments[3], static_cast<pid_t>(oldPID), expectedSha256);
         std::exit(EXIT_SUCCESS);
     } catch (const std::exception &error) {
         showMessage("Update Neatelle", error.what());
