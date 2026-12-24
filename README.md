@@ -21,16 +21,12 @@ The core engine (`NeatelleCore`) is written in C++ so it can compile natively on
 
 Requires **macOS 14.0 or later** on **Apple silicon** (`arm64`).
 
-1. Download `Neatelle-<version>-MacOS.pkg` from [GitHub Releases](../../releases).
-2. Double-click the `.pkg` to install `Neatelle.app` into `/Applications`.
+1. Download `Neatelle-<version>-MacOS.pkg` from [GitHub Releases](https://github.com/SinaMombeiny/Neatelle/releases).
+2. Double-click the downloaded `.pkg` file, then click **Done** on the macOS warning prompt.
+3. Open **System Settings → Privacy & Security**.
+4. Scroll down to **Security**, click **Open Anyway** next to Neatelle, and confirm to run the installer.
 
-### First launch
-
-If the release isn't signed with an Apple Developer ID yet, macOS may block it on first open:
-
-1. Try opening **Neatelle** once and dismiss the warning.
-2. Open **System Settings → Privacy & Security**.
-3. Scroll to **Security**, click **Open Anyway** next to Neatelle, and confirm.
+> **Note:** You only need to do this on your first installation because the app is not yet signed with an Apple Developer ID (which costs $99/year). Future in-app updates will install smoothly without repeating these steps.
 
 ## Keyboard Shortcuts
 
@@ -68,7 +64,6 @@ If the release isn't signed with an Apple Developer ID yet, macOS may block it o
 ## Architecture
 
 - **`Sources/NeatelleCore` (C++):** Owns draft storage, Markdown parsing and serialization, syntax highlighting, undo coalescing, writing preferences, debounced autosave, logging, diagnostics, and the GitHub release updater.
-- **`Sources/NeatelleIcon` (C++):** Programmatically renders the Neatelle app icon with Core Graphics, Core Foundation, and ImageIO at build time.
 - **`Sources/NeatelleUI` (SwiftUI / AppKit):** Handles the macOS window chrome, sidebar, text view, code blocks, settings, and log inspector.
 - **Data location:** Drafts and preferences are stored locally in `~/Documents/Neatelle Drafts/`.
 
