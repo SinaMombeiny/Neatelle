@@ -137,9 +137,6 @@ struct NeatelleApp: App {
         _ = NeatelleCore.runInstallerIfNeeded()
         NeatelleCore.initialize()
         NeatelleCore.checkForUpdatesOnLaunch()
-        Task.detached(priority: .background) {
-            Self.removeCustomICloudFolderIconIfNeeded()
-        }
         _preferences = State(initialValue: WritingPreferences.load())
         _noteFontSize = State(initialValue: NeatelleCore.noteFontSize())
         Task { @MainActor in
@@ -373,16 +370,6 @@ struct NeatelleApp: App {
         }
     }
 
-    private nonisolated static func removeCustomICloudFolderIconIfNeeded() {
-        let iCloudFolder = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/Neatelle", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: iCloudFolder.path) else { return }
-        NSWorkspace.shared.setIcon(nil, forFile: iCloudFolder.path, options: [])
-        let iconFile = iCloudFolder.appendingPathComponent("Icon\r")
-        if FileManager.default.fileExists(atPath: iconFile.path) {
-            try? FileManager.default.removeItem(at: iconFile)
-        }
-    }
 }
 
 private struct AboutNeatelleView: View {

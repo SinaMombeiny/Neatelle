@@ -397,7 +397,18 @@ bool extractPackage(const std::filesystem::path &packagePath,
 }
 
 std::filesystem::path extractedAppPath(const std::filesystem::path &expanded) {
-    return expanded / "Payload" / "Neatelle.app";
+    const auto direct = expanded / "Payload" / "Neatelle.app";
+    std::error_code error;
+    if (std::filesystem::is_directory(direct, error)) return direct;
+    // productbuild distribution packages place component payloads under <name>.pkg/Payload/.
+    for (const auto &entry : std::filesystem::directory_iterator(expanded, error)) {
+        if (!entry.is_directory(error)) continue;
+        if (entry.path().extension() == ".pkg") {
+            const auto nested = entry.path() / "Payload" / "Neatelle.app";
+            if (std::filesystem::is_directory(nested, error)) return nested;
+        }
+    }
+    return direct;
 }
 
 bool verifyAppSignature(const std::filesystem::path &appPath) {

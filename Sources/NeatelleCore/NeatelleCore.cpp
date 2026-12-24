@@ -207,14 +207,10 @@ std::filesystem::path resolveStorageDirectory() {
     }
 #elif defined(__APPLE__)
     if (const char *home = std::getenv("HOME"); home != nullptr && *home != '\0') {
-        const auto iCloudDir = std::filesystem::path(home) / "Library" / "Mobile Documents" / "com~apple~CloudDocs";
+        const auto target = std::filesystem::path(home) / "Documents" / "Neatelle Drafts";
         std::error_code error;
-        if (std::filesystem::exists(iCloudDir, error)) {
-            const auto target = iCloudDir / "Neatelle";
-            std::filesystem::create_directories(target, error);
-            if (!error) return target;
-        }
-        return std::filesystem::path(home) / "Library" / "Application Support" / "Neatelle";
+        std::filesystem::create_directories(target, error);
+        return target;
     }
 #else
     if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg != nullptr && *xdg == '/') {
@@ -245,7 +241,7 @@ void invalidateStorageDirectory() {
 }
 
 std::filesystem::path storageFile() { return storageDirectory() / "Document.json"; }
-std::filesystem::path notesDirectory() { return storageDirectory() / "Notes"; }
+std::filesystem::path notesDirectory() { return storageDirectory() / "Drafts"; }
 std::filesystem::path noteFile(const std::string &identifier) { return notesDirectory() / (identifier + ".json"); }
 std::filesystem::path trashDirectory() { return storageDirectory() / "RecentlyDeleted"; }
 std::filesystem::path trashedNoteFile(const std::string &identifier) { return trashDirectory() / (identifier + ".json"); }
@@ -1123,28 +1119,6 @@ void initialize() {
     preferencesDirty = false;
     saveScheduled = false;
 
-#if defined(__APPLE__)
-    if (const char *home = std::getenv("HOME"); home != nullptr && *home != '\0') {
-        const auto localDir = std::filesystem::path(home) / "Library" / "Application Support" / "Neatelle";
-        const auto activeDir = storageDirectory();
-        if (activeDir != localDir && std::filesystem::exists(localDir / "Notes")) {
-            std::error_code copyErr;
-            bool hasICloudNotes = false;
-            if (std::filesystem::exists(notesDirectory(), copyErr)) {
-                for (const auto &entry : std::filesystem::directory_iterator(notesDirectory(), copyErr)) {
-                    if (!copyErr && entry.is_regular_file() && entry.path().extension() == ".json") {
-                        hasICloudNotes = true;
-                        break;
-                    }
-                }
-            }
-            if (!hasICloudNotes) {
-                std::filesystem::copy(localDir, activeDir,
-                    std::filesystem::copy_options::recursive | std::filesystem::copy_options::skip_existing, copyErr);
-            }
-        }
-    }
-#endif
 
     loadPinnedNotesLocked();
     loadPreferencesLocked();

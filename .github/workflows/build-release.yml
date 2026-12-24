@@ -173,6 +173,40 @@ jobs:
             fi
           done
 
+          COMPONENT_PKG="$RUNNER_TEMP/Neatelle-component.pkg"
+          INSTALLER_ASSETS="$RUNNER_TEMP/installer-assets"
+          rm -rf "$INSTALLER_ASSETS" "$COMPONENT_PKG"
+          mkdir -p "$INSTALLER_ASSETS"
+
+          cat > "$INSTALLER_ASSETS/welcome.txt" <<EOF
+          Neatelle is a fast, distraction-free writing app for macOS. This installer will place Neatelle in your Applications folder (requires Apple silicon and macOS 14 or later).
+
+          Your notes stay stored locally on your Mac.
+
+          Please make sure you downloaded this installer from the official repository:
+          https://github.com/SinaMombeiny/Neatelle/releases
+          EOF
+
+          cat > "$INSTALLER_ASSETS/Distribution.xml" <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <installer-gui-script minSpecVersion="2">
+              <title>Neatelle ${VERSION}</title>
+              <welcome file="welcome.txt" mime-type="text/plain"/>
+              <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+              <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+              <choices-outline>
+                  <line choice="default">
+                      <line choice="${BUNDLE_ID}"/>
+                  </line>
+              </choices-outline>
+              <choice id="default"/>
+              <choice id="${BUNDLE_ID}" visible="false">
+                  <pkg-ref id="${BUNDLE_ID}"/>
+              </choice>
+              <pkg-ref id="${BUNDLE_ID}" version="${VERSION}" onConclusion="none">Neatelle-component.pkg</pkg-ref>
+          </installer-gui-script>
+          EOF
+
           if [[ "$SIGNING_CONFIGURED" == "true" ]]; then
             for secret_name in BUILD_CERTIFICATE_BASE64 INSTALLER_CERTIFICATE_BASE64 P12_PASSWORD INSTALLER_P12_PASSWORD KEYCHAIN_PASSWORD NOTARIZATION_APPLE_ID NOTARIZATION_PASSWORD NOTARIZATION_TEAM_ID; do
               if [[ -z "${!secret_name:-}" ]]; then
@@ -204,7 +238,8 @@ jobs:
             security import "$INSTALLER_CERTIFICATE_PATH" \
               -k "$KEYCHAIN_PATH" \
               -P "$INSTALLER_P12_PASSWORD" \
-              -T /usr/bin/pkgbuild
+              -T /usr/bin/pkgbuild \
+              -T /usr/bin/productbuild
             security default-keychain -d user -s "$KEYCHAIN_PATH"
             security set-key-partition-list \
               -S apple-tool:,apple:,codesign:,productbuild: \
@@ -228,6 +263,12 @@ jobs:
               --install-location /Applications \
               --identifier "$BUNDLE_ID" \
               --version "$VERSION" \
+              "$COMPONENT_PKG"
+
+            productbuild \
+              --distribution "$INSTALLER_ASSETS/Distribution.xml" \
+              --resources "$INSTALLER_ASSETS" \
+              --package-path "$RUNNER_TEMP" \
               --sign "$INSTALLER_SIGNING_IDENTITY" \
               "$PKG_PATH"
 
@@ -250,6 +291,11 @@ jobs:
               --install-location /Applications \
               --identifier "$BUNDLE_ID" \
               --version "$VERSION" \
+              "$COMPONENT_PKG"
+            productbuild \
+              --distribution "$INSTALLER_ASSETS/Distribution.xml" \
+              --resources "$INSTALLER_ASSETS" \
+              --package-path "$RUNNER_TEMP" \
               "$PKG_PATH"
             echo "::warning::No signing secrets were provided. This PKG is unsigned and is not notarized; macOS may block installation until the user explicitly allows it."
           fi

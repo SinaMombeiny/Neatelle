@@ -52,8 +52,8 @@ final class AutosaveTests: XCTestCase {
         let originalHome = getenv("HOME").map { String(cString: $0) }
         let firstHome = FileManager.default.temporaryDirectory
             .appendingPathComponent("NeatelleCompatibilityTests-\(UUID().uuidString)")
-        let support = firstHome.appendingPathComponent("Library/Application Support")
-        let currentDirectory = support.appendingPathComponent("Neatelle")
+        let support = firstHome.appendingPathComponent("Documents")
+        let currentDirectory = support.appendingPathComponent("Neatelle Drafts")
         let documentURL = currentDirectory.appendingPathComponent("Document.json")
         let temporaryURL = URL(fileURLWithPath: documentURL.path + ".tmp")
         let preferencesURL = currentDirectory.appendingPathComponent("Preferences.json")

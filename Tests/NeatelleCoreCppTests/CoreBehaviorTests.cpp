@@ -49,7 +49,7 @@ std::string isolatedHome(const char *name) {
     const auto home = std::filesystem::temp_directory_path() /
         (std::string(name) + "-" + std::to_string(stamp) + "-" + std::to_string(counter.fetch_add(1)));
     std::error_code error;
-    std::filesystem::create_directories(home / "Library" / "Application Support" / "Neatelle" / "Notes", error);
+    std::filesystem::create_directories(home / "Documents" / "Neatelle Drafts" / "Drafts", error);
     setenv("HOME", home.string().c_str(), 1);
     return home.string();
 }
@@ -114,8 +114,8 @@ void testEditsDuringSaveAreNotLost() {
 
     // The save wrote "first"; the dirty flag must survive for "second".
     NeatelleCore::save();
-    const auto notePath = std::filesystem::path(home) / "Library" / "Application Support" /
-        "Neatelle" / "Notes" / (NeatelleCore::activeNoteIdString() + ".json");
+    const auto notePath = std::filesystem::path(home) / "Documents" /
+        "Neatelle Drafts" / "Drafts" / (NeatelleCore::activeNoteIdString() + ".json");
     std::ifstream input(notePath, std::ios::binary);
     const std::string contents((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
     CHECK(contents.find("second") != std::string::npos);
@@ -127,7 +127,7 @@ void testEditsDuringSaveAreNotLost() {
 /// Expired trash is removed at initialize; fresh trash survives.
 void testTrashExpiry() {
     const std::string home = isolatedHome("NeatelleTrashExpiry");
-    const auto trash = std::filesystem::path(home) / "Library" / "Application Support" / "Neatelle" / "RecentlyDeleted";
+    const auto trash = std::filesystem::path(home) / "Documents" / "Neatelle Drafts" / "RecentlyDeleted";
     std::error_code error;
     std::filesystem::create_directories(trash, error);
     const long long now = std::chrono::duration_cast<std::chrono::seconds>(
@@ -209,15 +209,15 @@ void testSerializeWithMultipleCodeBlocks() {
 /// corrupt its own parsing or expire it from the trash.
 void testJsonKeysInsideBodyAreIgnored() {
     const std::string home = isolatedHome("NeatelleJsonKeys");
-    const auto root = std::filesystem::path(home) / "Library" / "Application Support" / "Neatelle";
+    const auto root = std::filesystem::path(home) / "Documents" / "Neatelle Drafts";
     std::error_code error;
-    std::filesystem::create_directories(root / "Notes", error);
+    std::filesystem::create_directories(root / "Drafts", error);
     std::filesystem::create_directories(root / "RecentlyDeleted", error);
     const long long now = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     // Body text that, escaped, still contains the literal quoted keys.
     const std::string body = "talking about \\\"fontSize\\\": 99 and \\\"deletedAt\\\": 1 here";
-    std::ofstream(root / "Notes" / "nkey-0.json", std::ios::binary)
+    std::ofstream(root / "Drafts" / "nkey-0.json", std::ios::binary)
         << "{\"title\":\"Key note\",\"body\":\"" << body << "\",\"modifiedAt\":" << now << "}";
     std::ofstream(root / "RecentlyDeleted" / "nold-0.json", std::ios::binary)
         << "{\"title\":\"Trashed\",\"body\":\"" << body << "\",\"modifiedAt\":" << now
@@ -287,7 +287,7 @@ void testSwitchSnapshotIsAsyncAndKeepsNewestEdits() {
     watchdog.join();
     NeatelleCore::shutdown();
 
-    const auto notes = std::filesystem::path(home) / "Library" / "Application Support" / "Neatelle" / "Notes";
+    const auto notes = std::filesystem::path(home) / "Documents" / "Neatelle Drafts" / "Drafts";
     const auto readNote = [&](const std::string &identifier) {
         std::ifstream input(notes / (identifier + ".json"), std::ios::binary);
         return std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
@@ -301,8 +301,8 @@ void testSwitchSnapshotIsAsyncAndKeepsNewestEdits() {
 /// trash library are populated asynchronously.
 void testInitializeDefersLibraryLoad() {
     const std::string home = isolatedHome("NeatelleDeferredLibrary");
-    const auto root = std::filesystem::path(home) / "Library" / "Application Support" / "Neatelle";
-    const auto notes = root / "Notes";
+    const auto root = std::filesystem::path(home) / "Documents" / "Neatelle Drafts";
+    const auto notes = root / "Drafts";
     const auto trash = root / "RecentlyDeleted";
     std::error_code error;
     std::filesystem::create_directories(notes, error);
@@ -351,8 +351,8 @@ void testInitializeDefersLibraryLoad() {
 /// scan results and tombstones must keep deleted items from reappearing.
 void testLibraryLoadPreservesConcurrentMutations() {
     const std::string home = isolatedHome("NeatelleLibraryRace");
-    const auto root = std::filesystem::path(home) / "Library" / "Application Support" / "Neatelle";
-    const auto notesDir = root / "Notes";
+    const auto root = std::filesystem::path(home) / "Documents" / "Neatelle Drafts";
+    const auto notesDir = root / "Drafts";
     const auto trashDir = root / "RecentlyDeleted";
     std::error_code error;
     std::filesystem::create_directories(notesDir, error);
@@ -430,8 +430,8 @@ void testLibraryLoadPreservesConcurrentMutations() {
 /// later initialize must be able to start a fresh scan cleanly.
 void testShutdownDuringLibraryLoadResetsCleanly() {
     const std::string home = isolatedHome("NeatelleLibraryShutdown");
-    const auto root = std::filesystem::path(home) / "Library" / "Application Support" / "Neatelle";
-    const auto notes = root / "Notes";
+    const auto root = std::filesystem::path(home) / "Documents" / "Neatelle Drafts";
+    const auto notes = root / "Drafts";
     const auto trash = root / "RecentlyDeleted";
     std::error_code error;
     std::filesystem::create_directories(notes, error);
@@ -791,6 +791,59 @@ void testShortcutKeyCodeFallbackAndMappings() {
     CHECK(NeatelleCore::undoRedoShortcutAction("\xD8\xB8", true, false, false, false) == SA::none);
 }
 
+/// Even when an iCloud Neatelle folder already exists with notes, Neatelle
+/// must create/use ~/Documents/Neatelle/, leave iCloud files untouched, and
+/// persist new notes across restart.
+void testUsesDocumentsEvenWhenICloudExists() {
+    static std::atomic<unsigned long long> counter{0};
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto home = std::filesystem::temp_directory_path() /
+        ("NeatelleDocumentsStorage-" + std::to_string(stamp) + "-" + std::to_string(counter.fetch_add(1)));
+    const auto iCloudNotes = home / "Library" / "Mobile Documents" / "com~apple~CloudDocs" / "Neatelle" / "Notes";
+    const auto iCloudNotePath = iCloudNotes / "nicloud-0.json";
+    const std::string iCloudPayload = "{\"title\":\"Old iCloud\",\"body\":\"untouched iCloud note\",\"modifiedAt\":100}";
+    std::error_code error;
+    std::filesystem::create_directories(iCloudNotes, error);
+    {
+        std::ofstream out(iCloudNotePath, std::ios::binary);
+        out << iCloudPayload;
+    }
+    setenv("HOME", home.string().c_str(), 1);
+
+    // Do NOT pre-create ~/Documents/Neatelle; initialize() must create it.
+    const auto docsRoot = home / "Documents" / "Neatelle Drafts";
+    CHECK(!std::filesystem::exists(docsRoot));
+
+    NeatelleCore::initialize();
+    CHECK(std::filesystem::exists(docsRoot / "Drafts"));
+    const std::string localId = NeatelleCore::activeNoteIdString();
+    NeatelleCore::setBody("Saved in Documents");
+    NeatelleCore::save();
+    NeatelleCore::shutdown();
+
+    // Restart and confirm the note loads from ~/Documents/Neatelle/.
+    NeatelleCore::initialize();
+    NeatelleCore::startLibraryLoad();
+    NeatelleCore::waitForLibraryLoad();
+    CHECK(NeatelleCore::activeNoteIdString() == localId);
+    CHECK(NeatelleCore::bodyString() == "Saved in Documents");
+    CHECK(NeatelleCore::notesList().size() == 1);
+    NeatelleCore::shutdown();
+
+    // Confirm existing iCloud file is untouched and no new files were added.
+    std::ifstream in(iCloudNotePath, std::ios::binary);
+    const std::string afterICloud((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(afterICloud == iCloudPayload);
+    int iCloudFileCount = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(iCloudNotes, error)) {
+        (void)entry;
+        ++iCloudFileCount;
+    }
+    CHECK(iCloudFileCount == 1);
+
+    restoreHome(home.string());
+}
+
 } // namespace
 
 int runCoreBehaviorTests() {
@@ -811,5 +864,6 @@ int runCoreBehaviorTests() {
     testEmptyDraftDetectionAndDiscardSafety();
     testMultiSelectionAndPanelKeyActions();
     testShortcutKeyCodeFallbackAndMappings();
+    testUsesDocumentsEvenWhenICloudExists();
     return failures;
 }
