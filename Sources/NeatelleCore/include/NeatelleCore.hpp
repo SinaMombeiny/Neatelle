@@ -123,10 +123,15 @@ struct RgbColor {
 
 struct SyntaxPalette {
     RgbColor keyword;
+    RgbColor control;
+    RgbColor function;
+    RgbColor type;
+    RgbColor variable;
     RgbColor builtin;
     RgbColor string;
     RgbColor comment;
     RgbColor number;
+    RgbColor punctuation;
 };
 
 enum class ShortcutAction : std::int32_t {

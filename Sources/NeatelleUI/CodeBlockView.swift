@@ -1163,17 +1163,23 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
     }
 
     private static func syntaxPalette(for language: String, dark: Bool) -> [String: NSColor] {
-        let key = "\(dark ? "d" : "l"):\(language)"
+        let canonical = CodeLanguage.canonicalId(for: language)
+        let key = "\(dark ? "d" : "l"):\(canonical)"
         if let cached = syntaxPaletteCache[key] {
             return cached
         }
-        let p = NeatelleCore.syntaxPalette(std.string(language), dark)
+        let p = NeatelleCore.syntaxPalette(std.string(canonical), dark)
         let palette: [String: NSColor] = [
             "keyword": NSColor(calibratedRed: p.keyword.r, green: p.keyword.g, blue: p.keyword.b, alpha: 1),
+            "control": NSColor(calibratedRed: p.control.r, green: p.control.g, blue: p.control.b, alpha: 1),
+            "function": NSColor(calibratedRed: p.function.r, green: p.function.g, blue: p.function.b, alpha: 1),
+            "type": NSColor(calibratedRed: p.type.r, green: p.type.g, blue: p.type.b, alpha: 1),
+            "variable": NSColor(calibratedRed: p.variable.r, green: p.variable.g, blue: p.variable.b, alpha: 1),
             "builtin": NSColor(calibratedRed: p.builtin.r, green: p.builtin.g, blue: p.builtin.b, alpha: 1),
             "string": NSColor(calibratedRed: p.string.r, green: p.string.g, blue: p.string.b, alpha: 1),
             "comment": NSColor(calibratedRed: p.comment.r, green: p.comment.g, blue: p.comment.b, alpha: 1),
-            "number": NSColor(calibratedRed: p.number.r, green: p.number.g, blue: p.number.b, alpha: 1)
+            "number": NSColor(calibratedRed: p.number.r, green: p.number.g, blue: p.number.b, alpha: 1),
+            "punctuation": NSColor(calibratedRed: p.punctuation.r, green: p.punctuation.g, blue: p.punctuation.b, alpha: 1)
         ]
         syntaxPaletteCache[key] = palette
         return palette
@@ -1273,9 +1279,11 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         popover.behavior = .transient
         popover.delegate = self
         popover.appearance = isDarkAppearance ? NSAppearance(named: .darkAqua) : NSAppearance(named: .aqua)
-        let pickerVC = LanguagePickerViewController(selectedLanguageId: attachment.language) { [weak self, weak popover] chosen in
+        let currentLanguage = CodeLanguage.canonicalId(for: attachment.language)
+        attachment.language = currentLanguage
+        let pickerVC = LanguagePickerViewController(selectedLanguageId: currentLanguage) { [weak self, weak popover] chosen in
             guard let self, let attachment = self.attachment else { return }
-            attachment.language = chosen.id
+            attachment.language = CodeLanguage.canonicalId(for: chosen.id)
             self.cachedHeightDirty = true
             self.updateHeaderControls()
             self.applySyntaxHighlighting()

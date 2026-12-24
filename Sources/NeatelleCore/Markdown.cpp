@@ -354,7 +354,7 @@ constexpr auto kCppKeywords = std::to_array<std::string_view>({
     "constexpr","consteval","continue","default","delete","do","double","else","enum","explicit",
     "extern","false","float","for","friend","goto","if","inline","int","long","mutable",
     "namespace","new","noexcept","nullptr","operator","override","private","protected","public",
-    "return","short","signed","sizeof","static","static_cast","std","string","struct",
+    "return","short","signed","sizeof","static","static_cast","struct",
     "switch","template","this","throw","true","try","typedef","typename","union",
     "unsigned","using","virtual","void","volatile","while"
 });
@@ -932,35 +932,146 @@ std::string normalizedURL(const std::string &value) {
 
 namespace {
 
+constexpr auto kControlKeywords = std::to_array<std::string_view>({
+    "await","break","case","catch","continue","default","defer","do","elif","else","elsif",
+    "end","ensure","except","fallthrough","fi","finally","for","foreach","goto","guard",
+    "if","match","next","raise","redo","repeat","rescue","rethrow","return","retry",
+    "select","switch","then","throw","throws","try","unless","until","when","where",
+    "while","yield","done","esac"
+});
+constexpr auto kCommonTypes = std::to_array<std::string_view>({
+    "string","string_view","wstring","wstring_view","u8string","u16string","u32string",
+    "size_t","ssize_t","ptrdiff_t","intptr_t","uintptr_t","wchar_t","char8_t","char16_t","char32_t",
+    "int8_t","int16_t","int32_t","int64_t","uint8_t","uint16_t","uint32_t","uint64_t",
+    "vector","map","unordered_map","set","unordered_set","array","list","deque","queue","stack",
+    "optional","variant","any","pair","tuple","span","unique_ptr","shared_ptr","weak_ptr",
+    "ostream","istream","stringstream","ifstream","ofstream","filesystem","chrono",
+    "std","byte","sbyte","short","ushort","uint","ulong","decimal","object","dynamic",
+    "int","long","float","double","bool","boolean","char"
+});
+constexpr auto kCSharpKeywords = std::to_array<std::string_view>({
+    "abstract","as","async","await","base","bool","break","byte","case","catch","char",
+    "checked","class","const","continue","decimal","default","delegate","do","double","else",
+    "enum","event","explicit","extern","false","finally","fixed","float","for","foreach",
+    "get","goto","if","implicit","in","init","interface","internal","is","lock","long",
+    "namespace","new","null","object","operator","out","override","params","private",
+    "protected","public","readonly","record","ref","required","return","sbyte","sealed",
+    "set","short","sizeof","stackalloc","static","string","struct","switch","this","throw",
+    "true","try","typeof","uint","ulong","unchecked","unsafe","ushort","using","var",
+    "virtual","void","volatile","when","where","while","with","yield"
+});
+
+constexpr auto kPythonTypes = std::to_array<std::string_view>({
+    "str","int","float","bool","bytes","list","dict","set","tuple","object","type"
+});
+constexpr auto kRustTypes = std::to_array<std::string_view>({
+    "str","bool","char","i8","i16","i32","i64","i128","isize",
+    "u8","u16","u32","u64","u128","usize","f32","f64"
+});
+constexpr auto kSwiftTypes = std::to_array<std::string_view>({
+    "String","Int","Bool","Double","Float","Array","Dictionary","Set",
+    "Character","Data","Date","URL","UUID"
+});
+
+bool isPythonStringPrefix(std::string_view code, std::size_t pos, std::size_t &prefixLen) {
+    if (pos + 1 >= code.size()) return false;
+    const auto isPrefixChar = [](char ch) {
+        const char l = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return l == 'f' || l == 'r' || l == 'b' || l == 'u';
+    };
+    const auto isQuote = [](char ch) { return ch == '"' || ch == '\''; };
+    if (isPrefixChar(code[pos]) && isQuote(code[pos + 1])) {
+        prefixLen = 1;
+        return true;
+    }
+    if (pos + 2 < code.size() && isQuote(code[pos + 2])) {
+        const char a = static_cast<char>(std::tolower(static_cast<unsigned char>(code[pos])));
+        const char b = static_cast<char>(std::tolower(static_cast<unsigned char>(code[pos + 1])));
+        if ((a == 'f' && b == 'r') || (a == 'r' && b == 'f') ||
+            (a == 'b' && b == 'r') || (a == 'r' && b == 'b')) {
+            prefixLen = 2;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isTypeLikeIdentifier(std::string_view word, bool isCSharp, bool isCppOrC, bool isJavaLike,
+                          bool isPython, bool isRust) {
+    if (word.empty()) return false;
+    if (isCSharp && (word == "string" || word == "bool" || word == "byte" || word == "sbyte" ||
+                     word == "char" || word == "decimal" || word == "double" || word == "float" ||
+                     word == "int" || word == "uint" || word == "long" || word == "ulong" ||
+                     word == "short" || word == "ushort" || word == "object")) {
+        return true;
+    }
+    if (isPython && std::ranges::contains(kPythonTypes, word)) {
+        return true;
+    }
+    if (isRust && std::ranges::contains(kRustTypes, word)) {
+        return true;
+    }
+    if (isCppOrC && std::ranges::contains(kCommonTypes, word)) {
+        return true;
+    }
+    if (word.size() >= 3 && word.ends_with("_t")) {
+        return true;
+    }
+    // PascalCase identifiers (e.g. ParseOutput, StringBuilder, Task) are usually types.
+    // Skip ALL_CAPS constants (e.g. MAX_SIZE, NPOS).
+    if (std::isupper(static_cast<unsigned char>(word[0])) && word.size() >= 2) {
+        bool hasLower = false;
+        for (std::size_t k = 1; k < word.size(); ++k) {
+            if (std::islower(static_cast<unsigned char>(word[k]))) {
+                hasLower = true;
+                break;
+            }
+        }
+        if (hasLower) return true;
+    }
+    if (isJavaLike && (word == "String" || word == "Object" || word == "List" || word == "Map" || word == "Set")) {
+        return true;
+    }
+    return false;
+}
+
+bool isPunctuationChar(unsigned char c) {
+    return c == '{' || c == '}' || c == '(' || c == ')' || c == '[' || c == ']' ||
+           c == ';' || c == ',' || c == '.' || c == ':' || c == '=' || c == '+' ||
+           c == '-' || c == '*' || c == '/' || c == '%' || c == '<' || c == '>' ||
+           c == '!' || c == '&' || c == '|' || c == '^' || c == '~' || c == '?';
+}
+
 std::vector<Span> collectSyntaxSpans(std::string_view code, std::string language,
                                      std::int64_t clipStart, std::int64_t clipEnd) {
-    std::transform(language.begin(), language.end(), language.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (language.empty() || language == "text" || language == "plain" || language == "plaintext") {
+    language = codeLanguageCanonicalId(language);
+    if (language.empty() || language == "text") {
         return {};
     }
 
-    const bool isPython = (language == "python" || language == "python3" || language == "py");
+    const bool isPython = (language == "python");
     const bool isSwift = (language == "swift");
-    const bool isJS = (language == "javascript" || language == "js" || language == "typescript" || language == "ts");
+    const bool isJS = (language == "javascript" || language == "typescript");
     const bool isGo = (language == "go");
     const bool isRust = (language == "rust");
-    const bool isJavaCS = (language == "java" || language == "kotlin" || language == "csharp" || language == "cs" || language == "c#" || language == "scala" || language == "apex");
+    const bool isCSharp = (language == "csharp");
+    const bool isJavaLike = (language == "java" || language == "kotlin" || language == "scala" || language == "apex");
+    const bool isCppOrC = (language == "cpp" || language == "c");
     const bool isSQL = (language == "sql");
-    const bool isShell = (language == "bash" || language == "sh" || language == "zsh" || language == "shell" || language == "powershell");
+    const bool isShell = (language == "bash" || language == "shell" || language == "powershell");
     const bool isHTML = (language == "html" || language == "xml");
     const bool isCSS = (language == "css");
     const bool isJSON = (language == "json");
-    const bool isYAML = (language == "yaml" || language == "yml");
+    const bool isYAML = (language == "yaml");
     const bool isTOML = (language == "toml");
-    const bool isMarkdown = (language == "markdown" || language == "md");
+    const bool isMarkdown = (language == "markdown");
     const bool isPHP = (language == "php");
-    const bool isRuby = (language == "ruby" || language == "rb");
+    const bool isRuby = (language == "ruby");
     const bool isLua = (language == "lua");
     const bool isDart = (language == "dart");
     const bool isZig = (language == "zig");
     const bool isElixir = (language == "elixir");
-    const bool isObjC = (language == "objc" || language == "objective-c" || language == "objectivec");
+    const bool isObjC = (language == "objc");
     const bool isR = (language == "r");
     const bool isPerl = (language == "perl");
     const bool isAda = (language == "ada");
@@ -977,6 +1088,8 @@ std::vector<Span> collectSyntaxSpans(std::string_view code, std::string language
     const bool usesSlashComment = !isHTML && !isJSON && !isYAML && !isTOML && !isMarkdown &&
         !isPython && !isShell && !isRuby && !isPerl && !isR && !isCMake && !isDocker &&
         !isElixir && !isGraphQL && !isApache && !isLua && !isAda && !isAsm;
+    const bool isDataOrMarkup = isHTML || isCSS || isJSON || isYAML || isTOML || isMarkdown;
+    const bool supportsRichIdentifiers = !isDataOrMarkup && !isSQL && !isDocker && !isCMake && !isApache && !isAsm;
 
     const std::span<const std::string_view> keywords =
         isPython ? std::span<const std::string_view>(kPythonKeywords) :
@@ -984,7 +1097,8 @@ std::vector<Span> collectSyntaxSpans(std::string_view code, std::string language
         isJS ? std::span<const std::string_view>(kJsKeywords) :
         isGo ? std::span<const std::string_view>(kGoKeywords) :
         isRust ? std::span<const std::string_view>(kRustKeywords) :
-        isJavaCS ? std::span<const std::string_view>(kJavaCSharpKeywords) :
+        isCSharp ? std::span<const std::string_view>(kCSharpKeywords) :
+        isJavaLike ? std::span<const std::string_view>(kJavaCSharpKeywords) :
         isSQL ? std::span<const std::string_view>(kSqlKeywords) :
         isShell ? std::span<const std::string_view>(kShellKeywords) :
         isPHP ? std::span<const std::string_view>(kPhpKeywords) :
@@ -1058,6 +1172,32 @@ std::vector<Span> collectSyntaxSpans(std::string_view code, std::string language
             ++i;
             while (i < code.size() && std::isxdigit(static_cast<unsigned char>(code[i]))) ++i;
             kind = "number";
+        } else if (isCSharp && ((c == '$' && i + 1 < code.size() && code[i + 1] == '"') ||
+                                (c == '@' && i + 1 < code.size() && code[i + 1] == '"') ||
+                                (c == '$' && i + 2 < code.size() && code[i + 1] == '@' && code[i + 2] == '"') ||
+                                (c == '@' && i + 2 < code.size() && code[i + 1] == '$' && code[i + 2] == '"'))) {
+            const bool isVerbatim = (c == '@') || (i + 1 < code.size() && code[i + 1] == '@');
+            while (i < code.size() && code[i] != '"') ++i;
+            if (i < code.size()) ++i; // opening quote
+            while (i < code.size()) {
+                if (isVerbatim) {
+                    if (code[i] == '"' && i + 1 < code.size() && code[i + 1] == '"') { i += 2; continue; }
+                } else if (code[i] == '\\' && i + 1 < code.size()) {
+                    i += 2; continue;
+                }
+                if (code[i++] == '"') break;
+            }
+            kind = "string";
+        } else if (isPython && [&] { std::size_t prefixLen = 0; return isPythonStringPrefix(code, i, prefixLen); }()) {
+            std::size_t prefixLen = 0;
+            isPythonStringPrefix(code, i, prefixLen);
+            i += prefixLen;
+            const char quote = code[i++];
+            while (i < code.size()) {
+                if (code[i] == '\\' && i + 1 < code.size()) { i += 2; continue; }
+                if (code[i++] == quote) break;
+            }
+            kind = "string";
         } else if (c == '"' || c == '\'' || (isJS && c == '`')) {
             const char quote = static_cast<char>(c);
             ++i;
@@ -1072,7 +1212,7 @@ std::vector<Span> collectSyntaxSpans(std::string_view code, std::string language
             } else {
                 kind = "string";
             }
-        } else if ((isSwift || isPython || isJavaCS || isZig || isObjC || isCSS) && c == '@' &&
+        } else if ((isSwift || isPython || isJavaLike || isCSharp || isZig || isObjC || isCSS) && c == '@' &&
                    i + 1 < code.size() && std::isalpha(static_cast<unsigned char>(code[i + 1]))) {
             ++i;
             while (i < code.size() && (std::isalnum(static_cast<unsigned char>(code[i])) || code[i] == '_')) ++i;
@@ -1085,17 +1225,17 @@ std::vector<Span> collectSyntaxSpans(std::string_view code, std::string language
                    i + 1 < code.size() && (std::isalpha(static_cast<unsigned char>(code[i + 1])) || code[i + 1] == '_')) {
             ++i;
             while (i < code.size() && (std::isalnum(static_cast<unsigned char>(code[i])) || code[i] == '_')) ++i;
-            kind = "builtin";
+            kind = "variable";
         } else if ((isRuby || isElixir) && c == ':' &&
                    i + 1 < code.size() && (std::isalpha(static_cast<unsigned char>(code[i + 1])) || code[i + 1] == '_')) {
             ++i;
             while (i < code.size() && (std::isalnum(static_cast<unsigned char>(code[i])) || code[i] == '_')) ++i;
             kind = "builtin";
-        } else if ((language == "cpp" || language == "c" || isObjC) && c == '#' &&
+        } else if ((isCppOrC || isObjC || isCSharp) && c == '#' &&
                    i + 1 < code.size() && std::isalpha(static_cast<unsigned char>(code[i + 1]))) {
             ++i;
             while (i < code.size() && (std::isalnum(static_cast<unsigned char>(code[i])) || code[i] == '_')) ++i;
-            kind = "keyword";
+            kind = "control";
         } else if (std::isdigit(c)) {
             ++i;
             while (i < code.size() && (std::isalnum(static_cast<unsigned char>(code[i])) || code[i] == '.' || code[i] == '%')) ++i;
@@ -1104,15 +1244,13 @@ std::vector<Span> collectSyntaxSpans(std::string_view code, std::string language
             ++i;
             while (i < code.size() && (std::isalnum(static_cast<unsigned char>(code[i])) || code[i] == '_' || (isCSS && code[i] == '-'))) ++i;
             const std::string_view word = code.substr(start, i - start);
+            std::size_t probe = i;
+            while (probe < code.size() && (code[probe] == ' ' || code[probe] == '\t')) ++probe;
             if (isYAML || isTOML || isCSS) {
-                std::size_t probe = i;
-                while (probe < code.size() && (code[probe] == ' ' || code[probe] == '\t')) ++probe;
                 if (probe < code.size() && (code[probe] == ':' || (isTOML && code[probe] == '='))) {
                     kind = "builtin";
                 }
             } else if (isHTML) {
-                std::size_t probe = i;
-                while (probe < code.size() && (code[probe] == ' ' || code[probe] == '\t')) ++probe;
                 if (probe < code.size() && code[probe] == '=') {
                     kind = "builtin";
                 }
@@ -1126,12 +1264,34 @@ std::vector<Span> collectSyntaxSpans(std::string_view code, std::string language
                     std::transform(lookupWord.begin(), lookupWord.end(), lookupWord.begin(),
                                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
                 }
-                if (std::ranges::contains(keywords, std::string_view(lookupWord))) {
+                const bool isKw = std::ranges::contains(keywords, std::string_view(lookupWord));
+                const bool isCtrl = !isDataOrMarkup && std::ranges::contains(kControlKeywords, std::string_view(lookupWord));
+                const bool followedByParen = (probe < code.size() && code[probe] == '(');
+                const bool followedByScope = (probe + 1 < code.size() && code[probe] == ':' && code[probe + 1] == ':');
+
+                if (isCtrl && isKw) {
+                    kind = "control";
+                } else if (isCSharp && isTypeLikeIdentifier(word, true, false, false, false, false) && !followedByParen) {
+                    kind = "type";
+                } else if (isKw) {
                     kind = "keyword";
+                } else if (followedByScope && supportsRichIdentifiers) {
+                    kind = "type";
+                } else if (isSwift && std::ranges::contains(kSwiftTypes, word)) {
+                    kind = "type";
                 } else if (std::ranges::contains(kBuiltinWords, word) || std::ranges::contains(kBuiltinWords, std::string_view(lookupWord))) {
                     kind = "builtin";
+                } else if (followedByParen && (supportsRichIdentifiers || isSQL)) {
+                    kind = "function";
+                } else if (supportsRichIdentifiers && isTypeLikeIdentifier(word, isCSharp, isCppOrC, isJavaLike, isPython, isRust)) {
+                    kind = "type";
+                } else if (supportsRichIdentifiers) {
+                    kind = "variable";
                 }
             }
+        } else if (!isMarkdown && !isHTML && isPunctuationChar(c)) {
+            ++i;
+            kind = "punctuation";
         } else {
             ++i;
         }
@@ -1415,7 +1575,7 @@ std::string codeLanguageCanonicalId(const std::string &raw) {
     if (lower == "py" || lower == "python3") return "python";
     if (lower == "js") return "javascript";
     if (lower == "ts") return "typescript";
-    if (lower == "c#") return "csharp";
+    if (lower == "cs" || lower == "c#") return "csharp";
     if (lower == "c++" || lower == "cc" || lower == "cxx") return "cpp";
     if (lower == "sh" || lower == "zsh") return "bash";
     if (lower == "yml") return "yaml";
@@ -1715,53 +1875,222 @@ std::string lowercaseAscii(std::string_view value) {
 } // namespace
 
 SyntaxPalette syntaxPalette(const std::string &language, bool dark) {
-    if (language == "typescript" || language == "javascript") {
+    const std::string lang = codeLanguageCanonicalId(language);
+    if (lang == "csharp") {
         return dark
-            ? SyntaxPalette{rgb(0.34, 0.61, 0.84), rgb(0.31, 0.79, 0.69), rgb(0.81, 0.57, 0.47),
-                            rgb(0.42, 0.60, 0.33), rgb(0.71, 0.81, 0.66)}
-            : SyntaxPalette{rgb(0.00, 0.20, 0.70), rgb(0.15, 0.50, 0.60), rgb(0.64, 0.08, 0.08),
-                            rgb(0.00, 0.50, 0.00), rgb(0.04, 0.52, 0.34)};
+            ? SyntaxPalette{
+                .keyword     = rgb(0.46, 0.64, 0.85),
+                .control     = rgb(0.79, 0.58, 0.76),
+                .function    = rgb(0.86, 0.81, 0.63),
+                .type        = rgb(0.44, 0.76, 0.69),
+                .variable    = rgb(0.63, 0.77, 0.87),
+                .builtin     = rgb(0.52, 0.73, 0.83),
+                .string      = rgb(0.82, 0.61, 0.51),
+                .comment     = rgb(0.47, 0.58, 0.45),
+                .number      = rgb(0.70, 0.80, 0.64),
+                .punctuation = rgb(0.64, 0.66, 0.70),
+            }
+            : SyntaxPalette{
+                .keyword     = rgb(0.14, 0.34, 0.66),
+                .control     = rgb(0.60, 0.22, 0.56),
+                .function    = rgb(0.50, 0.40, 0.14),
+                .type        = rgb(0.14, 0.48, 0.44),
+                .variable    = rgb(0.18, 0.38, 0.54),
+                .builtin     = rgb(0.14, 0.44, 0.58),
+                .string      = rgb(0.64, 0.26, 0.16),
+                .comment     = rgb(0.34, 0.46, 0.32),
+                .number      = rgb(0.18, 0.48, 0.28),
+                .punctuation = rgb(0.36, 0.38, 0.42),
+            };
     }
-    if (language == "python") {
+    if (lang == "typescript" || lang == "javascript") {
         return dark
-            ? SyntaxPalette{rgb(0.77, 0.53, 0.75), rgb(0.86, 0.86, 0.67), rgb(0.60, 0.76, 0.47),
-                            gray(0.50), rgb(0.82, 0.60, 0.40)}
-            : SyntaxPalette{rgb(0.69, 0.00, 0.86), rgb(0.47, 0.37, 0.15), rgb(0.00, 0.48, 0.24),
-                            gray(0.44), rgb(0.70, 0.35, 0.00)};
+            ? SyntaxPalette{
+                .keyword     = rgb(0.44, 0.64, 0.83),
+                .control     = rgb(0.76, 0.56, 0.75),
+                .function    = rgb(0.85, 0.82, 0.65),
+                .type        = rgb(0.44, 0.75, 0.68),
+                .variable    = rgb(0.62, 0.78, 0.86),
+                .builtin     = rgb(0.48, 0.74, 0.82),
+                .string      = rgb(0.81, 0.62, 0.52),
+                .comment     = rgb(0.46, 0.57, 0.44),
+                .number      = rgb(0.69, 0.79, 0.64),
+                .punctuation = rgb(0.64, 0.66, 0.70),
+            }
+            : SyntaxPalette{
+                .keyword     = rgb(0.15, 0.34, 0.65),
+                .control     = rgb(0.58, 0.24, 0.58),
+                .function    = rgb(0.50, 0.40, 0.14),
+                .type        = rgb(0.15, 0.48, 0.44),
+                .variable    = rgb(0.18, 0.39, 0.54),
+                .builtin     = rgb(0.14, 0.45, 0.58),
+                .string      = rgb(0.62, 0.26, 0.18),
+                .comment     = rgb(0.35, 0.47, 0.33),
+                .number      = rgb(0.18, 0.48, 0.28),
+                .punctuation = rgb(0.36, 0.38, 0.42),
+            };
     }
-    if (language == "swift" || language == "objc") {
+    if (lang == "python") {
         return dark
-            ? SyntaxPalette{rgb(0.99, 0.37, 0.64), rgb(0.36, 0.85, 1.00), rgb(0.99, 0.42, 0.36),
-                            rgb(0.42, 0.47, 0.53), rgb(0.82, 0.75, 0.41)}
-            : SyntaxPalette{rgb(0.61, 0.14, 0.58), rgb(0.06, 0.41, 0.63), rgb(0.77, 0.10, 0.09),
-                            rgb(0.36, 0.42, 0.47), rgb(0.11, 0.00, 0.81)};
+            ? SyntaxPalette{
+                .keyword     = rgb(0.47, 0.64, 0.83),
+                .control     = rgb(0.75, 0.57, 0.74),
+                .function    = rgb(0.84, 0.81, 0.64),
+                .type        = rgb(0.48, 0.75, 0.67),
+                .variable    = rgb(0.64, 0.78, 0.85),
+                .builtin     = rgb(0.50, 0.73, 0.81),
+                .string      = rgb(0.73, 0.79, 0.58),
+                .comment     = gray(0.50),
+                .number      = rgb(0.80, 0.66, 0.50),
+                .punctuation = rgb(0.64, 0.66, 0.70),
+            }
+            : SyntaxPalette{
+                .keyword     = rgb(0.16, 0.36, 0.65),
+                .control     = rgb(0.56, 0.24, 0.56),
+                .function    = rgb(0.48, 0.39, 0.15),
+                .type        = rgb(0.14, 0.48, 0.42),
+                .variable    = rgb(0.18, 0.39, 0.53),
+                .builtin     = rgb(0.14, 0.44, 0.58),
+                .string      = rgb(0.24, 0.49, 0.24),
+                .comment     = gray(0.44),
+                .number      = rgb(0.62, 0.36, 0.14),
+                .punctuation = rgb(0.36, 0.38, 0.42),
+            };
     }
-    if (language == "html" || language == "css") {
+    if (lang == "swift" || lang == "objc") {
         return dark
-            ? SyntaxPalette{rgb(0.34, 0.61, 0.84), rgb(0.61, 0.86, 1.00), rgb(0.81, 0.57, 0.47),
-                            rgb(0.42, 0.60, 0.33), rgb(0.71, 0.81, 0.66)}
-            : SyntaxPalette{rgb(0.50, 0.00, 0.00), rgb(0.90, 0.00, 0.00), rgb(0.00, 0.00, 0.85),
-                            rgb(0.00, 0.50, 0.00), rgb(0.04, 0.52, 0.34)};
+            ? SyntaxPalette{
+                .keyword     = rgb(0.48, 0.66, 0.84),
+                .control     = rgb(0.78, 0.56, 0.74),
+                .function    = rgb(0.56, 0.77, 0.86),
+                .type        = rgb(0.50, 0.76, 0.70),
+                .variable    = rgb(0.66, 0.78, 0.84),
+                .builtin     = rgb(0.48, 0.74, 0.84),
+                .string      = rgb(0.83, 0.59, 0.52),
+                .comment     = rgb(0.47, 0.52, 0.56),
+                .number      = rgb(0.78, 0.74, 0.54),
+                .punctuation = rgb(0.64, 0.66, 0.70),
+            }
+            : SyntaxPalette{
+                .keyword     = rgb(0.16, 0.36, 0.66),
+                .control     = rgb(0.56, 0.22, 0.54),
+                .function    = rgb(0.14, 0.42, 0.60),
+                .type        = rgb(0.15, 0.47, 0.44),
+                .variable    = rgb(0.20, 0.38, 0.50),
+                .builtin     = rgb(0.12, 0.42, 0.60),
+                .string      = rgb(0.68, 0.24, 0.18),
+                .comment     = rgb(0.36, 0.42, 0.47),
+                .number      = rgb(0.44, 0.36, 0.14),
+                .punctuation = rgb(0.36, 0.38, 0.42),
+            };
     }
-    if (language == "rust" || language == "go") {
+    if (lang == "html" || lang == "css" || lang == "xml") {
         return dark
-            ? SyntaxPalette{rgb(0.94, 0.52, 0.38), rgb(0.38, 0.82, 0.78), rgb(0.64, 0.82, 0.52),
-                            gray(0.50), rgb(0.82, 0.68, 0.96)}
-            : SyntaxPalette{rgb(0.74, 0.24, 0.12), rgb(0.05, 0.46, 0.48), rgb(0.16, 0.52, 0.18),
-                            gray(0.45), rgb(0.48, 0.20, 0.76)};
+            ? SyntaxPalette{
+                .keyword     = rgb(0.45, 0.64, 0.83),
+                .control     = rgb(0.76, 0.56, 0.74),
+                .function    = rgb(0.84, 0.81, 0.64),
+                .type        = rgb(0.46, 0.74, 0.68),
+                .variable    = rgb(0.62, 0.78, 0.86),
+                .builtin     = rgb(0.60, 0.78, 0.86),
+                .string      = rgb(0.80, 0.62, 0.52),
+                .comment     = rgb(0.46, 0.56, 0.44),
+                .number      = rgb(0.69, 0.78, 0.64),
+                .punctuation = rgb(0.64, 0.66, 0.70),
+            }
+            : SyntaxPalette{
+                .keyword     = rgb(0.48, 0.16, 0.18),
+                .control     = rgb(0.56, 0.22, 0.54),
+                .function    = rgb(0.50, 0.40, 0.14),
+                .type        = rgb(0.15, 0.48, 0.44),
+                .variable    = rgb(0.18, 0.39, 0.54),
+                .builtin     = rgb(0.68, 0.24, 0.18),
+                .string      = rgb(0.14, 0.32, 0.64),
+                .comment     = rgb(0.34, 0.46, 0.32),
+                .number      = rgb(0.18, 0.48, 0.28),
+                .punctuation = rgb(0.36, 0.38, 0.42),
+            };
     }
-    if (language == "json" || language == "yaml" || language == "toml" || language == "sql") {
+    if (lang == "rust" || lang == "go") {
         return dark
-            ? SyntaxPalette{rgb(0.34, 0.64, 0.98), rgb(0.56, 0.84, 0.98), rgb(0.84, 0.62, 0.46),
-                            gray(0.50), rgb(0.71, 0.84, 0.60)}
-            : SyntaxPalette{rgb(0.02, 0.32, 0.78), rgb(0.02, 0.32, 0.65), rgb(0.64, 0.10, 0.10),
-                            gray(0.45), rgb(0.04, 0.52, 0.34)};
+            ? SyntaxPalette{
+                .keyword     = rgb(0.82, 0.60, 0.50),
+                .control     = rgb(0.76, 0.56, 0.74),
+                .function    = rgb(0.84, 0.81, 0.64),
+                .type        = rgb(0.46, 0.76, 0.72),
+                .variable    = rgb(0.62, 0.78, 0.86),
+                .builtin     = rgb(0.48, 0.74, 0.80),
+                .string      = rgb(0.66, 0.79, 0.58),
+                .comment     = gray(0.50),
+                .number      = rgb(0.78, 0.68, 0.84),
+                .punctuation = rgb(0.64, 0.66, 0.70),
+            }
+            : SyntaxPalette{
+                .keyword     = rgb(0.66, 0.28, 0.18),
+                .control     = rgb(0.56, 0.22, 0.54),
+                .function    = rgb(0.50, 0.40, 0.14),
+                .type        = rgb(0.12, 0.47, 0.46),
+                .variable    = rgb(0.18, 0.39, 0.54),
+                .builtin     = rgb(0.14, 0.44, 0.54),
+                .string      = rgb(0.20, 0.49, 0.22),
+                .comment     = gray(0.45),
+                .number      = rgb(0.46, 0.24, 0.62),
+                .punctuation = rgb(0.36, 0.38, 0.42),
+            };
     }
+    if (lang == "json" || lang == "yaml" || lang == "toml" || lang == "sql") {
+        return dark
+            ? SyntaxPalette{
+                .keyword     = rgb(0.46, 0.65, 0.84),
+                .control     = rgb(0.76, 0.56, 0.74),
+                .function    = rgb(0.84, 0.81, 0.64),
+                .type        = rgb(0.46, 0.74, 0.67),
+                .variable    = rgb(0.62, 0.78, 0.86),
+                .builtin     = rgb(0.58, 0.78, 0.86),
+                .string      = rgb(0.80, 0.63, 0.52),
+                .comment     = gray(0.50),
+                .number      = rgb(0.70, 0.80, 0.62),
+                .punctuation = rgb(0.64, 0.66, 0.70),
+            }
+            : SyntaxPalette{
+                .keyword     = rgb(0.14, 0.36, 0.68),
+                .control     = rgb(0.56, 0.22, 0.54),
+                .function    = rgb(0.50, 0.40, 0.14),
+                .type        = rgb(0.14, 0.47, 0.44),
+                .variable    = rgb(0.18, 0.39, 0.54),
+                .builtin     = rgb(0.12, 0.38, 0.60),
+                .string      = rgb(0.62, 0.24, 0.18),
+                .comment     = gray(0.45),
+                .number      = rgb(0.16, 0.48, 0.30),
+                .punctuation = rgb(0.36, 0.38, 0.42),
+            };
+    }
+    // Default (C, C++, Java, Kotlin, etc.) — softened VS Code-inspired palette
     return dark
-        ? SyntaxPalette{rgb(0.78, 0.58, 1.00), rgb(0.50, 0.76, 1.00), rgb(0.88, 0.68, 0.48),
-                        gray(0.48), rgb(0.72, 0.82, 0.56)}
-        : SyntaxPalette{rgb(0.56, 0.22, 0.78), rgb(0.08, 0.42, 0.82), rgb(0.72, 0.34, 0.12),
-                        gray(0.46), rgb(0.14, 0.52, 0.26)};
+        ? SyntaxPalette{
+            .keyword     = rgb(0.38, 0.59, 0.82),
+            .control     = rgb(0.76, 0.56, 0.74),
+            .function    = rgb(0.84, 0.82, 0.64),
+            .type        = rgb(0.46, 0.74, 0.67),
+            .variable    = rgb(0.68, 0.82, 0.90),
+            .builtin     = rgb(0.50, 0.74, 0.82),
+            .string      = rgb(0.80, 0.62, 0.52),
+            .comment     = rgb(0.46, 0.56, 0.44),
+            .number      = rgb(0.69, 0.78, 0.64),
+            .punctuation = rgb(0.64, 0.66, 0.70),
+        }
+        : SyntaxPalette{
+            .keyword     = rgb(0.16, 0.36, 0.66),
+            .control     = rgb(0.58, 0.24, 0.56),
+            .function    = rgb(0.52, 0.42, 0.14),
+            .type        = rgb(0.15, 0.49, 0.44),
+            .variable    = rgb(0.18, 0.40, 0.54),
+            .builtin     = rgb(0.14, 0.45, 0.58),
+            .string      = rgb(0.64, 0.28, 0.18),
+            .comment     = rgb(0.36, 0.46, 0.34),
+            .number      = rgb(0.20, 0.50, 0.28),
+            .punctuation = rgb(0.36, 0.38, 0.42),
+        };
 }
 
 namespace {

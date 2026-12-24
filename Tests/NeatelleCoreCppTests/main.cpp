@@ -323,16 +323,150 @@ void testDiagnosticReportText() {
 }
 
 void testSyntaxPalette() {
+    auto sameColor = [](const NeatelleCore::RgbColor &a, const NeatelleCore::RgbColor &b) {
+        return a.r == b.r && a.g == b.g && a.b == b.b;
+    };
+    const auto cppDark = NeatelleCore::syntaxPalette("cpp", true);
+    CHECK(!sameColor(cppDark.keyword, cppDark.control));
+    CHECK(!sameColor(cppDark.keyword, cppDark.function));
+    CHECK(!sameColor(cppDark.type, cppDark.variable));
+    CHECK(!sameColor(cppDark.string, cppDark.number));
+    CHECK(!sameColor(cppDark.comment, cppDark.punctuation));
+
+    const auto csDark = NeatelleCore::syntaxPalette("csharp", true);
+    const auto csAlias = NeatelleCore::syntaxPalette("cs", true);
+    const auto csHash = NeatelleCore::syntaxPalette("C#", true);
+    CHECK(sameColor(csDark.keyword, csAlias.keyword));
+    CHECK(sameColor(csDark.keyword, csHash.keyword));
+    CHECK(!sameColor(csDark.keyword, cppDark.keyword));
+    CHECK(!sameColor(csDark.control, csDark.type));
+    CHECK(!sameColor(csDark.function, csDark.variable));
+
     const auto tsDark = NeatelleCore::syntaxPalette("typescript", true);
-    CHECK(tsDark.keyword.r == 0.34 && tsDark.keyword.g == 0.61 && tsDark.keyword.b == 0.84);
+    CHECK(!sameColor(tsDark.keyword, tsDark.control));
+    CHECK(!sameColor(tsDark.function, tsDark.type));
+
     const auto tsLight = NeatelleCore::syntaxPalette("javascript", false);
-    CHECK(tsLight.string.r == 0.64 && tsLight.string.g == 0.08 && tsLight.string.b == 0.08);
+    CHECK(tsLight.string.r < 0.7 && tsLight.keyword.b > 0.5);
+
     const auto pyDark = NeatelleCore::syntaxPalette("python", true);
     CHECK(pyDark.comment.r == 0.50 && pyDark.comment.g == 0.50 && pyDark.comment.b == 0.50);
+
     const auto swiftDark = NeatelleCore::syntaxPalette("swift", true);
-    CHECK(swiftDark.keyword.r == 0.99 && swiftDark.keyword.g == 0.37 && swiftDark.keyword.b == 0.64);
-    const auto fallback = NeatelleCore::syntaxPalette("unknown", true);
-    CHECK(fallback.keyword.r == 0.78 && fallback.keyword.g == 0.58 && fallback.keyword.b == 1.00);
+    CHECK(!sameColor(swiftDark.keyword, cppDark.keyword));
+}
+
+void testSyntaxHighlightingCategories() {
+    auto findKind = [](const std::vector<NeatelleCore::Span> &spans, const std::string &code,
+                       const std::string &token) -> std::string {
+        const auto pos = code.find(token);
+        if (pos == std::string::npos) return {};
+        const auto target = static_cast<std::int64_t>(pos);
+        for (const auto &s : spans) {
+            if (target >= s.start && target < s.start + s.length) return s.kind;
+        }
+        return {};
+    };
+
+    CHECK(NeatelleCore::codeLanguageCanonicalId("cs") == "csharp");
+    CHECK(NeatelleCore::codeLanguageCanonicalId("C#") == "csharp");
+    CHECK(NeatelleCore::codeLanguageCanonicalId("c++") == "cpp");
+
+    const std::string cpp =
+        "void parseInlineLine(std::string_view input, ParseOutput &result) {\n"
+        "    std::size_t cursor = 0;\n"
+        "    while (cursor < input.size()) {\n"
+        "        const auto bold = input.find(\"**\", cursor);\n"
+        "        std::size_t next = input.size();\n"
+        "        if (cursor != std::string_view::npos && cursor < next) break;\n"
+        "    }\n"
+        "}";
+    const auto cppSpans = NeatelleCore::syntaxSpans(cpp, "cpp");
+    CHECK(findKind(cppSpans, cpp, "void") == "keyword");
+    CHECK(findKind(cppSpans, cpp, "const") == "keyword");
+    CHECK(findKind(cppSpans, cpp, "auto") == "keyword");
+    CHECK(findKind(cppSpans, cpp, "while") == "control");
+    CHECK(findKind(cppSpans, cpp, "if") == "control");
+    CHECK(findKind(cppSpans, cpp, "break") == "control");
+    CHECK(findKind(cppSpans, cpp, "parseInlineLine") == "function");
+    CHECK(findKind(cppSpans, cpp, "size(") == "function");
+    CHECK(findKind(cppSpans, cpp, "find(") == "function");
+    CHECK(findKind(cppSpans, cpp, "std::string_view") == "type");
+    CHECK(findKind(cppSpans, cpp, "string_view") == "type");
+    CHECK(findKind(cppSpans, cpp, "ParseOutput") == "type");
+    CHECK(findKind(cppSpans, cpp, "size_t") == "type");
+    CHECK(findKind(cppSpans, cpp, "input") == "variable");
+    CHECK(findKind(cppSpans, cpp, "result") == "variable");
+    CHECK(findKind(cppSpans, cpp, "cursor") == "variable");
+    CHECK(findKind(cppSpans, cpp, "bold") == "variable");
+    CHECK(findKind(cppSpans, cpp, "next") == "variable");
+    CHECK(findKind(cppSpans, cpp, "npos") == "variable");
+    CHECK(findKind(cppSpans, cpp, "\"**\"") == "string");
+    CHECK(findKind(cppSpans, cpp, "0") == "number");
+    CHECK(findKind(cppSpans, cpp, "{") == "punctuation");
+
+    const std::string csharp =
+        "using System;\n"
+        "public class Greeter {\n"
+        "    public string Say(string name) {\n"
+        "        var count = 42;\n"
+        "        foreach (var item in items) {\n"
+        "            return $\"Hello {name}\";\n"
+        "        }\n"
+        "        return @\"fallback\";\n"
+        "    }\n"
+        "}";
+    const auto csSpans = NeatelleCore::syntaxSpans(csharp, "csharp");
+    const auto csAliasSpans = NeatelleCore::syntaxSpans(csharp, "cs");
+    CHECK(csSpans.size() == csAliasSpans.size());
+    CHECK(findKind(csSpans, csharp, "using") == "keyword");
+    CHECK(findKind(csSpans, csharp, "public") == "keyword");
+    CHECK(findKind(csSpans, csharp, "class") == "keyword");
+    CHECK(findKind(csSpans, csharp, "var") == "keyword");
+    CHECK(findKind(csSpans, csharp, "foreach") == "control");
+    CHECK(findKind(csSpans, csharp, "return") == "control");
+    CHECK(findKind(csSpans, csharp, "Greeter") == "type");
+    CHECK(findKind(csSpans, csharp, "string") == "type");
+    CHECK(findKind(csSpans, csharp, "Say") == "function");
+    CHECK(findKind(csSpans, csharp, "count") == "variable");
+    CHECK(findKind(csSpans, csharp, "42") == "number");
+    CHECK(findKind(csSpans, csharp, "$\"Hello {name}\"") == "string");
+    CHECK(findKind(csSpans, csharp, "@\"fallback\"") == "string");
+
+    const auto clipped = NeatelleCore::syntaxSpansInRange(cpp, "cpp", 0, 20);
+    CHECK(!clipped.empty());
+    for (const auto &s : clipped) {
+        CHECK(s.start >= 0 && s.start + s.length <= 20);
+    }
+
+    const std::string py =
+        "def total_words(title: str, items: list[Draft]) -> int:\n"
+        "    print(f\"Total: {total}\")\n"
+        "    return 0";
+    const auto pySpans = NeatelleCore::syntaxSpans(py, "python");
+    CHECK(findKind(pySpans, py, "f\"Total: {total}\"") == "string");
+    CHECK(findKind(pySpans, py, "str") == "type");
+    CHECK(findKind(pySpans, py, "list") == "type");
+    CHECK(findKind(pySpans, py, "int") == "type");
+    CHECK(findKind(pySpans, py, "print") == "builtin");
+
+    const std::string rust = "fn word_counts(text: &str) -> usize { 0 }";
+    const auto rustSpans = NeatelleCore::syntaxSpans(rust, "rust");
+    CHECK(findKind(rustSpans, rust, "str") == "type");
+    CHECK(findKind(rustSpans, rust, "usize") == "type");
+
+    const std::string swift = "func size(of title: String) -> Int { return 0 }";
+    const auto swiftSpans = NeatelleCore::syntaxSpans(swift, "swift");
+    CHECK(findKind(swiftSpans, swift, "String") == "type");
+    CHECK(findKind(swiftSpans, swift, "Int") == "type");
+    const auto swiftDark = NeatelleCore::syntaxPalette("swift", true);
+    CHECK(swiftDark.keyword.r != swiftDark.control.r ||
+          swiftDark.keyword.g != swiftDark.control.g ||
+          swiftDark.keyword.b != swiftDark.control.b);
+
+    const std::string sql = "SELECT id, LENGTH(body) AS chars FROM drafts;";
+    const auto sqlSpans = NeatelleCore::syntaxSpans(sql, "sql");
+    CHECK(findKind(sqlSpans, sql, "LENGTH") == "function");
 }
 
 void testShortcutActions() {
@@ -458,6 +592,7 @@ int main() {
     testInspectorFormatting();
     testDiagnosticReportText();
     testSyntaxPalette();
+    testSyntaxHighlightingCategories();
     testShortcutActions();
     testPortableHelpersAndUndo();
     failures += runCoreBehaviorTests();
