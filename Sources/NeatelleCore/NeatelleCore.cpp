@@ -1407,6 +1407,20 @@ bool isNoteBodyEmpty(const std::string &body) {
     return true;
 }
 
+bool isActiveNoteEmpty() {
+    std::lock_guard<std::mutex> lock(documentMutex);
+    return isNoteBodyEmpty(document.body);
+}
+
+bool isNoteEmpty(const std::string &identifier) {
+    if (!isValidIdentifier(identifier)) return true;
+    std::lock_guard<std::mutex> lock(documentMutex);
+    if (identifier == currentNoteIdentifier) return isNoteBodyEmpty(document.body);
+    const std::string contents = readLatestNoteContentsLocked(identifier);
+    if (contents.empty()) return true;
+    return isNoteBodyEmpty(parseDocument(contents).body);
+}
+
 bool discardEmptyDraft(const std::string &identifier) {
     if (!isValidIdentifier(identifier)) return false;
     std::lock_guard<std::mutex> lock(documentMutex);

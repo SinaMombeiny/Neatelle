@@ -111,17 +111,19 @@ jobs:
           SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
 
           rm -rf "$APP_DIR" dist/*.pkg
-          mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources/Fonts" dist
+          mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources" dist
           cp "$NEATELLE_BINARY" "$CONTENTS/MacOS/Neatelle"
           xcrun vtool -set-build-version macos 14.0 "$SDK_VERSION" -replace \
             -output "$CONTENTS/MacOS/Neatelle" "$CONTENTS/MacOS/Neatelle"
+          /usr/bin/strip -x "$CONTENTS/MacOS/Neatelle"
           ICON_RENDERER="$(mktemp -t neatelle-icon-renderer.XXXXXX)"
           clang++ -std=c++23 -O2 "Sources/NeatelleIcon/IconRenderer.cpp" \
             -framework CoreGraphics -framework CoreFoundation -framework ImageIO \
             -o "$ICON_RENDERER"
           "$ICON_RENDERER" --icns "$CONTENTS/Resources/Neatelle.icns"
           rm -f "$ICON_RENDERER"
-          cp "Assets/Fonts/"*.ttf "$CONTENTS/Resources/Fonts/"
+          # macOS 14+ already ships byte-identical STIX Two Text variable fonts
+          # in /System/Library/Fonts/Supplemental/.
 
           ARCHS="$(lipo -archs "$CONTENTS/MacOS/Neatelle")"
           if [[ "$ARCHS" != "arm64" ]]; then
@@ -134,8 +136,6 @@ jobs:
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-              <key>ATSApplicationFontsPath</key>
-              <string>Fonts</string>
               <key>CFBundleName</key>
               <string>Neatelle</string>
               <key>CFBundleDisplayName</key>
@@ -158,6 +158,13 @@ jobs:
               <string>public.app-category.productivity</string>
               <key>NSHighResolutionCapable</key>
               <true/>
+              <key>LSEnvironment</key>
+              <dict>
+                  <key>MallocAggressiveMadvise</key>
+                  <string>1</string>
+                  <key>MallocLargeCache</key>
+                  <string>0</string>
+              </dict>
           </dict>
           </plist>
           PLIST

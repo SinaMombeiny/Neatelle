@@ -70,10 +70,13 @@ void trimLogFileIfNeeded(const std::string &path) {
     if (error || size <= kMaxLogFileBytes) return;
     std::ifstream input(path, std::ios::binary);
     if (!input) return;
-    const std::string data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    const std::uintmax_t keepStart = size > kTrimmedLogFileBytes ? size - kTrimmedLogFileBytes : 0;
+    const std::size_t bytesToRead = static_cast<std::size_t>(size - keepStart);
+    input.seekg(static_cast<std::streamoff>(keepStart), std::ios::beg);
+    std::string slice(bytesToRead, '\0');
+    input.read(slice.data(), static_cast<std::streamsize>(bytesToRead));
+    slice.resize(static_cast<std::size_t>(std::max<std::streamsize>(0, input.gcount())));
     input.close();
-    const std::size_t keepStart = data.size() > kTrimmedLogFileBytes ? data.size() - kTrimmedLogFileBytes : 0;
-    std::string slice = data.substr(keepStart);
     // Start on a whole line so the trimmed file does not open mid-entry.
     if (const auto newline = slice.find('\n'); newline != std::string::npos && newline + 1 < slice.size()) {
         slice.erase(0, newline + 1);

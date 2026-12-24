@@ -1075,7 +1075,18 @@ struct EditorTextView: NSViewRepresentable {
             cachedFonts.removeAll(keepingCapacity: false)
             cachedSyntaxPalettes.removeAll(keepingCapacity: false)
             cachedStyleSignature = nil
+            cachedBaseFont = nil
+            cachedParagraphStyle = nil
+            cachedRTLParagraphStyle = nil
+            cachedInkColor = nil
+            cachedBackgroundColor = nil
+            cachedLinkColor = nil
+            cachedInlineCodeBackgroundColor = nil
+            cachedInlineCodeInkColor = nil
+            cachedCodeFont = nil
+            cachedCodeInkColor = nil
             cachedPlainRunAttributes = nil
+            cachedRTLPlainRunAttributes = nil
             textView.textStorage?.setAttributedString(NSAttributedString())
         }
 

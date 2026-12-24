@@ -26,7 +26,10 @@ private let macOSBuildVersionLinkerSettings: [LinkerSetting] = [
         "-Xlinker", "macos",
         "-Xlinker", "14.0",
         "-Xlinker", macOSSDKVersion
-    ])
+    ]),
+    .unsafeFlags([
+        "-Xlinker", "-dead_strip"
+    ], .when(configuration: .release))
 ]
 
 let package = Package(

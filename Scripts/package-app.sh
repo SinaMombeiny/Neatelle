@@ -33,7 +33,7 @@ rm -rf "$STAGING_PATH"
 mkdir -p "$CONTENTS/MacOS"
 cp "$EXECUTABLE" "$CONTENTS/MacOS/Neatelle"
 stamp_macos_sdk_version "$CONTENTS/MacOS/Neatelle"
-mkdir -p "$CONTENTS/Resources/Fonts"
+mkdir -p "$CONTENTS/Resources"
 ICON_RENDERER="$(mktemp -t neatelle-icon-renderer.XXXXXX)"
 trap 'rm -f "$ICON_RENDERER"' EXIT
 clang++ -std=c++23 -O2 "$ROOT/Sources/NeatelleIcon/IconRenderer.cpp" \
@@ -41,15 +41,17 @@ clang++ -std=c++23 -O2 "$ROOT/Sources/NeatelleIcon/IconRenderer.cpp" \
     -o "$ICON_RENDERER"
 "$ICON_RENDERER" --icns "$CONTENTS/Resources/Neatelle.icns"
 rm -f "$ICON_RENDERER"
-cp "$ROOT/Assets/Fonts/"*.ttf "$CONTENTS/Resources/Fonts/"
+# macOS 14+ already ships byte-identical STIX Two Text variable fonts in
+# /System/Library/Fonts/Supplemental/, so do not duplicate them in the bundle.
+if [[ "$CONFIGURATION" == "release" ]]; then
+    /usr/bin/strip -x "$CONTENTS/MacOS/Neatelle"
+fi
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>ATSApplicationFontsPath</key>
-    <string>Fonts</string>
     <key>CFBundleName</key>
     <string>Neatelle</string>
     <key>CFBundleDisplayName</key>

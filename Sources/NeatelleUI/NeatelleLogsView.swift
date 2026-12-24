@@ -61,6 +61,7 @@ struct NeatelleLogsView: View {
     }
 
     var body: some View {
+        let lines = displayLines
         VStack(spacing: 0) {
             Color.clear.frame(height: 28)
             MemoryReadoutHost()
@@ -71,8 +72,8 @@ struct NeatelleLogsView: View {
                 showDebug: $showDebug,
                 autoScroll: $autoScroll,
                 categories: availableCategories,
-                lines: displayLines,
-                shownCount: displayLines.count,
+                lines: lines,
+                shownCount: lines.count,
                 totalCount: logger.entries.count,
                 onRefresh: refreshMetrics,
                 onCopy: copyReport,

@@ -151,8 +151,13 @@ struct NeatelleApp: App {
                   at: fontsDir,
                   includingPropertiesForKeys: nil,
                   options: [.skipsHiddenFiles]
-              ) else { return }
+              ),
+              !urls.isEmpty else { return }
+        let hasSystemSTIX = NSFontManager.shared.availableFontFamilies.contains("STIX Two Text")
         for url in urls where ["ttf", "otf"].contains(url.pathExtension.lowercased()) {
+            if hasSystemSTIX && url.lastPathComponent.hasPrefix("STIXTwoText") {
+                continue
+            }
             CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
         }
     }
@@ -663,6 +668,7 @@ struct ContentView: View {
     @State private var hoverRevealOpened = false
     @State private var hoverCloseTask: Task<Void, Never>?
     @State private var hoverRevealTask: Task<Void, Never>?
+    @State private var idleMemoryReleaseTask: Task<Void, Never>?
     @State private var pointerInEdgeStrip = false
     @State private var pointerInPanel = false
     @State private var isMenuTracking = false
@@ -902,6 +908,8 @@ struct ContentView: View {
             pendingLibraryRefresh?.cancel()
             hoverCloseTask?.cancel()
             hoverRevealTask?.cancel()
+            idleMemoryReleaseTask?.cancel()
+            idleMemoryReleaseTask = nil
             commandRelay.flushPendingSync()
             NeatelleCore.save()
         }
@@ -956,7 +964,7 @@ struct ContentView: View {
         if noteFontSize != nextFontSize {
             noteFontSize = nextFontSize
         }
-        currentDraftIsEmpty = NeatelleCore.isNoteBodyEmpty(NeatelleCore.bodyString())
+        currentDraftIsEmpty = NeatelleCore.isActiveNoteEmpty()
         if changedNote || refreshLibrary {
             documentRevision &+= 1
         }
@@ -1101,7 +1109,7 @@ struct ContentView: View {
     private func createNote() {
         guard !isCurrentNoteEmptyForCreation() else { return }
         commandRelay.flushPendingSync()
-        guard !NeatelleCore.isNoteBodyEmpty(NeatelleCore.bodyString()) else {
+        guard !NeatelleCore.isActiveNoteEmpty() else {
             currentDraftIsEmpty = true
             return
         }
@@ -1180,7 +1188,7 @@ struct ContentView: View {
         commandRelay.flushPendingSync()
         let outgoingEmptyDraftId: String?
         if let draftId = createdEmptyDraftId, draftId != identifier,
-           NeatelleCore.isNoteBodyEmpty(NeatelleCore.noteBodyString(std.string(draftId))) {
+           NeatelleCore.isNoteEmpty(std.string(draftId)) {
             outgoingEmptyDraftId = draftId
         } else {
             outgoingEmptyDraftId = nil
@@ -1195,7 +1203,7 @@ struct ContentView: View {
         }
         activeNote = identifier
         noteFontSize = NeatelleCore.noteFontSize()
-        currentDraftIsEmpty = NeatelleCore.isNoteBodyEmpty(NeatelleCore.bodyString())
+        currentDraftIsEmpty = NeatelleCore.isActiveNoteEmpty()
         documentRevision &+= 1
         if let outgoingEmptyDraftId, NeatelleCore.discardEmptyDraft(std.string(outgoingEmptyDraftId)) {
             createdEmptyDraftId = nil
@@ -1212,12 +1220,15 @@ struct ContentView: View {
     }
 
     private func scheduleIdleMemoryRelease(afterMilliseconds: Int = 700) {
-        Task { @MainActor in
+        idleMemoryReleaseTask?.cancel()
+        idleMemoryReleaseTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(afterMilliseconds))
+            guard !Task.isCancelled else { return }
             NeatelleCore.releaseIdleMemory()
             // A note switch can free a large buffer a moment later, so ask
             // malloc to return that cache once more after it settles.
             try? await Task.sleep(for: .milliseconds(2200))
+            guard !Task.isCancelled else { return }
             NeatelleCore.releaseIdleMemory()
         }
     }

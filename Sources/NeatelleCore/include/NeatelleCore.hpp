@@ -229,6 +229,8 @@ bool setNotePinned(const std::string &identifier, bool pinned);
 std::int32_t setNotesPinned(const std::vector<std::string> &identifiers, bool pinned);
 bool renameNote(const std::string &identifier, const std::string &newTitle);
 bool isNoteBodyEmpty(const std::string &body);
+bool isActiveNoteEmpty();
+bool isNoteEmpty(const std::string &identifier);
 bool discardEmptyDraft(const std::string &identifier);
 bool deleteNote(const std::string &identifier);
 std::int32_t deleteNotes(const std::vector<std::string> &identifiers);

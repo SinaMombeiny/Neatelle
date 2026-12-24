@@ -85,13 +85,13 @@ struct ParseOutput {
 };
 
 void appendSpan(std::vector<Span> &spans, std::int64_t start, std::int64_t length,
-                std::string kind, std::string value = {}) {
+                std::string_view kind, std::string_view value = {}) {
     if (length <= 0) return;
     if (!spans.empty() && spans.back().kind == kind && spans.back().value == value &&
         spans.back().start + spans.back().length == start) {
         spans.back().length += length;
     } else {
-        spans.push_back({start, length, std::move(kind), std::move(value)});
+        spans.push_back({start, length, std::string(kind), std::string(value)});
     }
 }
 
@@ -784,14 +784,24 @@ std::string serializeMarkdownDoc(const std::string &plainText, const std::vector
                 const std::size_t termPos = fullSegment.find_first_of("\r\n", segPos);
                 const std::size_t chunkEnd = termPos == std::string_view::npos ? fullSegment.size() : termPos;
                 if (chunkEnd > segPos) {
-                    std::string chunk(fullSegment.substr(segPos, chunkEnd - segPos));
-                    if (hasInlineCode) chunk = "`" + chunk + "`";
-                    if (hasUnderline) chunk = "<u>" + chunk + "</u>";
-                    if (hasStrike) chunk = "~~" + chunk + "~~";
-                    if (hasItalic) chunk = "*" + chunk + "*";
-                    if (hasBold) chunk = "**" + chunk + "**";
-                    if (linkSpan) chunk = "[" + chunk + "](" + linkSpan->value + ")";
+                    const std::string_view chunk = fullSegment.substr(segPos, chunkEnd - segPos);
+                    if (linkSpan) result += '[';
+                    if (hasBold) result += "**";
+                    if (hasItalic) result += '*';
+                    if (hasStrike) result += "~~";
+                    if (hasUnderline) result += "<u>";
+                    if (hasInlineCode) result += '`';
                     result += chunk;
+                    if (hasInlineCode) result += '`';
+                    if (hasUnderline) result += "</u>";
+                    if (hasStrike) result += "~~";
+                    if (hasItalic) result += '*';
+                    if (hasBold) result += "**";
+                    if (linkSpan) {
+                        result += "](";
+                        result += linkSpan->value;
+                        result += ')';
+                    }
                 }
                 if (termPos == std::string_view::npos) break;
                 result += fullSegment[termPos];
@@ -1126,7 +1136,7 @@ std::vector<Span> collectSyntaxSpans(std::string_view code, std::string language
     for (std::size_t i = 0; i < code.size();) {
         const auto c = static_cast<unsigned char>(code[i]);
         const std::size_t start = i;
-        std::string kind;
+        std::string_view kind;
 
         if (isHTML && code.substr(i).starts_with("<!--")) {
             const auto close = code.find("-->", i + 4);
@@ -1256,16 +1266,21 @@ std::vector<Span> collectSyntaxSpans(std::string_view code, std::string language
                 }
             }
             if (kind.empty()) {
-                std::string lookupWord(word);
+                std::string foldedStorage;
+                std::string_view lookupWord = word;
                 if (isSQL || isDocker) {
-                    std::transform(lookupWord.begin(), lookupWord.end(), lookupWord.begin(),
+                    foldedStorage.assign(word);
+                    std::transform(foldedStorage.begin(), foldedStorage.end(), foldedStorage.begin(),
                                    [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+                    lookupWord = foldedStorage;
                 } else if (isAda || isCMake || isAsm) {
-                    std::transform(lookupWord.begin(), lookupWord.end(), lookupWord.begin(),
+                    foldedStorage.assign(word);
+                    std::transform(foldedStorage.begin(), foldedStorage.end(), foldedStorage.begin(),
                                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                    lookupWord = foldedStorage;
                 }
-                const bool isKw = std::ranges::contains(keywords, std::string_view(lookupWord));
-                const bool isCtrl = !isDataOrMarkup && std::ranges::contains(kControlKeywords, std::string_view(lookupWord));
+                const bool isKw = std::ranges::contains(keywords, lookupWord);
+                const bool isCtrl = !isDataOrMarkup && std::ranges::contains(kControlKeywords, lookupWord);
                 const bool followedByParen = (probe < code.size() && code[probe] == '(');
                 const bool followedByScope = (probe + 1 < code.size() && code[probe] == ':' && code[probe + 1] == ':');
 
@@ -1279,7 +1294,8 @@ std::vector<Span> collectSyntaxSpans(std::string_view code, std::string language
                     kind = "type";
                 } else if (isSwift && std::ranges::contains(kSwiftTypes, word)) {
                     kind = "type";
-                } else if (std::ranges::contains(kBuiltinWords, word) || std::ranges::contains(kBuiltinWords, std::string_view(lookupWord))) {
+                } else if (std::ranges::contains(kBuiltinWords, word) ||
+                           (lookupWord != word && std::ranges::contains(kBuiltinWords, lookupWord))) {
                     kind = "builtin";
                 } else if (followedByParen && (supportsRichIdentifiers || isSQL)) {
                     kind = "function";
