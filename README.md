@@ -7,6 +7,7 @@ The core engine (`NeatelleCore`) is written in C++ so it can compile natively on
 
 ## Features
 
+- **Private & local-first:** Neatelle stores your drafts locally in `~/Documents/Neatelle Drafts/`, and nobody except you has access to them.
 - **Distraction-free editor:** Live Markdown formatting for headings, lists, links, inline monostyled text, and syntax-highlighted code blocks (`/code`).
 - **Drafts & trash management:** Pin important drafts, rename or switch drafts from the sidebar, and recover deleted drafts from Recently Deleted (kept for 30 days) with a read-only preview matching your editor typography and layout.
 - **Hover-to-reveal sidebar:** Move your pointer to the left edge to gently reveal the Drafts panel and hide it when you move away (toggleable in Settings).
@@ -69,7 +70,7 @@ If the release isn't signed with an Apple Developer ID yet, macOS may block it o
 - **`Sources/NeatelleCore` (C++):** Owns draft storage, Markdown parsing and serialization, syntax highlighting, undo coalescing, writing preferences, debounced autosave, logging, diagnostics, and the GitHub release updater.
 - **`Sources/NeatelleIcon` (C++):** Programmatically renders the Neatelle app icon with Core Graphics, Core Foundation, and ImageIO at build time.
 - **`Sources/NeatelleUI` (SwiftUI / AppKit):** Handles the macOS window chrome, sidebar, text view, code blocks, settings, and log inspector.
-- **Data location:** Drafts and preferences are stored locally in `~/Library/Application Support/Neatelle/`.
+- **Data location:** Drafts and preferences are stored locally in `~/Documents/Neatelle Drafts/`.
 
 ## Building from Source
 
