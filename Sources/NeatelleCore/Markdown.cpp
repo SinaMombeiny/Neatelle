@@ -241,6 +241,42 @@ void parseInline(std::string_view input, ParseOutput &result) {
     }
 }
 
+bool markdownNeedsLiveParse(std::string_view visibleText) {
+    bool lineStart = true;
+    for (std::size_t i = 0; i < visibleText.size(); ++i) {
+        const char c = visibleText[i];
+        if (c == '\n' || c == '\r') {
+            lineStart = true;
+            continue;
+        }
+        if (lineStart) {
+            if (visibleText.substr(i).starts_with("# ") ||
+                visibleText.substr(i).starts_with("## ") ||
+                visibleText.substr(i).starts_with("### ")) {
+                return true;
+            }
+            lineStart = false;
+        }
+        if (c == '*' || c == '`' || c == '[') return true;
+        if (c == '~' && i + 1 < visibleText.size() && visibleText[i + 1] == '~') return true;
+        if (c == '<' && visibleText.substr(i).starts_with("<u>")) return true;
+    }
+    return false;
+}
+
+std::int64_t parsedMarkdownDisplayLength(const ParsedMarkdown &parsed) {
+    const auto textLength = utf16Length(parsed.text);
+    std::int64_t length = textLength;
+    bool endsWithCodeBlock = false;
+    for (const auto &span : parsed.spans) {
+        if (span.kind != "code" || span.length <= 0) continue;
+        length -= span.length - 1;
+        if (span.start + span.length == textLength) endsWithCodeBlock = true;
+    }
+    if (endsWithCodeBlock) length += 1;
+    return length;
+}
+
 std::string normalizeURLImpl(std::string_view value) {
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) value.remove_prefix(1);
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.remove_suffix(1);
@@ -632,6 +668,14 @@ ParsedMarkdown parseMarkdownDoc(const std::string &markdownValue) {
         cursor = closing + 4;
     }
     return parsed;
+}
+
+bool markdownNeedsLiveParse(const std::string &visibleText) {
+    return markdownNeedsLiveParse(std::string_view(visibleText));
+}
+
+std::int64_t parsedMarkdownDisplayLength(const std::string &markdown) {
+    return parsedMarkdownDisplayLength(parseMarkdownDoc(markdown));
 }
 
 std::string serializeMarkdownDoc(const std::string &plainText, const std::vector<Span> &spans) {

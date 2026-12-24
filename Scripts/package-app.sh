@@ -72,6 +72,13 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <string>public.app-category.productivity</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>LSEnvironment</key>
+    <dict>
+        <key>MallocAggressiveMadvise</key>
+        <string>1</string>
+        <key>MallocLargeCache</key>
+        <string>0</string>
+    </dict>
 </dict>
 </plist>
 PLIST

@@ -39,6 +39,21 @@ NeatelleCore::DiagnosticsSnapshot sampleSnapshot() {
     return snapshot;
 }
 
+void testLiveMarkdownDetection() {
+    CHECK(!NeatelleCore::markdownNeedsLiveParse("Just a quiet paragraph."));
+    CHECK(NeatelleCore::markdownNeedsLiveParse("Make this **bold**."));
+    CHECK(NeatelleCore::markdownNeedsLiveParse("# Title"));
+    CHECK(NeatelleCore::markdownNeedsLiveParse("See [site](example.com)"));
+    CHECK(!NeatelleCore::markdownNeedsLiveParse("already rendered bold"));
+
+    const std::string markdown = "Hello **world**\n\n```python\nprint(1)\n```";
+    const auto parsed = NeatelleCore::parseMarkdownDoc(markdown);
+    // Display length matches the editor string: code blocks become one
+    // placeholder, and a trailing code block keeps a following newline.
+    CHECK(NeatelleCore::parsedMarkdownDisplayLength(markdown) == 15);
+    CHECK(parsed.text.find("print(1)") != std::string::npos);
+}
+
 void testMarkdownRoundTrip() {
     const std::string markdown =
         "سلام **جهان** [سایت](example.com)\n\n```python\nprint(12)\n```\nپایان";
@@ -174,14 +189,12 @@ void testMetricsLogEvents() {
     CHECK(result.events.size() == 1);
     CHECK(result.events[0].level == 1);
     CHECK(result.events[0].category == "Memory");
-    CHECK(result.events[0].message.find("Footprint 100.0 MB") != std::string::npos);
+    CHECK(result.events[0].message.find("Memory 100.0 MB") != std::string::npos);
     CHECK(result.lastFootprintMB == 100.0);
 
-    // A small change logs a debug poll line and keeps the reference footprint.
+    // A small change stays quiet and keeps the reference footprint.
     result = NeatelleCore::metricsLogEvents(snapshot, 99.0, -1e300, 10.0);
-    CHECK(result.events.size() == 1);
-    CHECK(result.events[0].level == 0);
-    CHECK(result.events[0].message.starts_with("Poll:"));
+    CHECK(result.events.empty());
     CHECK(result.lastFootprintMB == 99.0);
 
     // A change of 2 MB or more logs an info line with the delta.
@@ -211,6 +224,87 @@ void testMetricsLogEvents() {
     CHECK(warned);
 }
 
+void testDiagnosticsMemoryBreakdown() {
+    const auto snapshot = NeatelleCore::diagnostics();
+    CHECK(snapshot.footprintMB > 0.0);
+    CHECK(snapshot.windowsGraphicsMB >= 0.0);
+    CHECK(snapshot.appMemoryMB >= 0.0);
+    CHECK(snapshot.frameworksMB >= 0.0);
+    CHECK(snapshot.stacksMB >= 0.0);
+    CHECK(snapshot.otherMemoryMB >= 0.0);
+    const double accounted = snapshot.windowsGraphicsMB + snapshot.appMemoryMB + snapshot.frameworksMB
+        + snapshot.stacksMB + snapshot.otherMemoryMB;
+    CHECK(accounted + 0.2 >= snapshot.footprintMB);
+    CHECK(accounted <= snapshot.footprintMB + 0.2);
+
+    const auto summary = NeatelleCore::diagnosticsSummary();
+    CHECK(summary.footprintMB > 0.0);
+    const double summaryAccounted = summary.windowsGraphicsMB + summary.appMemoryMB + summary.frameworksMB
+        + summary.stacksMB + summary.otherMemoryMB;
+    CHECK(summaryAccounted + 0.2 >= summary.footprintMB);
+    CHECK(summaryAccounted <= summary.footprintMB + 0.2);
+}
+
+void testInspectorFormatting() {
+    auto snapshot = sampleSnapshot();
+    snapshot.windowsGraphicsMB = 28.0;
+    snapshot.appMemoryMB = 64.0;
+    snapshot.appHeapMB = 18.0;
+    snapshot.frameworksMB = 0.0;
+    snapshot.stacksMB = 0.4;
+    snapshot.otherMemoryMB = 10.6;
+    snapshot.reusableMB = 1.2;
+    snapshot.externalMB = 34.0;
+    snapshot.totalNotesBytes = 111;
+    snapshot.totalCPU = 9.4;
+    snapshot.threadCount = 7;
+    snapshot.hotThreadSummary = "Normal";
+
+    CHECK(NeatelleCore::formatMegabytes(106.1) == "106.1 MB");
+    CHECK(NeatelleCore::formatPercent(9.4) == "9.4 %");
+    CHECK(NeatelleCore::padText("CPU", 6) == "CPU   ");
+    CHECK(NeatelleCore::padText("9.4 %", 8, true) == "   9.4 %");
+    CHECK(NeatelleCore::memoryBar(50.0, 100.0, 4) == "██░░");
+
+    const auto readout = NeatelleCore::formatMemoryReadout(snapshot);
+    CHECK(readout.memoryValue == "100.0 MB");
+    CHECK(readout.cpuValue == "9.4 %");
+    CHECK(readout.cpuNote == "7 threads");
+    CHECK(readout.cpuTone == 0);
+    CHECK(readout.rows.size() == 6);
+    CHECK(readout.rows[1].line.find("64.0 MB") != std::string::npos);
+    CHECK(readout.heapNote.find("live heap") != std::string::npos);
+    CHECK(readout.heapNote.find("18.0 MB") != std::string::npos);
+    CHECK(readout.heapNote.find("46.0 MB unused in malloc") != std::string::npos);
+    snapshot.compressedMB = 8.0;
+    const auto compressedReadout = NeatelleCore::formatMemoryReadout(snapshot);
+    CHECK(compressedReadout.rows.size() == 6);
+    CHECK(compressedReadout.excludedLine.find("Compressed") != std::string::npos);
+    CHECK(compressedReadout.excludedLine.find("8.0 MB") != std::string::npos);
+    CHECK(readout.excludedLine.find("1.2 MB / 34.0 MB") != std::string::npos);
+
+    NeatelleCore::LogEntryVector entries;
+    entries.push_back({"12:00:00.000", 1, "Memory", "Memory 100.0 MB"});
+    entries.push_back({"12:00:01.000", 0, "Core", "debug detail"});
+    entries.push_back({"12:00:02.000", 2, "CPU", "High CPU usage"});
+    const auto visible = NeatelleCore::filterLogEntries(entries, false, 0, "All Categories", "");
+    CHECK(visible.size() == 2);
+    const auto memoryOnly = NeatelleCore::filterLogEntries(entries, false, 0, "Memory", "100");
+    CHECK(memoryOnly.size() == 1);
+
+    const auto line = NeatelleCore::formatInspectorLogLine(entries[0]);
+    CHECK(line.level == 1);
+    CHECK(line.text.find("12:00:00.000") == 0);
+    CHECK(line.text.find("INFO") != std::string::npos);
+    CHECK(line.text.find("Memory 100.0 MB") != std::string::npos);
+
+    const auto categories = NeatelleCore::logCategories(entries);
+    CHECK(categories.size() == 4);
+    CHECK(categories[0] == "All Categories");
+    CHECK(NeatelleCore::nextLogCategory(categories, "All Categories") == categories[1]);
+    CHECK(NeatelleCore::nextLogCategory(categories, categories.back()) == "All Categories");
+}
+
 void testDiagnosticReportText() {
     NeatelleCore::LogEntryVector entries;
     entries.push_back({"12:00:00.000", 1, "Lifecycle", "launched"});
@@ -220,6 +314,8 @@ void testDiagnosticReportText() {
     CHECK(report.starts_with("=== Neatelle Diagnostic Report ==="));
     CHECK(report.find("Neatelle 1.0 (1)") != std::string::npos);
     CHECK(report.find("CPU: 5.0% | Threads: 9 (main)") != std::string::npos);
+    CHECK(report.find("Memory: 100.0 MB") != std::string::npos);
+    CHECK(report.find("Live heap 40.0 MB") != std::string::npos);
     CHECK(report.find("Notes 3 (2048 B) | Trash 1 (512 B)") != std::string::npos);
     CHECK(report.find("Log 4096 B") != std::string::npos);
     CHECK(report.find("Log File: /tmp/neatelle.log") != std::string::npos);
@@ -349,6 +445,7 @@ void testPortableHelpersAndUndo() {
 } // namespace
 
 int main() {
+    testLiveMarkdownDetection();
     testMarkdownRoundTrip();
     testFormattingOperations();
     testWrapOpportunities();
@@ -357,6 +454,8 @@ int main() {
     testHighlightDecision();
     testTrashDaysRemaining();
     testMetricsLogEvents();
+    testDiagnosticsMemoryBreakdown();
+    testInspectorFormatting();
     testDiagnosticReportText();
     testSyntaxPalette();
     testShortcutActions();

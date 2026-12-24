@@ -125,6 +125,7 @@ struct NeatelleApp: App {
     @State private var updateStatus = UpdateStatusController.shared
 
     init() {
+        NeatelleCore.ensureFreedMemoryIsReturned()
         UserDefaults.standard.register(defaults: [
             "NSAutoFillHeuristicControllerEnabled": false
         ])
@@ -275,7 +276,9 @@ struct NeatelleApp: App {
             }
             CommandGroup(replacing: .sidebar) {
                 Button(showsNotes ? "Hide Drafts" : "Show Drafts") {
-                    showsNotes.toggle()
+                    withAnimation(.timingCurve(0.22, 0.8, 0.25, 1, duration: 0.26)) {
+                        showsNotes.toggle()
+                    }
                 }
                 .keyboardShortcut("p", modifiers: .command)
             }
@@ -307,10 +310,11 @@ struct NeatelleApp: App {
             }
         }
 
-        Window("Neatelle Logs", id: "logs") {
+        Window("neatelle — memory & logs", id: "logs") {
             NeatelleLogsView()
-                .preferredColorScheme(preferences.colorScheme)
         }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 980, height: 700)
 
         Window("About Neatelle", id: "about") {
             AboutNeatelleView()
@@ -775,7 +779,6 @@ struct ContentView: View {
             }
             .ignoresSafeArea(.container, edges: .top)
             .background(colorScheme == .dark ? Color.black : Color.white)
-            .animation(sidebarAnimation, value: showsNotes)
             .overlay(alignment: .leading) {
                 if preferences.edgeRevealNotes {
                     EdgeHoverView { hovering in
@@ -822,7 +825,9 @@ struct ContentView: View {
                 cancelHoverClose()
                 hoverRevealOpened = false
                 if !showsNotes {
-                    showsNotes = true
+                    withAnimation(sidebarAnimation) {
+                        showsNotes = true
+                    }
                 }
                 if hasLoadedLibrary {
                     refreshDeletedNotes()
@@ -833,6 +838,7 @@ struct ContentView: View {
                 selectedDeletedNoteId = nil
                 deletedNotePreviewText = ""
                 NeatelleCore.releaseIdleMemory()
+                scheduleIdleMemoryRelease()
             }
         }
         .onChange(of: preferences) { _, newValue in
@@ -846,10 +852,13 @@ struct ContentView: View {
                     scheduleLibraryLoad()
                 }
             } else if showingRecentlyDeleted {
-                showsNotes = true
+                withAnimation(sidebarAnimation) {
+                    showsNotes = true
+                }
             } else {
                 hoverRevealOpened = false
             }
+            scheduleIdleMemoryRelease()
         }
         .onChange(of: preferences.edgeRevealNotes) { _, enabled in
             guard !enabled else { return }
@@ -857,7 +866,9 @@ struct ContentView: View {
             cancelHoverReveal()
             if hoverRevealOpened && !showingRecentlyDeleted {
                 hoverRevealOpened = false
-                showsNotes = false
+                withAnimation(sidebarAnimation) {
+                    showsNotes = false
+                }
             }
         }
         .onChange(of: isRenamingNote) { _, renaming in
@@ -876,7 +887,9 @@ struct ContentView: View {
             cancelHoverReveal()
             if hoverRevealOpened && !showingRecentlyDeleted {
                 hoverRevealOpened = false
-                showsNotes = false
+                withAnimation(sidebarAnimation) {
+                    showsNotes = false
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndLiveResizeNotification)) { _ in
@@ -960,15 +973,19 @@ struct ContentView: View {
                 try? await Task.sleep(for: .milliseconds(delayMilliseconds))
                 guard !Task.isCancelled else { return }
             }
-            NeatelleCore.startLibraryLoad()
-            while !NeatelleCore.isLibraryLoaded() {
-                guard !Task.isCancelled else { return }
-                try? await Task.sleep(for: .milliseconds(15))
-            }
+            await Task.detached(priority: .utility) {
+                NeatelleCore.waitForLibraryLoad()
+            }.value
             guard !Task.isCancelled else { return }
             refreshNotes()
             hasLoadedLibrary = true
             startupLibraryTask = nil
+            NeatelleCore.releaseIdleMemory()
+            // SwiftUI finishes its first layout after the library scan, and a
+            // freed window buffer can sit in malloc for a few seconds after that.
+            scheduleIdleMemoryRelease(afterMilliseconds: 1600)
+            scheduleIdleMemoryRelease(afterMilliseconds: 4500)
+            scheduleIdleMemoryRelease(afterMilliseconds: 8000)
         }
     }
 
@@ -1023,7 +1040,9 @@ struct ContentView: View {
             try? await Task.sleep(for: .milliseconds(1000))
             guard !Task.isCancelled, pointerInEdgeStrip, !isWindowResizing else { return }
             hoverRevealOpened = true
-            showsNotes = true
+            withAnimation(sidebarAnimation) {
+                showsNotes = true
+            }
         }
     }
 
@@ -1065,7 +1084,9 @@ struct ContentView: View {
                 if pointerInRevealRegion { return }
                 if isMenuTracking || isRenamingNote { continue }
                 hoverRevealOpened = false
-                showsNotes = false
+                withAnimation(sidebarAnimation) {
+                    showsNotes = false
+                }
                 return
             }
         }
@@ -1100,6 +1121,7 @@ struct ContentView: View {
         refreshActiveNotes()
         NeatelleLogger.log(.info, category: "Drafts", "Created draft \(createdIdentifier)")
         registerCreateNoteUndo(createdId: createdIdentifier, previousActiveId: previousActive)
+        scheduleIdleMemoryRelease()
     }
 
     private func registerCreateNoteUndo(createdId: String, previousActiveId: String) {
@@ -1186,6 +1208,18 @@ struct ContentView: View {
         }
         let bytes = NeatelleCore.activeNoteByteCount()
         NeatelleLogger.log(.debug, category: "Drafts", "Selected draft \(identifier) (\(bytes) B)")
+        scheduleIdleMemoryRelease()
+    }
+
+    private func scheduleIdleMemoryRelease(afterMilliseconds: Int = 700) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(afterMilliseconds))
+            NeatelleCore.releaseIdleMemory()
+            // A note switch can free a large buffer a moment later, so ask
+            // malloc to return that cache once more after it settles.
+            try? await Task.sleep(for: .milliseconds(2200))
+            NeatelleCore.releaseIdleMemory()
+        }
     }
 
     private func toggleNotePin(_ identifier: String, pinned: Bool) {

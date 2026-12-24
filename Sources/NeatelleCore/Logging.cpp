@@ -310,27 +310,23 @@ MetricsLogResult metricsLogEvents(const DiagnosticsSnapshot &snapshot, double la
     result.lastFootprintMB = lastFootprintMB;
     result.lastHighCPUTime = lastHighCPUTime;
 
-    const double vmMB = std::max(0.0, snapshot.internalMB - snapshot.appHeapMB);
     char line[512];
     if (lastFootprintMB < 0.0) {
         std::snprintf(line, sizeof(line),
-                      "Footprint %.1f MB | Heap %.1f MB | UI VM %.1f MB | Mapped %.1f MB",
-                      snapshot.footprintMB, snapshot.appHeapMB, vmMB, snapshot.externalMB);
+                      "Memory %.1f MB | CPU %.1f%% | Windows %.1f MB | App %.1f MB | Frameworks %.1f MB",
+                      snapshot.footprintMB, snapshot.totalCPU, snapshot.windowsGraphicsMB, snapshot.appMemoryMB,
+                      snapshot.frameworksMB);
         result.events.push_back({1, "Memory", line});
         result.lastFootprintMB = snapshot.footprintMB;
     } else {
         const double delta = snapshot.footprintMB - lastFootprintMB;
         if (std::abs(delta) >= 2.0) {
             std::snprintf(line, sizeof(line),
-                          "Footprint %.1f MB (%+.1f MB) | Heap %.1f MB | UI VM %.1f MB | Mapped %.1f MB",
-                          snapshot.footprintMB, delta, snapshot.appHeapMB, vmMB, snapshot.externalMB);
+                          "Memory %.1f MB (%+.1f MB) | CPU %.1f%% | Windows %.1f MB | App %.1f MB | Frameworks %.1f MB",
+                          snapshot.footprintMB, delta, snapshot.totalCPU, snapshot.windowsGraphicsMB, snapshot.appMemoryMB,
+                          snapshot.frameworksMB);
             result.events.push_back({1, "Memory", line});
             result.lastFootprintMB = snapshot.footprintMB;
-        } else {
-            std::snprintf(line, sizeof(line),
-                          "Poll: Footprint %.1f MB | Heap %.1f MB | VM %.1f MB | CPU %.1f%%",
-                          snapshot.footprintMB, snapshot.appHeapMB, vmMB, snapshot.totalCPU);
-            result.events.push_back({0, "Memory", line});
         }
     }
     if (snapshot.totalCPU >= 60.0 && now - lastHighCPUTime >= 3.0) {
@@ -342,10 +338,146 @@ MetricsLogResult metricsLogEvents(const DiagnosticsSnapshot &snapshot, double la
     return result;
 }
 
+std::string formatMegabytes(double megabytes) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%.1f MB", megabytes);
+    return buffer;
+}
+
+std::string formatPercent(double value) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%.1f %%", value);
+    return buffer;
+}
+
+std::string memoryBar(double value, double total, std::int32_t width) {
+    if (width < 1) width = 1;
+    const double fraction = total > 0.0 ? std::min(1.0, std::max(0.0, value / total)) : 0.0;
+    int filled = static_cast<int>(std::lround(fraction * static_cast<double>(width)));
+    if (value > 0.05 && filled == 0) filled = 1;
+    filled = std::min(static_cast<int>(width), std::max(0, filled));
+    std::string bar;
+    bar.reserve(static_cast<std::size_t>(width) * 3);
+    for (int i = 0; i < filled; ++i) bar += "█";
+    for (int i = filled; i < width; ++i) bar += "░";
+    return bar;
+}
+
+std::string padText(const std::string &text, std::int32_t width, bool rightAlign) {
+    if (width < 0) width = 0;
+    if (static_cast<std::int32_t>(text.size()) >= width) {
+        return text.substr(0, static_cast<std::size_t>(width));
+    }
+    const std::string spaces(static_cast<std::size_t>(width) - text.size(), ' ');
+    return rightAlign ? spaces + text : text + spaces;
+}
+
+namespace {
+
+std::string readoutRow(const std::string &label, const std::string &value, const std::string &bar) {
+    std::string line = padText(label, 22) + padText(value, 10, true);
+    if (!bar.empty()) {
+        line += "  ";
+        line += bar;
+    }
+    return line;
+}
+
+} // namespace
+
+MemoryReadout formatMemoryReadout(const DiagnosticsSnapshot &snapshot) {
+    MemoryReadout readout;
+    readout.memoryValue = formatMegabytes(snapshot.footprintMB);
+    readout.memoryNote = "Same number as Activity Monitor";
+    readout.cpuValue = formatPercent(snapshot.totalCPU);
+    readout.cpuTone = snapshot.totalCPU >= 80.0 ? 2 : (snapshot.totalCPU >= 40.0 ? 1 : 0);
+    readout.cpuNote = std::to_string(snapshot.threadCount) + " threads";
+    if (snapshot.hotThreadSummary != "Normal" && !snapshot.hotThreadSummary.empty()) {
+        readout.cpuNote += "    ";
+        readout.cpuNote += snapshot.hotThreadSummary;
+    }
+
+    const double total = std::max(snapshot.footprintMB, 0.1);
+    readout.rows.push_back({"Windows & graphics",
+                            readoutRow("Windows & graphics", formatMegabytes(snapshot.windowsGraphicsMB),
+                                       memoryBar(snapshot.windowsGraphicsMB, total))});
+    readout.rows.push_back({"App memory",
+                            readoutRow("App memory", formatMegabytes(snapshot.appMemoryMB),
+                                       memoryBar(snapshot.appMemoryMB, total))});
+    readout.rows.push_back({"Editor & drafts",
+                            readoutRow("Editor & drafts", formatBytes(static_cast<std::int64_t>(snapshot.totalNotesBytes)), "")});
+    readout.rows.push_back({"Frameworks",
+                            readoutRow("Frameworks", formatMegabytes(snapshot.frameworksMB),
+                                       memoryBar(snapshot.frameworksMB, total))});
+    readout.rows.push_back({"Stacks",
+                            readoutRow("Stacks", formatMegabytes(snapshot.stacksMB),
+                                       memoryBar(snapshot.stacksMB, total))});
+    readout.rows.push_back({"Other",
+                            readoutRow("Other", formatMegabytes(snapshot.otherMemoryMB),
+                                       memoryBar(snapshot.otherMemoryMB, total))});
+
+    const double slack = std::max(0.0, snapshot.appMemoryMB - snapshot.appHeapMB);
+    readout.heapNote = readoutRow("  live heap", formatMegabytes(snapshot.appHeapMB), "");
+    if (slack >= 0.05) {
+        readout.heapNote += "      ";
+        readout.heapNote += formatMegabytes(slack);
+        readout.heapNote += " unused in malloc";
+    }
+
+    readout.excludedLine = "Reusable / shared      " + formatMegabytes(snapshot.reusableMB) + " / " +
+                           formatMegabytes(snapshot.externalMB) +
+                           "      shown separately, not added into Memory";
+    if (snapshot.compressedMB >= 0.05) {
+        readout.excludedLine += "\nCompressed             " + formatMegabytes(snapshot.compressedMB) +
+                                "      held by macOS, already inside Memory";
+    }
+    return readout;
+}
+
+InspectorLogLine formatInspectorLogLine(const LogEntry &entry) {
+    InspectorLogLine line;
+    line.level = entry.level;
+    line.text = padText(entry.timestamp, 14) + padText(levelName(entry.level), 7) +
+                padText(entry.category, 12) + entry.message;
+    return line;
+}
+
+LogEntryVector filterLogEntries(const LogEntryVector &entries, bool showDebug, std::int32_t levelFilter,
+                                const std::string &selectedCategory, const std::string &searchQuery) {
+    LogEntryVector filtered;
+    filtered.reserve(entries.size());
+    for (const auto &entry : entries) {
+        if (logEntryMatchesFilter(entry.level, entry.category, entry.message, showDebug, levelFilter,
+                                  selectedCategory, searchQuery)) {
+            filtered.push_back(entry);
+        }
+    }
+    return filtered;
+}
+
+StringVector logCategories(const LogEntryVector &entries) {
+    StringVector categories;
+    categories.push_back("All Categories");
+    for (const auto &entry : entries) {
+        if (std::find(categories.begin(), categories.end(), entry.category) == categories.end()) {
+            categories.push_back(entry.category);
+        }
+    }
+    std::sort(categories.begin() + 1, categories.end());
+    return categories;
+}
+
+std::string nextLogCategory(const StringVector &categories, const std::string &current) {
+    if (categories.empty()) return "All Categories";
+    const auto it = std::find(categories.begin(), categories.end(), current);
+    if (it == categories.end()) return categories.front();
+    const auto next = std::next(it);
+    return next == categories.end() ? categories.front() : *next;
+}
+
 std::string diagnosticReportText(const LogEntryVector &entries, const std::string &environmentSummary,
                                  const std::string &logFilePath, const DiagnosticsSnapshot &snapshot,
                                  std::uint64_t logFileBytes) {
-    const double vmMB = std::max(0.0, snapshot.internalMB - snapshot.appHeapMB);
     char line[512];
     std::string report = "=== Neatelle Diagnostic Report ===";
     report += '\n';
@@ -357,10 +489,18 @@ std::string diagnosticReportText(const LogEntryVector &entries, const std::strin
     report += line;
 
     std::snprintf(line, sizeof(line),
-                  "Memory: App Heap %.1f MB | Footprint %.1f MB | Resident %.1f MB | UI VM %.1f MB | "
-                  "Mapped/Shared %.1f MB | Compressed %.1f MB | Reusable %.1f MB",
-                  snapshot.appHeapMB, snapshot.footprintMB, snapshot.residentMB, vmMB,
-                  snapshot.externalMB, snapshot.compressedMB, snapshot.reusableMB);
+                  "Memory: %.1f MB | Windows/Graphics %.1f MB | App %.1f MB | Live heap %.1f MB | "
+                  "Frameworks %.1f MB | Stacks %.1f MB | Other %.1f MB",
+                  snapshot.footprintMB, snapshot.windowsGraphicsMB, snapshot.appMemoryMB, snapshot.appHeapMB,
+                  snapshot.frameworksMB, snapshot.stacksMB, snapshot.otherMemoryMB);
+    report += '\n';
+    report += line;
+
+    std::snprintf(line, sizeof(line),
+                  "Support: Heap %.1f MB | Resident %.1f MB | Shared %.1f MB | Compressed %.1f MB | "
+                  "Reusable %.1f MB",
+                  snapshot.appHeapMB, snapshot.residentMB, snapshot.externalMB, snapshot.compressedMB,
+                  snapshot.reusableMB);
     report += '\n';
     report += line;
 

@@ -47,6 +47,11 @@ struct NeatelleProcessMetrics: Sendable, Equatable {
     var externalMB: Double = 0
     var compressedMB: Double = 0
     var reusableMB: Double = 0
+    var windowsGraphicsMB: Double = 0
+    var appMemoryMB: Double = 0
+    var frameworksMB: Double = 0
+    var stacksMB: Double = 0
+    var otherMemoryMB: Double = 0
     var totalCPU: Double = 0
     var threadCount: Int = 0
     var hotThreadSummary: String = "Normal"
@@ -71,6 +76,11 @@ struct NeatelleProcessMetrics: Sendable, Equatable {
         self.externalMB = snapshot.externalMB
         self.compressedMB = snapshot.compressedMB
         self.reusableMB = snapshot.reusableMB
+        self.windowsGraphicsMB = snapshot.windowsGraphicsMB
+        self.appMemoryMB = snapshot.appMemoryMB
+        self.frameworksMB = snapshot.frameworksMB
+        self.stacksMB = snapshot.stacksMB
+        self.otherMemoryMB = snapshot.otherMemoryMB
         self.totalCPU = snapshot.totalCPU
         self.threadCount = Int(snapshot.threadCount)
         self.hotThreadSummary = String(snapshot.hotThreadSummary)
@@ -94,6 +104,7 @@ final class NeatelleLogger {
 
     private(set) var entries: [NeatelleLogEntry] = []
     private(set) var metrics = NeatelleProcessMetrics()
+    private(set) var readout = NeatelleCore.formatMemoryReadout(NeatelleCore.DiagnosticsSnapshot())
 
     @ObservationIgnored var logFileURL: URL { Self.logFileURL }
 
@@ -112,6 +123,10 @@ final class NeatelleLogger {
     @ObservationIgnored private var monitorTimer: Timer?
     @ObservationIgnored private var lastHighCPULogTime: Double = -1e300
     @ObservationIgnored private var lastLoggedFootprintMB: Double = -1
+    @ObservationIgnored private var keepsEntriesInMemory = false
+    @ObservationIgnored private var metricsPolling = false
+    @ObservationIgnored private var metricsSampleInFlight = false
+    @ObservationIgnored private var metricsTick = 0
 
     private init() {}
 
@@ -121,27 +136,65 @@ final class NeatelleLogger {
     }
 
     func startMetricsPolling() {
-        sampleProcessMetrics()
+        keepsEntriesInMemory = true
+        metricsPolling = true
+        drainPendingEntries()
+        refreshMetricsInBackground(fullBreakdown: true, logEvents: false)
         guard monitorTimer == nil else { return }
-        monitorTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.sampleProcessMetrics()
+                self?.refreshMetricsInBackground()
+            }
+        }
+        timer.tolerance = 0.2
+        RunLoop.main.add(timer, forMode: .common)
+        monitorTimer = timer
+    }
+
+    func stopMetricsPolling() {
+        metricsPolling = false
+        monitorTimer?.invalidate()
+        monitorTimer = nil
+        keepsEntriesInMemory = false
+        entries.removeAll(keepingCapacity: false)
+    }
+
+    func sampleProcessMetrics(logEvents: Bool = true) {
+        applySnapshot(NeatelleCore.diagnostics(), logEvents: logEvents)
+    }
+
+    func refreshMetricsInBackground(fullBreakdown: Bool? = nil, logEvents: Bool = true) {
+        guard metricsPolling, !metricsSampleInFlight else { return }
+        metricsSampleInFlight = true
+        metricsTick += 1
+        let walkRegions = fullBreakdown ?? (metricsTick % 3 == 0)
+        Task.detached(priority: .utility) {
+            let snapshot = walkRegions ? NeatelleCore.diagnostics() : NeatelleCore.diagnosticsSummary()
+            await MainActor.run {
+                defer { self.metricsSampleInFlight = false }
+                guard self.metricsPolling else { return }
+                self.applySnapshot(snapshot, logEvents: logEvents)
             }
         }
     }
 
-    func stopMetricsPolling() {
-        monitorTimer?.invalidate()
-        monitorTimer = nil
-    }
-
-    func sampleProcessMetrics() {
-        let snapshot = NeatelleCore.diagnostics()
+    private func applySnapshot(_ snapshot: NeatelleCore.DiagnosticsSnapshot, logEvents: Bool) {
         var sampled = NeatelleProcessMetrics(snapshot: snapshot)
         sampled.logFileBytes = NeatelleCore.logFileSize()
         if sampled != metrics {
             metrics = sampled
         }
+        let nextReadout = NeatelleCore.formatMemoryReadout(snapshot)
+        if String(nextReadout.memoryValue) != String(readout.memoryValue)
+            || String(nextReadout.cpuValue) != String(readout.cpuValue)
+            || String(nextReadout.cpuNote) != String(readout.cpuNote)
+            || String(nextReadout.heapNote) != String(readout.heapNote)
+            || String(nextReadout.excludedLine) != String(readout.excludedLine)
+            || nextReadout.rows.count != readout.rows.count
+            || zip(nextReadout.rows, readout.rows).contains(where: { String($0.line) != String($1.line) }) {
+            readout = nextReadout
+        }
+        guard logEvents else { return }
         let result = NeatelleCore.metricsLogEvents(
             snapshot,
             lastLoggedFootprintMB,
@@ -179,6 +232,10 @@ final class NeatelleLogger {
             NeatelleCore.diagnostics(),
             NeatelleCore.logFileSize()
         ))
+    }
+
+    func cppEntries() -> NeatelleCore.LogEntryVector {
+        Self.cppEntries(entries)
     }
 
     private static func cppEntries(_ entries: [NeatelleLogEntry]) -> NeatelleCore.LogEntryVector {
@@ -227,7 +284,7 @@ final class NeatelleLogger {
 
     private func drainPendingEntries() {
         let batch = NeatelleCore.drainLogEntries()
-        guard !batch.isEmpty else { return }
+        guard keepsEntriesInMemory, !batch.isEmpty else { return }
         entries.append(contentsOf: batch.map {
             NeatelleLogEntry(
                 timestamp: String($0.timestamp),

@@ -518,10 +518,11 @@ struct NotesPanel: View {
     }
 
     private var notesListContent: some View {
-        let ordered = activeOrderedIds
         let selectedIds = selectedActiveIds
         let singleSelectedId = selectedIds.count == 1 ? selectedIds[0] : (selectedIds.isEmpty ? (displayedActiveNote.isEmpty ? activeNote : displayedActiveNote) : "")
         let hasSingleGlass = !singleSelectedId.isEmpty && materializedNoteIds.contains(singleSelectedId) && selectedIds.count <= 1
+
+        let selectedSet = Set(selectedIds)
 
         return ZStack(alignment: .topLeading) {
             if hasSingleGlass {
@@ -532,14 +533,11 @@ struct NotesPanel: View {
             }
 
             LazyVStack(spacing: 0) {
-                ForEach(notes) { note in
-                    let corners = NeatelleCore.noteRowSelectionCorners(
-                        ordered,
-                        notesSelection.selectedIds,
-                        std.string(note.id)
-                    )
-                    let isSelected = corners.isSelected
-                    let isConnected = corners.connectTop || corners.connectBottom
+                ForEach(Array(notes.enumerated()), id: \.element.id) { index, note in
+                    let isSelected = selectedSet.contains(note.id)
+                    let connectTop = isSelected && index > 0 && selectedSet.contains(notes[index - 1].id)
+                    let connectBottom = isSelected && index + 1 < notes.count && selectedSet.contains(notes[index + 1].id)
+                    let isConnected = connectTop || connectBottom
                     let isHovered = hoveredNoteId == note.id && !isSelected
 
                     Button {
@@ -555,8 +553,8 @@ struct NotesPanel: View {
                                 Group {
                                     if isSelected && isConnected {
                                         connectedSelectionBackground(
-                                            connectTop: corners.connectTop,
-                                            connectBottom: corners.connectBottom
+                                            connectTop: connectTop,
+                                            connectBottom: connectBottom
                                         )
                                     } else if isSelected && !hasSingleGlass {
                                         activeSelectionBackground

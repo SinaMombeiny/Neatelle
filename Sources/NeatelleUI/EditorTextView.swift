@@ -206,14 +206,27 @@ private enum MarkdownPresentationAdapter {
     }
 
     static func spans(from text: NSAttributedString) -> [CoreMarkdownSpan] {
-        guard text.length > 0 else { return [] }
+        documentMarkup(from: text).spans
+    }
+
+    private static func documentMarkup(from text: NSAttributedString) -> (spans: [CoreMarkdownSpan], codeBlocks: NeatelleCore.CodeBlockSpanVector) {
         var spans: [CoreMarkdownSpan] = []
+        var codeBlocks = NeatelleCore.CodeBlockSpanVector()
+        guard text.length > 0 else { return (spans, codeBlocks) }
         spans.reserveCapacity(16)
         let fullRange = NSRange(location: 0, length: text.length)
         // One pass over the attribute runs; the previous code walked the whole
-        // document once per attribute kind (seven passes per keystroke).
+        // document once per attribute kind, then again for code-block attachments.
         text.enumerateAttributes(in: fullRange, options: []) { attrs, range, _ in
             guard range.length > 0 else { return }
+            if let codeAttachment = attrs[.attachment] as? CodeBlockAttachment {
+                codeBlocks.push_back(NeatelleCore.CodeBlockSpan(
+                    start: Int64(range.location),
+                    length: Int64(range.length),
+                    code: std.string(codeAttachment.code),
+                    language: std.string(codeAttachment.language)
+                ))
+            }
             for (key, kind) in Self.boolKeys where (attrs[key] as? Bool) == true {
                 spans.append(CoreMarkdownSpan(start: range.location, length: range.length, kind: kind, value: ""))
             }
@@ -229,7 +242,8 @@ private enum MarkdownPresentationAdapter {
                 spans.append(CoreMarkdownSpan(start: range.location, length: range.length, kind: "link", value: destination))
             }
         }
-        return spans.sorted { $0.start == $1.start ? $0.kind < $1.kind : $0.start < $1.start }
+        spans.sort { $0.start == $1.start ? $0.kind < $1.kind : $0.start < $1.start }
+        return (spans, codeBlocks)
     }
 
     static func linkSpans(from text: NSAttributedString) -> [CoreMarkdownSpan] {
@@ -263,18 +277,16 @@ private enum MarkdownPresentationAdapter {
 
     static func serialize(_ text: NSAttributedString) -> String {
         guard text.length > 0 else { return "" }
-        var codeBlocks = NeatelleCore.CodeBlockSpanVector()
-        text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: text.length)) { value, range, _ in
-            guard let codeAttachment = value as? CodeBlockAttachment else { return }
-            codeBlocks.push_back(NeatelleCore.CodeBlockSpan(
-                start: Int64(range.location),
-                length: Int64(range.length),
-                code: std.string(codeAttachment.code),
-                language: std.string(codeAttachment.language)
-            ))
-        }
-        let cppSpans = toCppSpans(spans(from: text))
-        return String(NeatelleCore.serializeMarkdownDocWithCodeBlocks(std.string(text.string), cppSpans, codeBlocks))
+        let markup = documentMarkup(from: text)
+        return String(NeatelleCore.serializeMarkdownDocWithCodeBlocks(
+            std.string(text.string),
+            toCppSpans(markup.spans),
+            markup.codeBlocks
+        ))
+    }
+
+    static func displayLength(ofPrefix prefix: NSAttributedString) -> Int {
+        Int(NeatelleCore.parsedMarkdownDisplayLength(std.string(serialize(prefix))))
     }
 }
 
@@ -1355,10 +1367,13 @@ struct EditorTextView: NSViewRepresentable {
             // Serialize existing attributed storage first so existing links/formatting
             // are preserved when live markdown syntax is parsed.
             let serialized = MarkdownPresentationAdapter.serialize(storage)
-            let parsed = NeatelleCore.parseMarkdownDoc(std.string(serialized))
+            // Plain prose cannot change under a live parse. Skip the C++ parse
+            // unless the visible text still contains raw Markdown markers.
+            let needsLiveParse = NeatelleCore.markdownNeedsLiveParse(std.string(storage.string))
+            let parsed = needsLiveParse ? NeatelleCore.parseMarkdownDoc(std.string(serialized)) : nil
 
-            let didReparseText = MarkdownPresentationAdapter.plainText(for: parsed) != storage.string
-            if didReparseText {
+            let didReparseText = parsed.map { MarkdownPresentationAdapter.plainText(for: $0) != storage.string } ?? false
+            if didReparseText, let parsed {
                 let reparsed = MarkdownPresentationAdapter.attributedText(for: parsed)
                 applyingMarkdown = true
                 var existingAttachments: [CodeBlockAttachment] = []
@@ -1383,14 +1398,12 @@ struct EditorTextView: NSViewRepresentable {
                 let safeEnd = min(max(NSMaxRange(oldSelection), safeStart), storage.length)
 
                 let prefixAttributed = storage.attributedSubstring(from: NSRange(location: 0, length: safeStart))
-                let mappedStart = MarkdownPresentationAdapter.parse(
-                    MarkdownPresentationAdapter.serialize(prefixAttributed)
-                ).length
+                let mappedStart = MarkdownPresentationAdapter.displayLength(ofPrefix: prefixAttributed)
 
                 let endPrefixAttributed = storage.attributedSubstring(from: NSRange(location: 0, length: safeEnd))
-                let mappedEnd = MarkdownPresentationAdapter.parse(
-                    MarkdownPresentationAdapter.serialize(endPrefixAttributed)
-                ).length
+                let mappedEnd = safeEnd == safeStart
+                    ? mappedStart
+                    : MarkdownPresentationAdapter.displayLength(ofPrefix: endPrefixAttributed)
 
                 storage.setAttributedString(reparsed)
                 attachCodeBlockDelegates(in: textView, syncViews: false)
@@ -2392,6 +2405,14 @@ final class MarkdownTextView: NSTextView {
 
     override func layout() {
         super.layout()
+        // Typing already syncs code-block views in `didChangeText`. Repeating
+        // that walk during the following layout pass does the same work twice
+        // unless the editor size changed.
+        if codeBlocksSyncedAfterEdit, lastCodeBlockSyncBounds.equalTo(bounds) {
+            codeBlocksSyncedAfterEdit = false
+            return
+        }
+        codeBlocksSyncedAfterEdit = false
         syncCodeBlockViews()
     }
 
@@ -2481,6 +2502,7 @@ final class MarkdownTextView: NSTextView {
         // changes; typing also means the caret should win over the pin.
         (enclosingScrollView as? EditorScrollView)?.releaseScrollPin()
         syncCodeBlockViews()
+        codeBlocksSyncedAfterEdit = true
     }
 
     private var codeBlockSyncScheduled = false
@@ -2522,8 +2544,12 @@ final class MarkdownTextView: NSTextView {
         }
     }
 
+    private var lastCodeBlockSyncBounds = NSRect.null
+    private var codeBlocksSyncedAfterEdit = false
+
     func syncCodeBlockViews() {
         guard let storage = textStorage, let layoutManager, let textContainer else { return }
+        lastCodeBlockSyncBounds = bounds
         if storage.length == 0 {
             removeAllCodeBlockSubviews()
             return

@@ -178,6 +178,15 @@ struct DiagnosticsSnapshot {
     double externalMB{};
     double compressedMB{};
     double reusableMB{};
+    /// Window surfaces, Core Graphics, IOSurface, and GPU, including swapped pages.
+    double windowsGraphicsMB{};
+    /// Malloc pages used by the app heap, including swapped pages.
+    double appMemoryMB{};
+    /// AppKit, Foundation, Swift, and similar frameworks, including swapped pages.
+    double frameworksMB{};
+    double stacksMB{};
+    /// Remaining footprint not covered by the tagged page buckets.
+    double otherMemoryMB{};
     double totalCPU{};
     int threadCount{};
     std::string hotThreadSummary;
@@ -231,6 +240,9 @@ void setNoteFontSize(double value);
 void save();
 void shutdown();
 void releaseIdleMemory();
+/// Restarts once with malloc set to return freed pages. macOS otherwise keeps
+/// those pages in the process footprint, which Activity Monitor reports as Memory.
+void ensureFreedMemoryIsReturned();
 
 std::string fontFamilyString();
 double fontSize();
@@ -253,6 +265,12 @@ void setCodeWordWrap(bool value);
 void resetWritingPreferences();
 
 ParsedMarkdown parseMarkdownDoc(const std::string &markdown);
+/// True when visible editor text still contains raw Markdown that a live parse
+/// could turn into formatting. Already-rendered notes return false.
+bool markdownNeedsLiveParse(const std::string &visibleText);
+/// UTF-16 length of the editor string `parseMarkdownDoc` would produce,
+/// including object-replacement placeholders for code blocks.
+std::int64_t parsedMarkdownDisplayLength(const std::string &markdown);
 std::string serializeMarkdownDoc(const std::string &plainText, const std::vector<Span> &spans);
 std::string serializeMarkdownDocWithCodeBlocks(const std::string &plainText, const std::vector<Span> &spans,
                                                const std::vector<CodeBlockSpan> &codeBlocks);
@@ -564,6 +582,47 @@ bool allSelectedNotesPinned(const StringVector &selectedIds,
                             const StringVector &pinnedIds);
 
 DiagnosticsSnapshot diagnostics();
+/// Same Memory and CPU numbers as `diagnostics()`, without walking every VM
+/// region. Reuses the last category breakdown and keeps the buckets inside Memory.
+DiagnosticsSnapshot diagnosticsSummary();
+
+std::string formatMegabytes(double megabytes);
+std::string formatPercent(double value);
+std::string memoryBar(double value, double total, std::int32_t width = 16);
+std::string padText(const std::string &text, std::int32_t width, bool rightAlign = false);
+
+struct MemoryReadoutRow {
+    std::string label;
+    std::string line;
+};
+
+using MemoryReadoutRowVector = std::vector<MemoryReadoutRow>;
+
+struct MemoryReadout {
+    std::string memoryValue;
+    std::string memoryNote;
+    std::string cpuValue;
+    std::string cpuNote;
+    std::int32_t cpuTone{};
+    MemoryReadoutRowVector rows;
+    std::string heapNote;
+    std::string excludedLine;
+};
+
+MemoryReadout formatMemoryReadout(const DiagnosticsSnapshot &snapshot);
+
+struct InspectorLogLine {
+    std::string text;
+    std::int32_t level{};
+};
+
+using InspectorLogLineVector = std::vector<InspectorLogLine>;
+
+InspectorLogLine formatInspectorLogLine(const LogEntry &entry);
+LogEntryVector filterLogEntries(const LogEntryVector &entries, bool showDebug, std::int32_t levelFilter,
+                                const std::string &selectedCategory, const std::string &searchQuery);
+StringVector logCategories(const LogEntryVector &entries);
+std::string nextLogCategory(const StringVector &categories, const std::string &current);
 
 using UpdateMessageCallback = void (*)(const char *, const char *);
 void setUpdateMessageCallback(UpdateMessageCallback callback);

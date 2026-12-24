@@ -4,8 +4,14 @@
 #if defined(__APPLE__)
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_region.h>
+#include <mach/vm_statistics.h>
 #include <malloc/malloc.h>
+#include <mach-o/dyld.h>
 #include <unistd.h>
+#include <crt_externs.h>
+#include <limits.h>
 #endif
 
 #include <algorithm>
@@ -147,6 +153,8 @@ constexpr int kLibraryLoadLoaded = 2;
 std::atomic<int> libraryLoadState{kLibraryLoadIdle};
 std::atomic<bool> libraryLoadStop{false};
 std::thread libraryLoadThread;
+std::mutex libraryLoadWaitMutex;
+std::condition_variable libraryLoadCv;
 
 /// Test-only gate between the background scan and its locked merge.
 std::atomic<bool> libraryLoadGateArmed{false};
@@ -156,6 +164,7 @@ std::atomic<bool> libraryLoadGateReleased{false};
 struct LibraryLoadThreadCleanup {
     ~LibraryLoadThreadCleanup() {
         libraryLoadStop.store(true, std::memory_order_release);
+        libraryLoadCv.notify_all();
         if (libraryLoadThread.joinable()) libraryLoadThread.join();
     }
 } libraryLoadThreadCleanup;
@@ -280,7 +289,9 @@ long long deletedAt(std::string_view json) {
 std::string stripMarkdownForTitle(std::string line) {
     // Parse inline/heading Markdown first so headings, links, bold, italic,
     // underline, strikethrough, inline code, and nested styles render cleanly.
-    line = NeatelleCore::parseMarkdownDoc(line).text;
+    if (NeatelleCore::markdownNeedsLiveParse(line)) {
+        line = NeatelleCore::parseMarkdownDoc(line).text;
+    }
 
     for (std::string_view needle : {"<u>", "</u>", "**", "__", "~~", "`"}) {
         size_t found = 0;
@@ -1065,6 +1076,7 @@ void libraryLoadWorker() {
 
     if (libraryLoadStop.load(std::memory_order_acquire)) return;
     libraryLoadState.store(kLibraryLoadLoaded, std::memory_order_release);
+    libraryLoadCv.notify_all();
     coreLog(kLogInfo, "Core", "Library loaded");
 }
 
@@ -1082,6 +1094,7 @@ void initialize() {
         if (initialized) return;
     }
     libraryLoadStop.store(true, std::memory_order_release);
+    libraryLoadCv.notify_all();
     if (libraryLoadThread.joinable()) libraryLoadThread.join();
     libraryLoadStop.store(false, std::memory_order_release);
     libraryLoadState.store(kLibraryLoadIdle, std::memory_order_release);
@@ -1205,9 +1218,11 @@ bool isLibraryLoaded() {
 
 void waitForLibraryLoad() {
     startLibraryLoad();
-    while (libraryLoadState.load(std::memory_order_acquire) != kLibraryLoadLoaded) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    std::unique_lock lock(libraryLoadWaitMutex);
+    libraryLoadCv.wait(lock, [] {
+        return libraryLoadState.load(std::memory_order_acquire) == kLibraryLoadLoaded ||
+               libraryLoadStop.load(std::memory_order_acquire);
+    });
 }
 
 std::string bodyString() {
@@ -1826,6 +1841,7 @@ void save() {
 
 void shutdown() {
     libraryLoadStop.store(true, std::memory_order_release);
+    libraryLoadCv.notify_all();
     bool hadAutosaveWorker = false;
     {
         std::lock_guard<std::mutex> lock(documentMutex);
@@ -1861,6 +1877,28 @@ void shutdown() {
     coreLog(kLogInfo, "Core", "Shutdown complete");
 }
 
+void ensureFreedMemoryIsReturned() {
+#if defined(__APPLE__)
+    const char *tuned = std::getenv("NEATELLE_MALLOC_TUNED");
+    if (tuned != nullptr && std::strcmp(tuned, "1") == 0) return;
+    const char *largeCache = std::getenv("MallocLargeCache");
+    const char *aggressive = std::getenv("MallocAggressiveMadvise");
+    if (largeCache != nullptr && std::strcmp(largeCache, "0") == 0
+        && aggressive != nullptr && std::strcmp(aggressive, "1") == 0) {
+        return;
+    }
+    setenv("MallocLargeCache", "0", 1);
+    setenv("MallocAggressiveMadvise", "1", 1);
+    setenv("NEATELLE_MALLOC_TUNED", "1", 1);
+    char path[PATH_MAX];
+    uint32_t size = sizeof(path);
+    if (_NSGetExecutablePath(path, &size) != 0) return;
+    char resolved[PATH_MAX];
+    const char *executable = realpath(path, resolved) != nullptr ? resolved : path;
+    execv(executable, *_NSGetArgv());
+#endif
+}
+
 void releaseIdleMemory() {
 #if defined(__APPLE__)
     vm_address_t *zones = nullptr;
@@ -1872,9 +1910,8 @@ void releaseIdleMemory() {
                 malloc_zone_pressure_relief(zone, 0);
             }
         }
-    } else {
-        malloc_zone_pressure_relief(nullptr, 0);
     }
+    malloc_zone_pressure_relief(nullptr, 0);
 #endif
 }
 
@@ -2032,7 +2069,194 @@ void resetWritingPreferences() {
     scheduleSaveLocked();
 }
 
-DiagnosticsSnapshot diagnostics() {
+#if defined(__APPLE__)
+bool isMallocTag(unsigned int tag) {
+    switch (tag) {
+    case VM_MEMORY_MALLOC:
+    case VM_MEMORY_MALLOC_SMALL:
+    case VM_MEMORY_MALLOC_LARGE:
+    case VM_MEMORY_MALLOC_HUGE:
+    case VM_MEMORY_SBRK:
+    case VM_MEMORY_REALLOC:
+    case VM_MEMORY_MALLOC_TINY:
+    case VM_MEMORY_MALLOC_LARGE_REUSABLE:
+    case VM_MEMORY_MALLOC_LARGE_REUSED:
+    case VM_MEMORY_MALLOC_NANO:
+    case VM_MEMORY_MALLOC_MEDIUM:
+    case VM_MEMORY_MALLOC_PROB_GUARD:
+    case VM_MEMORY_DYLD_MALLOC:
+    case VM_MEMORY_TCMALLOC:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isWindowsGraphicsTag(unsigned int tag) {
+    switch (tag) {
+    case VM_MEMORY_IOKIT:
+    case VM_MEMORY_COREGRAPHICS:
+    case VM_MEMORY_LAYERKIT:
+    case VM_MEMORY_CGIMAGE:
+    case VM_MEMORY_COREGRAPHICS_DATA:
+    case VM_MEMORY_COREGRAPHICS_SHARED:
+    case VM_MEMORY_COREGRAPHICS_FRAMEBUFFERS:
+    case VM_MEMORY_COREGRAPHICS_BACKINGSTORES:
+    case VM_MEMORY_COREGRAPHICS_XALLOC:
+    case VM_MEMORY_IMAGEIO:
+    case VM_MEMORY_COREUI:
+    case VM_MEMORY_COREUIFILE:
+    case VM_MEMORY_IOSURFACE:
+    case VM_MEMORY_IOACCELERATOR:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isFrameworkTag(unsigned int tag) {
+    switch (tag) {
+    case VM_MEMORY_APPKIT:
+    case VM_MEMORY_FOUNDATION:
+    case VM_MEMORY_CORESERVICES:
+    case VM_MEMORY_COREDATA:
+    case VM_MEMORY_COREDATA_OBJECTIDS:
+    case VM_MEMORY_SWIFT_RUNTIME:
+    case VM_MEMORY_SWIFT_METADATA:
+    case VM_MEMORY_DYLD:
+    case VM_MEMORY_DYLIB:
+    case VM_MEMORY_OBJC_DISPATCHERS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+struct MemoryCategoryCache {
+    std::mutex mutex;
+    bool valid = false;
+    double windowsGraphicsMB = 0;
+    double appMemoryMB = 0;
+    double frameworksMB = 0;
+    double stacksMB = 0;
+    double otherMemoryMB = 0;
+};
+
+MemoryCategoryCache &memoryCategoryCache() {
+    static MemoryCategoryCache cache;
+    return cache;
+}
+
+void clampMemoryCategories(DiagnosticsSnapshot &result) {
+    const double accounted = result.windowsGraphicsMB + result.appMemoryMB + result.frameworksMB
+        + result.stacksMB + result.otherMemoryMB;
+    if (result.footprintMB > accounted) {
+        result.otherMemoryMB += result.footprintMB - accounted;
+    } else if (accounted > result.footprintMB && result.footprintMB > 0.0) {
+        // Shared window surfaces can be counted as dirty even after they leave
+        // the process footprint. Keep the breakdown inside Memory.
+        double overflow = accounted - result.footprintMB;
+        auto drop = [&](double &bucket) {
+            const double amount = std::min(bucket, overflow);
+            bucket -= amount;
+            overflow -= amount;
+        };
+        drop(result.windowsGraphicsMB);
+        drop(result.otherMemoryMB);
+        drop(result.appMemoryMB);
+        drop(result.frameworksMB);
+        drop(result.stacksMB);
+    }
+}
+
+void storeMemoryCategories(const DiagnosticsSnapshot &result) {
+    auto &cache = memoryCategoryCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.valid = true;
+    cache.windowsGraphicsMB = result.windowsGraphicsMB;
+    cache.appMemoryMB = result.appMemoryMB;
+    cache.frameworksMB = result.frameworksMB;
+    cache.stacksMB = result.stacksMB;
+    cache.otherMemoryMB = result.otherMemoryMB;
+}
+
+bool applyCachedMemoryCategories(DiagnosticsSnapshot &result) {
+    auto &cache = memoryCategoryCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (!cache.valid) return false;
+    result.windowsGraphicsMB = cache.windowsGraphicsMB;
+    result.appMemoryMB = cache.appMemoryMB;
+    result.frameworksMB = cache.frameworksMB;
+    result.stacksMB = cache.stacksMB;
+    result.otherMemoryMB = cache.otherMemoryMB;
+    clampMemoryCategories(result);
+    return true;
+}
+
+void collectDirtyMemoryCategories(DiagnosticsSnapshot &result) {
+    constexpr double kMB = 1024.0 * 1024.0;
+    const auto pageSize = static_cast<std::uint64_t>(vm_kernel_page_size);
+    mach_vm_address_t address = 0;
+    natural_t depth = 0;
+    std::uint64_t windowsBytes = 0;
+    std::uint64_t appBytes = 0;
+    std::uint64_t frameworkBytes = 0;
+    std::uint64_t stackBytes = 0;
+    std::uint64_t otherBytes = 0;
+
+    for (int step = 0; step < 100000; ++step) {
+        mach_vm_size_t size = 0;
+        vm_region_submap_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        const kern_return_t status = mach_vm_region_recurse(
+            mach_task_self(),
+            &address,
+            &size,
+            &depth,
+            reinterpret_cast<vm_region_recurse_info_t>(&info),
+            &count
+        );
+        if (status != KERN_SUCCESS) {
+            break;
+        }
+        if (info.is_submap) {
+            ++depth;
+            continue;
+        }
+
+        // phys_footprint keeps swapped-out dirty pages. pages_dirtied is only
+        // the resident subset, so a swapping Mac would otherwise dump most of
+        // Memory into Other.
+        const std::uint64_t dirtyBytes =
+            (static_cast<std::uint64_t>(info.pages_dirtied)
+             + static_cast<std::uint64_t>(info.pages_swapped_out)) * pageSize;
+        if (dirtyBytes > 0) {
+            if (isWindowsGraphicsTag(info.user_tag)) {
+                windowsBytes += dirtyBytes;
+            } else if (isMallocTag(info.user_tag)) {
+                appBytes += dirtyBytes;
+            } else if (isFrameworkTag(info.user_tag)) {
+                frameworkBytes += dirtyBytes;
+            } else if (info.user_tag == VM_MEMORY_STACK) {
+                stackBytes += dirtyBytes;
+            } else {
+                otherBytes += dirtyBytes;
+            }
+        }
+        address += size;
+    }
+
+    result.windowsGraphicsMB = static_cast<double>(windowsBytes) / kMB;
+    result.appMemoryMB = static_cast<double>(appBytes) / kMB;
+    result.frameworksMB = static_cast<double>(frameworkBytes) / kMB;
+    result.stacksMB = static_cast<double>(stackBytes) / kMB;
+    result.otherMemoryMB = static_cast<double>(otherBytes) / kMB;
+    clampMemoryCategories(result);
+    storeMemoryCategories(result);
+}
+#endif
+
+DiagnosticsSnapshot collectDiagnostics(bool walkRegions) {
     DiagnosticsSnapshot result;
     result.hotThreadSummary = "Normal";
 
@@ -2063,6 +2287,9 @@ DiagnosticsSnapshot diagnostics() {
         result.externalMB = static_cast<double>(vmInfo.external) / kMB;
         result.compressedMB = static_cast<double>(vmInfo.compressed) / kMB;
         result.reusableMB = static_cast<double>(vmInfo.reusable) / kMB;
+    }
+    if (walkRegions || !applyCachedMemoryCategories(result)) {
+        collectDirtyMemoryCategories(result);
     }
 
     thread_act_array_t threadList = nullptr;
@@ -2101,6 +2328,14 @@ DiagnosticsSnapshot diagnostics() {
 #endif
 
     return result;
+}
+
+DiagnosticsSnapshot diagnostics() {
+    return collectDiagnostics(true);
+}
+
+DiagnosticsSnapshot diagnosticsSummary() {
+    return collectDiagnostics(false);
 }
 
 NotesSwipeDecision updateNotesSwipe(const NotesSwipeState &previous,
