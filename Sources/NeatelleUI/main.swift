@@ -944,7 +944,6 @@ struct ContentView: View {
         .frame(maxWidth: .infinity)
         .padding(.trailing, 16)
         .allowsHitTesting(false)
-        .transaction { $0.animation = nil }
     }
 
     private func loadCurrentNote(refreshLibrary: Bool = true) {

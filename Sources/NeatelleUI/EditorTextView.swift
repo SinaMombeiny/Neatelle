@@ -597,7 +597,7 @@ final class EditorScrollView: NSScrollView {
                 x: 0,
                 y: max(0, targetY - textView.textContainerOrigin.y - 64),
                 width: max(1, container.containerSize.width),
-                height: max(1, clipView.bounds.height + 128)
+                height: max(1, clipView.bounds.height + 192)
             )
             manager.ensureLayout(forBoundingRect: visibleRectAtTarget, in: container)
         }
@@ -610,23 +610,24 @@ final class EditorScrollView: NSScrollView {
         } else {
             docHeight = textView.bounds.height
         }
-        let safeX = anchor.origin.x.isFinite ? anchor.origin.x : 0
+        let safeX = anchor.origin.x.isFinite ? floor(anchor.origin.x) : 0
         let safeTargetY = targetY.isFinite ? targetY : (anchor.origin.y.isFinite ? anchor.origin.y : 0)
         let safeDocHeight = docHeight.isFinite ? docHeight : 0
         let safeClipHeight = clipView.bounds.height.isFinite ? clipView.bounds.height : 0
         let maxY = max(0, safeDocHeight - safeClipHeight)
-        let clampedY = min(max(0, safeTargetY), maxY)
+        let clampedY = floor(min(max(0, safeTargetY), maxY))
         guard clampedY.isFinite else { return }
         if textView.frame.height + 0.5 < safeDocHeight {
             var frame = textView.frame
             frame.size.height = ceil(safeDocHeight)
             textView.frame = frame
         }
-        if abs(clipView.bounds.origin.x - safeX) > 0.25
-            || abs(clipView.bounds.origin.y - clampedY) > 0.25 {
+        if abs(clipView.bounds.origin.x - safeX) > 0.5
+            || abs(clipView.bounds.origin.y - clampedY) > 0.5 {
             clipView.setBoundsOrigin(NSPoint(x: safeX, y: clampedY))
             reflectScrolledClipView(clipView)
         }
+        textView.setNeedsDisplay(textView.visibleRect)
     }
 }
 
