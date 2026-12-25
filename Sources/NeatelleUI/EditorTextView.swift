@@ -65,9 +65,11 @@ final class EditorCommandRelay {
     weak var coordinator: EditorTextView.Coordinator?
     weak var textView: MarkdownTextView?
     var onCreateNote: (() -> Void)?
+    var onSetNotesVisible: ((Bool) -> Void)?
     var isNewNoteDisabled: Bool = false
 
     func createNote() { onCreateNote?() }
+    func setNotesVisible(_ visible: Bool) { onSetNotesVisible?(visible) }
     func focusEditor(placeCursorAtStart: Bool = false) {
         guard let textView else { return }
         coordinator?.focusEditor(textView, placeCursorAtStart: placeCursorAtStart)
@@ -368,7 +370,9 @@ final class EditorScrollView: NSScrollView {
     private func schedulePinRelease() {
         pinReleaseTask?.cancel()
         pinReleaseTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
+            // Stay pinned past the full 300ms sidebar animation so the anchor
+            // never drops mid-transition and causes a late scroll jump.
+            try? await Task.sleep(for: .milliseconds(380))
             guard !Task.isCancelled, let self else { return }
             let hadPin = self.pinnedScrollAnchor != nil
             self.pinnedScrollAnchor = nil

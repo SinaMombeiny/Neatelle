@@ -281,8 +281,12 @@ struct NeatelleApp: App {
             }
             CommandGroup(replacing: .sidebar) {
                 Button(showsNotes ? "Hide Drafts" : "Show Drafts") {
-                    withAnimation(.timingCurve(0.22, 0.8, 0.25, 1, duration: 0.26)) {
-                        showsNotes.toggle()
+                    if commandRelay.onSetNotesVisible != nil {
+                        commandRelay.setNotesVisible(!showsNotes)
+                    } else {
+                        withAnimation(NeatelleSidebarMotion.animation) {
+                            showsNotes.toggle()
+                        }
                     }
                 }
                 .keyboardShortcut("p", modifiers: .command)
@@ -633,23 +637,15 @@ private struct EdgeHoverView: NSViewRepresentable {
     }
 }
 
-private struct SidebarWidth: AnimatableModifier {
-    var width: CGFloat
-    nonisolated var animatableData: CGFloat {
-        get { width }
-        set { width = newValue }
-    }
-
-    func body(content: Content) -> some View {
-        content
-            .frame(width: max(0, width), alignment: .leading)
-            .clipped()
-    }
+private enum NeatelleSidebarMotion {
+    static let animation: Animation = .spring(response: 0.32, dampingFraction: 1.0)
 }
+
+
 
 struct ContentView: View {
     private var sidebarAnimation: Animation {
-        .timingCurve(0.22, 0.8, 0.25, 1, duration: 0.26)
+        NeatelleSidebarMotion.animation
     }
     @State private var documentRevision = 0
     @State private var notes: [NoteSummary] = []
@@ -689,7 +685,8 @@ struct ContentView: View {
             let sidebarWidth = min(310.0, geometry.size.width * 0.36)
 
             HStack(spacing: 0) {
-                NotesPanel(
+                if showsNotes {
+                    NotesPanel(
                         notes: notes,
                         deletedNotes: deletedNotes,
                         activeNote: activeNote,
@@ -722,14 +719,13 @@ struct ContentView: View {
                         pointerInPanel = hovering
                         if hovering { cancelHoverClose() } else { scheduleHoverClose() }
                     }
-                    .overlay(alignment: .trailing) {
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.08))
-                            .frame(width: 1)
-                    }
-                    .modifier(SidebarWidth(width: showsNotes ? sidebarWidth + 1 : 0))
-                    .allowsHitTesting(showsNotes)
-                    .accessibilityHidden(!showsNotes)
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(width: 1)
+                        .transition(.opacity)
+                }
 
                 ZStack {
                     EditorTextView(
@@ -756,7 +752,6 @@ struct ContentView: View {
                         setNotesVisible: setNotesVisible
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transaction { $0.animation = nil }
                     .overlay(alignment: .top) {
                         editorEdgeFade(edge: .top, height: isFullScreen ? 44 : 58)
                             .background { ArrowCursorResetView() }
@@ -785,6 +780,7 @@ struct ContentView: View {
             }
             .ignoresSafeArea(.container, edges: .top)
             .background(colorScheme == .dark ? Color.black : Color.white)
+            .animation(sidebarAnimation, value: showsNotes)
             .overlay(alignment: .leading) {
                 if preferences.edgeRevealNotes {
                     EdgeHoverView { hovering in
@@ -806,6 +802,7 @@ struct ContentView: View {
         .onAppear {
             isFullScreen = NSApp.keyWindow?.styleMask.contains(.fullScreen) == true
             commandRelay.onCreateNote = { createNote() }
+            commandRelay.onSetNotesVisible = { setNotesVisible($0) }
             loadCurrentNote(refreshLibrary: false)
             if !hasLoadedLibrary {
                 // Let the editor render its first frame, then scan the sidebar
@@ -851,20 +848,15 @@ struct ContentView: View {
             newValue.persist()
         }
         .onChange(of: showsNotes) { _, isShowing in
-            cancelHoverReveal()
-            cancelHoverClose()
             if isShowing {
                 if !hasLoadedLibrary {
                     scheduleLibraryLoad()
                 }
             } else if showingRecentlyDeleted {
-                withAnimation(sidebarAnimation) {
-                    showsNotes = true
-                }
+                showsNotes = true
             } else {
                 hoverRevealOpened = false
             }
-            scheduleIdleMemoryRelease()
         }
         .onChange(of: preferences.edgeRevealNotes) { _, enabled in
             guard !enabled else { return }
@@ -903,6 +895,7 @@ struct ContentView: View {
         }
         .onDisappear {
             commandRelay.onCreateNote = nil
+            commandRelay.onSetNotesVisible = nil
             startupLibraryTask?.cancel()
             startupLibraryTask = nil
             pendingLibraryRefresh?.cancel()
@@ -1063,7 +1056,7 @@ struct ContentView: View {
         hoverRevealOpened = false
         if showingRecentlyDeleted && !visible { return }
         guard showsNotes != visible else { return }
-        withAnimation(sidebarAnimation) {
+        withAnimation(.spring(response: 0.32, dampingFraction: 1.0)) {
             showsNotes = visible
         }
     }

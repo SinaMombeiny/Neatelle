@@ -79,6 +79,8 @@ struct NotesPanel: View {
     @FocusState private var renameFocused: Bool
     @State private var notesToPermanentlyDelete: [DeletedNoteSummary] = []
 
+    private static let panelPushAnimation: Animation = .spring(duration: 0.30, bounce: 0.0)
+
     private static let shortTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .none
@@ -88,23 +90,30 @@ struct NotesPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ZStack {
-                if showingRecentlyDeleted {
-                    recentlyDeletedView
-                        .transition(.asymmetric(
-                            insertion: .move(edge: .trailing).combined(with: .opacity),
-                            removal: .move(edge: .trailing).combined(with: .opacity)
-                        ))
-                } else {
+            GeometryReader { proxy in
+                let panelWidth = proxy.size.width
+                let panelBackground = colorScheme == .dark ? Color(white: 0.04) : Color(white: 0.96)
+
+                ZStack(alignment: .leading) {
                     activeNotesView
-                        .transition(.asymmetric(
-                            insertion: .move(edge: .leading).combined(with: .opacity),
-                            removal: .move(edge: .leading).combined(with: .opacity)
-                        ))
+                        .frame(width: panelWidth, height: proxy.size.height)
+                        .offset(x: showingRecentlyDeleted ? -panelWidth * 0.28 : 0)
+                        .opacity(showingRecentlyDeleted ? 0.55 : 1.0)
+                        .allowsHitTesting(!showingRecentlyDeleted)
+                        .accessibilityHidden(showingRecentlyDeleted)
+
+                    if showingRecentlyDeleted {
+                        recentlyDeletedView
+                            .frame(width: panelWidth, height: proxy.size.height)
+                            .background(panelBackground)
+                            .transition(.move(edge: .trailing))
+                            .zIndex(1)
+                    }
                 }
+                .frame(width: panelWidth, height: proxy.size.height, alignment: .leading)
+                .clipped()
             }
-            .clipped()
-            .animation(.spring(response: 0.24, dampingFraction: 0.90), value: showingRecentlyDeleted)
+            .animation(Self.panelPushAnimation, value: showingRecentlyDeleted)
 
             recentlyDeletedFooterButton
                 .padding(.horizontal, 12)
@@ -140,7 +149,7 @@ struct NotesPanel: View {
                 },
                 onSetNotesVisible: onSetNotesVisible,
                 onBackToDrafts: {
-                    withAnimation(.spring(response: 0.18, dampingFraction: 0.88)) {
+                    withAnimation(Self.panelPushAnimation) {
                         showingRecentlyDeleted = false
                         onSelectDeleted(nil)
                         onDeletedSelectionCountChanged(0)
@@ -345,7 +354,7 @@ struct NotesPanel: View {
 
         if #available(macOS 26.0, *) {
             Button {
-                withAnimation(.spring(response: 0.18, dampingFraction: 0.88)) {
+                withAnimation(Self.panelPushAnimation) {
                     showingRecentlyDeleted = false
                     onSelectDeleted(nil)
                     onDeletedSelectionCountChanged(0)
@@ -359,7 +368,7 @@ struct NotesPanel: View {
             .onHover { isHoveringBackToNotes = $0 }
         } else {
             Button {
-                withAnimation(.spring(response: 0.18, dampingFraction: 0.88)) {
+                withAnimation(Self.panelPushAnimation) {
                     showingRecentlyDeleted = false
                     onSelectDeleted(nil)
                     onDeletedSelectionCountChanged(0)
@@ -403,7 +412,7 @@ struct NotesPanel: View {
             if let renamingNoteId {
                 commitRename(renamingNoteId)
             }
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
+            withAnimation(Self.panelPushAnimation) {
                 showingRecentlyDeleted.toggle()
                 if !showingRecentlyDeleted {
                     onSelectDeleted(nil)
