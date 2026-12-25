@@ -54,8 +54,6 @@ final class AutosaveTests: XCTestCase {
             .appendingPathComponent("NeatelleCompatibilityTests-\(UUID().uuidString)")
         let support = firstHome.appendingPathComponent("Documents")
         let currentDirectory = support.appendingPathComponent("Neatelle Drafts")
-        let documentURL = currentDirectory.appendingPathComponent("Document.json")
-        let temporaryURL = URL(fileURLWithPath: documentURL.path + ".tmp")
         let preferencesURL = currentDirectory.appendingPathComponent("Preferences.json")
 
         try FileManager.default.createDirectory(at: currentDirectory, withIntermediateDirectories: true)
@@ -69,6 +67,11 @@ final class AutosaveTests: XCTestCase {
         }
 
         NeatelleCore.initialize()
+        let activeID = String(describing: NeatelleCore.activeNoteIdString())
+        let documentURL = currentDirectory
+            .appendingPathComponent("Drafts")
+            .appendingPathComponent("\(activeID).json")
+        let temporaryURL = URL(fileURLWithPath: documentURL.path + ".tmp")
         XCTAssertEqual(String(describing: NeatelleCore.fontFamilyString()), "STIX Two Text")
         XCTAssertEqual(NeatelleCore.fontSize(), 24)
         XCTAssertEqual(NeatelleCore.lineSpacing(), 6)

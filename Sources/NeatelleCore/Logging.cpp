@@ -21,6 +21,7 @@ namespace {
 
 constexpr std::uintmax_t kMaxLogFileBytes = 128 * 1024;
 constexpr std::uintmax_t kTrimmedLogFileBytes = 64 * 1024;
+constexpr std::size_t kMaxPendingLogEntries = 120;
 
 std::string timestampNow() {
     using namespace std::chrono;
@@ -132,53 +133,63 @@ struct LogState {
             batch.swap(writerQueue);
             writerActive = true;
             lock.unlock();
+            std::ofstream output;
             for (const auto &command : batch) {
                 if (command.kind == WriterCommand::Kind::truncate) {
+                    if (output.is_open()) output.close();
                     writeFileAtomically(filePath, {});
                     currentFileBytes = 0;
                 } else {
-                    appendLineToFile(command.line);
+                    appendLineToFile(command.line, output);
                 }
             }
+            if (output.is_open()) output.close();
             lock.lock();
             writerActive = false;
             writerCondition.notify_all();
         }
     }
 
-    void appendLineToFile(const std::string &line) {
+    void appendLineToFile(const std::string &line, std::ofstream &output) {
         if (currentFileBytes + line.size() > kMaxLogFileBytes) {
+            if (output.is_open()) output.close();
             trimLogFileIfNeeded(filePath);
             std::error_code error;
             currentFileBytes = std::filesystem::file_size(filePath, error);
             if (error) currentFileBytes = 0;
         }
-        std::ofstream output(filePath, std::ios::binary | std::ios::app);
-        if (!output) return;
+        if (!output.is_open()) {
+            output.open(filePath, std::ios::binary | std::ios::app);
+            if (!output) return;
+        }
         output.write(line.data(), static_cast<std::streamsize>(line.size()));
         currentFileBytes += line.size();
     }
 
     void startWriter(const std::string &path) {
         std::lock_guard lock(writerMutex);
-        if (writerThread.joinable()) return;
         filePath = path;
         std::error_code error;
         currentFileBytes = std::filesystem::file_size(filePath, error);
         if (error) currentFileBytes = 0;
-        writerThread = std::thread([this] { writerLoop(); });
     }
 
     bool isStarted() {
         std::lock_guard lock(writerMutex);
-        return writerThread.joinable();
+        return !filePath.empty();
     }
 
     void enqueue(WriterCommand command) {
         {
             std::lock_guard lock(writerMutex);
-            if (!writerThread.joinable()) return;
+            if (filePath.empty()) return;
             writerQueue.push_back(std::move(command));
+            // Start the writer thread lazily on the first disk log command so
+            // sessions that only log debug lines never pay for an idle thread.
+            if (!writerThread.joinable()) {
+                writerStop = false;
+                writerThread = std::thread([this] { writerLoop(); });
+            }
         }
         writerCondition.notify_one();
     }
@@ -222,6 +233,9 @@ bool logMessage(std::int32_t level, const std::string &category, const std::stri
     }
     std::lock_guard lock(state.mutex);
     state.pending.push_back({timestamp, level, category, message});
+    if (state.pending.size() > kMaxPendingLogEntries) {
+        state.pending.pop_front();
+    }
     if (state.flushScheduled) return false;
     state.flushScheduled = true;
     return true;

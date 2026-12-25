@@ -139,7 +139,10 @@ final class NeatelleLogger {
         keepsEntriesInMemory = true
         metricsPolling = true
         drainPendingEntries()
-        refreshMetricsInBackground(fullBreakdown: true, logEvents: false)
+        if entries.isEmpty {
+            loadRecentEntriesFromDisk()
+        }
+        refreshMetricsInBackground(fullBreakdown: true, logEvents: true)
         guard monitorTimer == nil else { return }
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -283,8 +286,11 @@ final class NeatelleLogger {
     }
 
     private func drainPendingEntries() {
+        // Keep pending entries bounded in NeatelleCore until the inspector opens
+        // instead of draining and discarding them while the window is closed.
+        guard keepsEntriesInMemory else { return }
         let batch = NeatelleCore.drainLogEntries()
-        guard keepsEntriesInMemory, !batch.isEmpty else { return }
+        guard !batch.isEmpty else { return }
         entries.append(contentsOf: batch.map {
             NeatelleLogEntry(
                 timestamp: String($0.timestamp),
@@ -296,6 +302,39 @@ final class NeatelleLogger {
         if entries.count > Self.maxInMemoryEntries {
             entries.removeFirst(entries.count - Self.maxInMemoryEntries)
         }
+    }
+
+    private func loadRecentEntriesFromDisk() {
+        NeatelleCore.flushLogs()
+        guard let contents = try? String(contentsOf: Self.logFileURL, encoding: .utf8),
+              !contents.isEmpty else { return }
+        let lines = contents.split(whereSeparator: \.isNewline).suffix(Self.maxInMemoryEntries)
+        var parsed: [NeatelleLogEntry] = []
+        parsed.reserveCapacity(lines.count)
+        for line in lines {
+            if let entry = Self.parseLogLine(line) {
+                parsed.append(entry)
+            }
+        }
+        if !parsed.isEmpty {
+            entries = parsed
+        }
+    }
+
+    private static func parseLogLine(_ line: Substring) -> NeatelleLogEntry? {
+        // Format: [HH:MM:SS.mmm] [LEVEL] [category] message
+        var rest = line
+        guard rest.first == "[", let tsEnd = rest.firstIndex(of: "]") else { return nil }
+        let timestamp = String(rest[rest.index(after: rest.startIndex)..<tsEnd])
+        rest = rest[rest.index(after: tsEnd)...].drop(while: { $0 == " " })
+        guard rest.first == "[", let lvlEnd = rest.firstIndex(of: "]") else { return nil }
+        let levelStr = String(rest[rest.index(after: rest.startIndex)..<lvlEnd])
+        rest = rest[rest.index(after: lvlEnd)...].drop(while: { $0 == " " })
+        guard rest.first == "[", let catEnd = rest.firstIndex(of: "]") else { return nil }
+        let category = String(rest[rest.index(after: rest.startIndex)..<catEnd])
+        rest = rest[rest.index(after: catEnd)...].drop(while: { $0 == " " })
+        let level = NeatelleLogLevel(rawValue: levelStr) ?? .info
+        return NeatelleLogEntry(timestamp: timestamp, level: level, category: category, message: String(rest))
     }
 
     private func installCrashCaptureIfNeeded() {

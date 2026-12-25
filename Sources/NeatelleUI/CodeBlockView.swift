@@ -1162,7 +1162,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         syntaxPaletteCache.removeAll(keepingCapacity: false)
     }
 
-    private static func syntaxPalette(for language: String, dark: Bool) -> [String: NSColor] {
+    static func syntaxPalette(for language: String, dark: Bool) -> [String: NSColor] {
         let canonical = CodeLanguage.canonicalId(for: language)
         let key = "\(dark ? "d" : "l"):\(canonical)"
         if let cached = syntaxPaletteCache[key] {

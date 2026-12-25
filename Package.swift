@@ -44,7 +44,8 @@ let package = Package(
             publicHeadersPath: "include",
             cxxSettings: [
                 .headerSearchPath("include"),
-                .unsafeFlags(["-std=c++23"])
+                .unsafeFlags(["-std=c++23"]),
+                .unsafeFlags(["-Os"], .when(configuration: .release))
             ]
         ),
         .executableTarget(
@@ -52,7 +53,8 @@ let package = Package(
             dependencies: ["NeatelleCore"],
             path: "Sources/NeatelleUI",
             swiftSettings: [
-                .interoperabilityMode(.Cxx)
+                .interoperabilityMode(.Cxx),
+                .unsafeFlags(["-Osize"], .when(configuration: .release))
             ],
             linkerSettings: macOSBuildVersionLinkerSettings
         ),

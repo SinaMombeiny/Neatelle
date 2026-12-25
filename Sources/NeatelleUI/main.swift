@@ -992,8 +992,6 @@ struct ContentView: View {
             // SwiftUI finishes its first layout after the library scan, and a
             // freed window buffer can sit in malloc for a few seconds after that.
             scheduleIdleMemoryRelease(afterMilliseconds: 1600)
-            scheduleIdleMemoryRelease(afterMilliseconds: 4500)
-            scheduleIdleMemoryRelease(afterMilliseconds: 8000)
         }
     }
 
@@ -1709,7 +1707,8 @@ private struct DeletedNotePreviewTextView: NSViewRepresentable {
             ? NSColor.white.withAlphaComponent(isEmpty ? 0.35 : 0.88)
             : NSColor.black.withAlphaComponent(isEmpty ? 0.35 : 0.88)
         let font = NSFont(name: fontFamily, size: fontSize)
-            ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            ?? NSFont(name: "Georgia", size: fontSize)
+            ?? NSFont.systemFont(ofSize: fontSize)
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = lineSpacing
         paragraph.paragraphSpacing = paragraphSpacing

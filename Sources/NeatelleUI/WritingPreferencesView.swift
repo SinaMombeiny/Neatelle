@@ -255,7 +255,6 @@ struct WritingPreferencesView: View {
             NeatelleCore.releaseIdleMemory()
         }
         .onChange(of: preferences) { _, newValue in
-            newValue.persist()
             guard !isApplyingUndo else {
                 lastRecordedPreferences = newValue
                 return

@@ -687,11 +687,10 @@ SavePlan prepareSaveLocked() {
             std::lock_guard stateLock(saveStateMutex);
             newestNoteWriteSequences[plan.noteIdentifier] = plan.noteSequence;
         }
-        // Mirror writes are derived from dirty flags instead of comparing
-        // against the previous files while holding documentMutex: on
-        // iCloud-backed storage those reads could stall every reader,
-        // including the main thread.
-        plan.writeMirrorDocument = plan.mirrorDirty || plan.noteDirty;
+        // `Document.json` is kept read-only for first-run migration from
+        // older versions; active drafts live under `Drafts/<id>.json`, so do
+        // not double-write and double-fsync every autosave.
+        plan.writeMirrorDocument = false;
         plan.writeActiveNote = plan.mirrorDirty;
     }
     if (plan.preferencesDirty) {

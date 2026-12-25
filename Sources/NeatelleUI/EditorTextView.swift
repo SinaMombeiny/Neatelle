@@ -899,7 +899,6 @@ struct EditorTextView: NSViewRepresentable {
         private var cachedPlainRunAttributes: [NSAttributedString.Key: Any]?
         private var cachedRTLPlainRunAttributes: [NSAttributedString.Key: Any]?
         private var cachedFonts: [FontKey: NSFont] = [:]
-        private var cachedSyntaxPalettes: [String: [String: NSColor]] = [:]
         private var currentKeyboardDirection: NSWritingDirection = KeyboardInputDirection.current()
         nonisolated(unsafe) private var inputSourceObserver: NSObjectProtocol?
 
@@ -947,7 +946,8 @@ struct EditorTextView: NSViewRepresentable {
 
             let fontSize = effectiveFontSize
             let baseFont = NSFont(name: parent.preferences.fontFamily, size: fontSize)
-                ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+                ?? NSFont(name: "Georgia", size: fontSize)
+                ?? NSFont.systemFont(ofSize: fontSize)
             cachedBaseFont = baseFont
 
             let ltrStyle = NSMutableParagraphStyle()
@@ -1002,7 +1002,6 @@ struct EditorTextView: NSViewRepresentable {
                 .paragraphStyle: cachedRTLParagraphStyle ?? NSParagraphStyle.default
             ]
             cachedFonts.removeAll(keepingCapacity: true)
-            cachedSyntaxPalettes.removeAll(keepingCapacity: true)
         }
 
         private func baseFont() -> NSFont {
@@ -1073,7 +1072,6 @@ struct EditorTextView: NSViewRepresentable {
             currentNoteId = ""
             lastDocumentRevision = -1
             cachedFonts.removeAll(keepingCapacity: false)
-            cachedSyntaxPalettes.removeAll(keepingCapacity: false)
             cachedStyleSignature = nil
             cachedBaseFont = nil
             cachedParagraphStyle = nil
@@ -1108,7 +1106,6 @@ struct EditorTextView: NSViewRepresentable {
             currentNoteId = ""
             lastDocumentRevision = -1
             cachedFonts.removeAll(keepingCapacity: false)
-            cachedSyntaxPalettes.removeAll(keepingCapacity: false)
             cachedStyleSignature = nil
             cachedBaseFont = nil
             cachedParagraphStyle = nil
@@ -2138,26 +2135,7 @@ struct EditorTextView: NSViewRepresentable {
         }
 
         private func syntaxPalette(for language: String) -> [String: NSColor] {
-            let canonical = CodeLanguage.canonicalId(for: language)
-            let key = "\(parent.isDark ? "d" : "l"):\(canonical)"
-            if let cached = cachedSyntaxPalettes[key] {
-                return cached
-            }
-            let p = NeatelleCore.syntaxPalette(std.string(canonical), parent.isDark)
-            let palette: [String: NSColor] = [
-                "keyword": NSColor(calibratedRed: p.keyword.r, green: p.keyword.g, blue: p.keyword.b, alpha: 1),
-                "control": NSColor(calibratedRed: p.control.r, green: p.control.g, blue: p.control.b, alpha: 1),
-                "function": NSColor(calibratedRed: p.function.r, green: p.function.g, blue: p.function.b, alpha: 1),
-                "type": NSColor(calibratedRed: p.type.r, green: p.type.g, blue: p.type.b, alpha: 1),
-                "variable": NSColor(calibratedRed: p.variable.r, green: p.variable.g, blue: p.variable.b, alpha: 1),
-                "builtin": NSColor(calibratedRed: p.builtin.r, green: p.builtin.g, blue: p.builtin.b, alpha: 1),
-                "string": NSColor(calibratedRed: p.string.r, green: p.string.g, blue: p.string.b, alpha: 1),
-                "comment": NSColor(calibratedRed: p.comment.r, green: p.comment.g, blue: p.comment.b, alpha: 1),
-                "number": NSColor(calibratedRed: p.number.r, green: p.number.g, blue: p.number.b, alpha: 1),
-                "punctuation": NSColor(calibratedRed: p.punctuation.r, green: p.punctuation.g, blue: p.punctuation.b, alpha: 1)
-            ]
-            cachedSyntaxPalettes[key] = palette
-            return palette
+            CodeBlockContainerView.syntaxPalette(for: language, dark: parent.isDark)
         }
 
         private func applySyntaxColors(in storage: NSTextStorage, range: NSRange, language: String) {
