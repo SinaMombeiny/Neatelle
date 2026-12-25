@@ -1446,30 +1446,35 @@ struct EditorTextView: NSViewRepresentable {
                   let textView = notification.object as? MarkdownTextView,
                   let storage = textView.textStorage else { return }
             let selection = textView.selectedRange()
-            if selection.length == 0 {
-                let nsString = storage.string as NSString
-                let safeLoc = min(max(selection.location, 0), nsString.length)
-                let pRange = nsString.paragraphRange(for: NSRange(location: safeLoc, length: 0))
-                if storage.length == 0 || KeyboardInputDirection.isParagraphEmpty(in: nsString, paragraphRange: pRange) {
-                    textView.typingAttributes[.paragraphStyle] = paragraphStyle(for: currentKeyboardDirection)
+            guard selection.length == 0 else { return }
+            let nsString = storage.string as NSString
+            let safeLoc = min(max(selection.location, 0), nsString.length)
+            let pRange = nsString.paragraphRange(for: NSRange(location: safeLoc, length: 0))
+            let isEmptyParagraph = storage.length == 0 || KeyboardInputDirection.isParagraphEmpty(in: nsString, paragraphRange: pRange)
+            if isEmptyParagraph {
+                textView.typingAttributes[.paragraphStyle] = paragraphStyle(for: currentKeyboardDirection)
+            }
+            guard selection.location > 0 else { return }
+            // Walk past any consecutive blank lines after a code block so every
+            // empty line below a block (1st, 2nd, 3rd, etc.) keeps normal body
+            // font metrics and caret height instead of collapsing.
+            var probe = selection.location - 1
+            while probe > 0 {
+                let ch = nsString.character(at: probe)
+                if ch == 10 || ch == 13 {
+                    probe -= 1
+                } else {
+                    break
                 }
             }
-            guard selection.length == 0, selection.location > 0 else { return }
-            let previousIndex = selection.location - 1
-            let isAfterCodeBlock = storage.attribute(.attachment, at: previousIndex, effectiveRange: nil) is CodeBlockAttachment
-            let isAfterCodeBlockNewline = previousIndex > 0
-                && (storage.string as NSString).character(at: previousIndex) == 10
-                && storage.attribute(.attachment, at: previousIndex - 1, effectiveRange: nil) is CodeBlockAttachment
-            guard isAfterCodeBlock || isAfterCodeBlockNewline else { return }
-
-            // AppKit otherwise carries the attachment's compact code font into
-            // the empty body paragraph immediately after the block, shrinking
-            // the insertion caret (and the next text typed there).
-            textView.typingAttributes = [
-                .font: baseFont(),
-                .foregroundColor: editorInkColor(),
-                .paragraphStyle: paragraphStyle(for: currentKeyboardDirection)
-            ]
+            let isAfterCodeBlock = storage.attribute(.attachment, at: probe, effectiveRange: nil) is CodeBlockAttachment
+            if isAfterCodeBlock && (isEmptyParagraph || selection.location - 1 == probe) {
+                textView.typingAttributes = [
+                    .font: baseFont(),
+                    .foregroundColor: editorInkColor(),
+                    .paragraphStyle: paragraphStyle(for: currentKeyboardDirection)
+                ]
+            }
         }
 
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -2786,7 +2791,11 @@ final class MarkdownTextView: NSTextView {
             if localPoint.y > line.maxY + textContainerOrigin.y {
                 if storage.length > 0,
                    storage.attribute(.attachment, at: storage.length - 1, effectiveRange: nil) is CodeBlockAttachment {
-                    storage.append(NSAttributedString(string: "\n"))
+                    var attrs: [NSAttributedString.Key: Any] = [:]
+                    if let font = font { attrs[.font] = font }
+                    if let ink = textColor { attrs[.foregroundColor] = ink }
+                    if let style = defaultParagraphStyle { attrs[.paragraphStyle] = style }
+                    storage.append(NSAttributedString(string: "\n", attributes: attrs))
                     didChangeText()
                 }
                 window?.makeFirstResponder(self)
