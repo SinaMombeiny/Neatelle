@@ -464,6 +464,34 @@ final class DragAutoscrollController {
     }
 }
 
+final class PixelSnappingLayoutManager: NSLayoutManager {
+    nonisolated(unsafe) var backingScaleFactor: CGFloat = 2.0
+
+    override func fillBackgroundRectArray(
+        _ rectArray: UnsafePointer<NSRect>,
+        count rectCount: Int,
+        forCharacterRange charRange: NSRange,
+        color: NSColor
+    ) {
+        guard rectCount > 0 else { return }
+        let scale = max(1.0, backingScaleFactor)
+        var snapped = [NSRect]()
+        snapped.reserveCapacity(rectCount)
+        for index in 0..<rectCount {
+            let rect = rectArray[index]
+            let minX = floor(rect.minX * scale) / scale
+            let minY = floor(rect.minY * scale) / scale
+            let maxX = ceil(rect.maxX * scale) / scale
+            let maxY = ceil(rect.maxY * scale) / scale
+            snapped.append(NSRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY))
+        }
+        snapped.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            super.fillBackgroundRectArray(base, count: buffer.count, forCharacterRange: charRange, color: color)
+        }
+    }
+}
+
 final class EditorScrollView: NSScrollView {
     static let scrollbarHitZoneWidth: CGFloat = 24
 
@@ -964,8 +992,11 @@ struct EditorTextView: NSViewRepresentable {
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
                                   height: CGFloat.greatestFiniteMagnitude)
         textView.autoresizingMask = [.width]
-        textView.layoutManager?.allowsNonContiguousLayout = false
-        textView.layoutManager?.backgroundLayoutEnabled = false
+        let layoutManager = PixelSnappingLayoutManager()
+        layoutManager.backingScaleFactor = NSScreen.main?.backingScaleFactor ?? 2.0
+        layoutManager.allowsNonContiguousLayout = false
+        layoutManager.backgroundLayoutEnabled = false
+        textView.textContainer?.replaceLayoutManager(layoutManager)
         textView.applyResolvedSelectionAttributes(for: scrollView.appearance ?? textView.effectiveAppearance)
         textView.usesRuler = false
         textView.usesInspectorBar = false
@@ -2169,6 +2200,9 @@ struct EditorTextView: NSViewRepresentable {
             if hasLinks {
                 textView.window?.invalidateCursorRects(for: textView)
             }
+            if styleSettingsChanged {
+                textView.setNeedsDisplay(textView.visibleRect)
+            }
         }
 
         private func fontFor(baseFont: NSFont, baseFontSize: CGFloat, heading: Int,
@@ -2631,7 +2665,8 @@ final class MarkdownTextView: NSTextView {
             guard clippedGlyphs.length > 0 else { continue }
             let rect = layoutManager.boundingRect(forGlyphRange: clippedGlyphs, in: textContainer)
                 .offsetBy(dx: origin.x, dy: origin.y)
-                .insetBy(dx: -4, dy: -4)
+                .insetBy(dx: -4, dy: -6)
+                .integral
             let clippedRect = NSIntersectionRect(rect, visible)
             if !clippedRect.isNull && !clippedRect.isEmpty {
                 rects.append(clippedRect)
@@ -2641,10 +2676,7 @@ final class MarkdownTextView: NSTextView {
     }
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool) {
-        // AppKit can report intermediate drag updates with stillSelecting=false.
-        // Skip the padded old-selection geometry during the whole mouse gesture
-        // so selection remains as cheap as the native read-only preview.
-        if isDragSelecting || stillSelectingFlag || selectedRanges == ranges {
+        if selectedRanges == ranges {
             super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
             return
         }
@@ -2695,8 +2727,23 @@ final class MarkdownTextView: NSTextView {
         isSuppressingAutoScroll = wasSuppressing
     }
 
+    private func syncLayoutManagerScale() {
+        guard let snappingManager = layoutManager as? PixelSnappingLayoutManager else { return }
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        if abs(snappingManager.backingScaleFactor - scale) > 0.01 {
+            snappingManager.backingScaleFactor = scale
+            setNeedsDisplay(visibleRect)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncLayoutManagerScale()
+    }
+
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        syncLayoutManagerScale()
     }
 
     override func layout() {

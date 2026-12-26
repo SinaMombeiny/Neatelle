@@ -1755,9 +1755,64 @@ private final class DeletedNotePreviewNSTextView: NSTextView {
         selectedTextAttributes = NSColor.resolvedSelectionAttributes(for: appearance)
     }
 
+    private func syncLayoutManagerScale() {
+        guard let snappingManager = layoutManager as? PixelSnappingLayoutManager else { return }
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        if abs(snappingManager.backingScaleFactor - scale) > 0.01 {
+            snappingManager.backingScaleFactor = scale
+            setNeedsDisplay(visibleRect)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncLayoutManagerScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncLayoutManagerScale()
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyResolvedSelectionAttributes(for: effectiveAppearance)
+    }
+
+    override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool) {
+        guard selectedRanges != ranges,
+              let layoutManager, let textContainer, let storage = textStorage, storage.length > 0 else {
+            super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
+            return
+        }
+        let visible = visibleRect
+        let origin = textContainerOrigin
+        var oldRects: [NSRect] = []
+        if !visible.isEmpty {
+            let visibleContainerRect = visible.offsetBy(dx: -origin.x, dy: -origin.y)
+            let visibleGlyphs = layoutManager.glyphRange(forBoundingRect: visibleContainerRect, in: textContainer)
+            if visibleGlyphs.length > 0 {
+                for value in selectedRanges {
+                    let range = value.rangeValue
+                    guard range.length > 0, range.location >= 0, NSMaxRange(range) <= storage.length else { continue }
+                    let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                    let clippedGlyphs = NSIntersectionRange(glyphRange, visibleGlyphs)
+                    guard clippedGlyphs.length > 0 else { continue }
+                    let rect = layoutManager.boundingRect(forGlyphRange: clippedGlyphs, in: textContainer)
+                        .offsetBy(dx: origin.x, dy: origin.y)
+                        .insetBy(dx: -4, dy: -6)
+                        .integral
+                    let clippedRect = NSIntersectionRect(rect, visible)
+                    if !clippedRect.isNull && !clippedRect.isEmpty {
+                        oldRects.append(clippedRect)
+                    }
+                }
+            }
+        }
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
+        for rect in oldRects {
+            setNeedsDisplay(rect)
+        }
     }
 
     override func autoscroll(with event: NSEvent) -> Bool {
@@ -1910,8 +1965,11 @@ private struct DeletedNotePreviewTextView: NSViewRepresentable {
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.lineFragmentPadding = 0
-        textView.layoutManager?.allowsNonContiguousLayout = false
-        textView.layoutManager?.backgroundLayoutEnabled = false
+        let layoutManager = PixelSnappingLayoutManager()
+        layoutManager.backingScaleFactor = NSScreen.main?.backingScaleFactor ?? 2.0
+        layoutManager.allowsNonContiguousLayout = false
+        layoutManager.backgroundLayoutEnabled = false
+        textView.textContainer?.replaceLayoutManager(layoutManager)
         scrollView.documentView = textView
 
         applyContent(to: textView, in: scrollView)
@@ -1971,6 +2029,7 @@ private struct DeletedNotePreviewTextView: NSViewRepresentable {
             ], range: NSRange(location: 0, length: storage.length))
         }
         scrollView.ensureFullDocumentLayout(for: textView)
+        textView.setNeedsDisplay(textView.visibleRect)
     }
 }
 
