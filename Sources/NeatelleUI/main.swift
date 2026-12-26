@@ -1372,6 +1372,7 @@ struct ContentView: View {
             textAlignment: preferences.textAlignment,
             isDark: colorScheme == .dark,
             topInset: isFullScreen ? 76 : 104,
+            topSafeZoneHeight: isFullScreen ? 44 : 58,
             bottomInset: 88
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1592,6 +1593,8 @@ private struct RecentlyDeletedGlassButton: View {
 }
 
 private final class DeletedNotePreviewScrollView: NSScrollView {
+    override var mouseDownCanMoveWindow: Bool { false }
+
     var editorMaxWidth: CGFloat = 820 {
         didSet { if abs(oldValue - editorMaxWidth) > 0.5 { needsLayout = true } }
     }
@@ -1602,8 +1605,26 @@ private final class DeletedNotePreviewScrollView: NSScrollView {
     private var lastMaxWidth: CGFloat = -1
     private var lastVerticalInset: CGFloat = -1
 
+    func ensureFullDocumentLayout(for textView: NSTextView) {
+        guard let layoutManager = textView.layoutManager,
+              let textContainer = textView.textContainer,
+              textContainer.size.width > 1 else { return }
+        layoutManager.ensureLayout(for: textContainer)
+        let targetHeight = max(
+            contentSize.height,
+            ceil(layoutManager.usedRect(for: textContainer).maxY + textView.textContainerOrigin.y + textView.textContainerInset.height)
+        )
+        if abs(textView.frame.size.height - targetHeight) > 0.5 {
+            var frame = textView.frame
+            frame.size.height = targetHeight
+            textView.frame = frame
+        }
+        reflectScrolledClipView(contentView)
+    }
+
     override func layout() {
         var needsTextRepaint = false
+        let isInitialLayout = lastWidth <= 0
         if let textView = documentView as? NSTextView, bounds.width > 0,
            abs(bounds.width - lastWidth) > 0.5
             || abs(editorMaxWidth - lastMaxWidth) > 0.5
@@ -1618,7 +1639,94 @@ private final class DeletedNotePreviewScrollView: NSScrollView {
         }
         super.layout()
         if needsTextRepaint, let textView = documentView as? NSTextView {
+            if isInitialLayout {
+                ensureFullDocumentLayout(for: textView)
+            }
             textView.setNeedsDisplay(textView.visibleRect)
+        }
+    }
+}
+
+private final class DeletedNotePreviewNSTextView: NSTextView {
+    var topSafeZoneHeight: CGFloat = 58
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    private var cursorTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let cursorTrackingArea {
+            removeTrackingArea(cursorTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .cursorUpdate, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        cursorTrackingArea = area
+    }
+
+    private func textColumnRect() -> NSRect {
+        guard let textContainer else { return .zero }
+        let origin = textContainerOrigin
+        let topBoundary = max(origin.y, visibleRect.minY + topSafeZoneHeight)
+        let slop: CGFloat = 24
+        let minX = max(24, origin.x - slop)
+        let maxX = min(bounds.width - 24, origin.x + textContainer.size.width + slop)
+        return NSRect(
+            x: minX,
+            y: topBoundary,
+            width: max(0, maxX - minX),
+            height: max(0, bounds.height - topBoundary)
+        )
+    }
+
+    private func updateCursor(at windowPoint: NSPoint) {
+        let point = convert(windowPoint, from: nil)
+        guard visibleRect.contains(point) else {
+            NSCursor.arrow.set()
+            return
+        }
+        if textColumnRect().contains(point) {
+            NSCursor.iBeam.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        updateCursor(at: event.locationInWindow)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        updateCursor(at: event.locationInWindow)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateCursor(at: event.locationInWindow)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        NSCursor.arrow.set()
+    }
+
+    override func resetCursorRects() {
+        discardCursorRects()
+        let textRect = textColumnRect()
+        if !textRect.isEmpty {
+            addCursorRect(textRect, cursor: .iBeam)
+        }
+        let topRect = NSRect(x: 0, y: 0, width: bounds.width, height: textRect.minY)
+        let leftRect = NSRect(x: 0, y: textRect.minY, width: textRect.minX, height: max(0, bounds.height - textRect.minY))
+        let rightRect = NSRect(x: textRect.maxX, y: textRect.minY,
+                               width: max(0, bounds.width - textRect.maxX),
+                               height: max(0, bounds.height - textRect.minY))
+        for rect in [topRect, leftRect, rightRect] where !rect.isEmpty {
+            addCursorRect(rect, cursor: .arrow)
         }
     }
 }
@@ -1634,6 +1742,7 @@ private struct DeletedNotePreviewTextView: NSViewRepresentable {
     let textAlignment: String
     let isDark: Bool
     let topInset: CGFloat
+    let topSafeZoneHeight: CGFloat
     let bottomInset: CGFloat
 
     func makeNSView(context: Context) -> DeletedNotePreviewScrollView {
@@ -1643,12 +1752,15 @@ private struct DeletedNotePreviewTextView: NSViewRepresentable {
         scrollView.hasVerticalScroller = true
         scrollView.scrollerStyle = .overlay
         scrollView.verticalScroller = EditorScroller()
+        scrollView.verticalScrollElasticity = .allowed
+        scrollView.horizontalScrollElasticity = .none
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = true
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.backgroundColor = isDark ? .black : .white
 
-        let textView = NSTextView(frame: .zero)
+        let textView = DeletedNotePreviewNSTextView(frame: .zero)
+        textView.topSafeZoneHeight = topSafeZoneHeight
         textView.isEditable = false
         textView.isSelectable = true
         textView.allowsUndo = false
@@ -1673,9 +1785,8 @@ private struct DeletedNotePreviewTextView: NSViewRepresentable {
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.lineFragmentPadding = 0
-        textView.layoutManager?.allowsNonContiguousLayout = true
+        textView.layoutManager?.allowsNonContiguousLayout = false
         textView.layoutManager?.backgroundLayoutEnabled = false
-        scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: bottomInset, right: 0)
         scrollView.documentView = textView
 
         applyContent(to: textView, in: scrollView)
@@ -1683,7 +1794,7 @@ private struct DeletedNotePreviewTextView: NSViewRepresentable {
     }
 
     func updateNSView(_ scrollView: DeletedNotePreviewScrollView, context: Context) {
-        guard let textView = scrollView.documentView as? NSTextView else { return }
+        guard let textView = scrollView.documentView as? DeletedNotePreviewNSTextView else { return }
         applyContent(to: textView, in: scrollView)
     }
 
@@ -1693,7 +1804,7 @@ private struct DeletedNotePreviewTextView: NSViewRepresentable {
         }
     }
 
-    private func applyContent(to textView: NSTextView, in scrollView: DeletedNotePreviewScrollView) {
+    private func applyContent(to textView: DeletedNotePreviewNSTextView, in scrollView: DeletedNotePreviewScrollView) {
         let bg: NSColor = isDark ? .black : .white
         let fg: NSColor = isDark
             ? NSColor.white.withAlphaComponent(isEmpty ? 0.35 : 0.88)
@@ -1710,14 +1821,18 @@ private struct DeletedNotePreviewTextView: NSViewRepresentable {
         case "justified": paragraph.alignment = .justified
         default: paragraph.alignment = .left
         }
+        let targetAppearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        if scrollView.appearance !== targetAppearance {
+            scrollView.appearance = targetAppearance
+        }
         scrollView.editorMaxWidth = editorMaxWidth
         scrollView.verticalInset = topInset
         scrollView.backgroundColor = bg
+        textView.topSafeZoneHeight = topSafeZoneHeight
         textView.backgroundColor = bg
         textView.font = font
         textView.textColor = fg
         textView.defaultParagraphStyle = paragraph
-        scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: bottomInset, right: 0)
         if textView.string != text {
             textView.string = text
             textView.scrollToBeginningOfDocument(nil)
@@ -1729,6 +1844,7 @@ private struct DeletedNotePreviewTextView: NSViewRepresentable {
                 .paragraphStyle: paragraph
             ], range: NSRange(location: 0, length: storage.length))
         }
+        scrollView.ensureFullDocumentLayout(for: textView)
     }
 }
 

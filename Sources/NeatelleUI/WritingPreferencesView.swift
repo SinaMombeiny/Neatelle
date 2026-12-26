@@ -241,6 +241,9 @@ struct WritingPreferencesView: View {
                 }
             }
             .padding(22)
+            .background {
+                EditorScrollerInstaller(isDark: colorScheme == .dark)
+            }
         }
         .frame(width: 580, height: 540)
         .background(colorScheme == .dark ? Color(white: 0.09) : Color(white: 0.96))

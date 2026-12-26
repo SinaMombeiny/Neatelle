@@ -322,6 +322,8 @@ private final class EditorLayoutManager: NSLayoutManager {
 
 
 final class EditorScrollView: NSScrollView {
+    override var mouseDownCanMoveWindow: Bool { false }
+
     var editorMaxWidth: CGFloat = 760 {
         didSet {
             if abs(oldValue - editorMaxWidth) > 0.5 {
@@ -540,6 +542,7 @@ final class EditorScrollView: NSScrollView {
             markdownTextView?.isSuppressingAutoScroll = wasTextSuppressing
         }
 
+        let isInitialLayout = lastLayoutBoundsWidth <= 0
         lastLayoutBoundsWidth = width
         lastAppliedMaxWidth = editorMaxWidth
         lastAppliedVerticalInset = verticalInset
@@ -565,6 +568,9 @@ final class EditorScrollView: NSScrollView {
             }
         }
         super.layout()
+        if isInitialLayout {
+            markdownTextView?.ensureFullDocumentLayout()
+        }
         if let anchor {
             restore(anchor, in: textView)
         }
@@ -634,21 +640,87 @@ final class EditorScrollView: NSScrollView {
 final class EditorScroller: NSScroller {
     override class var isCompatibleWithOverlayScrollers: Bool { true }
 
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    static func knobColor(for appearance: NSAppearance) -> NSColor {
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor.white.withAlphaComponent(0.24)
+            : NSColor.black.withAlphaComponent(0.24)
+    }
+
+    override func resetCursorRects() {
+        discardCursorRects()
+        addCursorRect(bounds, cursor: .arrow)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        NSCursor.arrow.set()
+    }
+
     override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {
         // Keep the overlay slot completely transparent.
     }
 
     override func drawKnob() {
         let knobRect = rect(for: .knob)
-        guard knobRect.width > 0, knobRect.height > 0 else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        guard !knobRect.isEmpty else { return }
         let radius = min(knobRect.width, knobRect.height) / 2
         let path = NSBezierPath(roundedRect: knobRect, xRadius: radius, yRadius: radius)
-        let color: NSColor = isDark
-            ? NSColor.white.withAlphaComponent(0.24)
-            : NSColor.black.withAlphaComponent(0.24)
-        color.setFill()
+        Self.knobColor(for: effectiveAppearance).setFill()
         path.fill()
+    }
+}
+
+/// Installs `EditorScroller` on the enclosing `NSScrollView` of a SwiftUI
+/// `ScrollView` so every scrollbar across the app shares the exact same color.
+struct EditorScrollerInstaller: NSViewRepresentable {
+    var isDark: Bool? = nil
+
+    func makeNSView(context: Context) -> InstallerView {
+        let view = InstallerView()
+        view.isDark = isDark
+        return view
+    }
+
+    func updateNSView(_ nsView: InstallerView, context: Context) {
+        nsView.isDark = isDark
+        nsView.installIfNeeded()
+    }
+
+    final class InstallerView: NSView {
+        var isDark: Bool?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            installIfNeeded()
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            installIfNeeded()
+        }
+
+        func installIfNeeded() {
+            guard let scrollView = enclosingScrollView else { return }
+            scrollView.scrollerStyle = .overlay
+            scrollView.verticalScrollElasticity = .allowed
+            if !(scrollView.verticalScroller is EditorScroller) {
+                let scroller = EditorScroller()
+                scroller.scrollerStyle = .overlay
+                scrollView.verticalScroller = scroller
+            }
+            if let isDark {
+                let target = NSAppearance(named: isDark ? .darkAqua : .aqua)
+                if scrollView.verticalScroller?.appearance !== target {
+                    scrollView.verticalScroller?.appearance = target
+                }
+            }
+        }
     }
 }
 
@@ -689,6 +761,8 @@ struct EditorTextView: NSViewRepresentable {
         scrollView.hasVerticalScroller = true
         scrollView.scrollerStyle = .overlay
         scrollView.verticalScroller = EditorScroller()
+        scrollView.verticalScrollElasticity = .allowed
+        scrollView.horizontalScrollElasticity = .none
         scrollView.borderType = .noBorder
         scrollView.appearance = isDark ? Self.darkAppearance : Self.lightAppearance
         scrollView.backgroundColor = isDark ? .black : .white
@@ -733,7 +807,7 @@ struct EditorTextView: NSViewRepresentable {
         let editorLayoutManager = EditorLayoutManager()
         editorLayoutManager.backingScaleFactor = textView.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         textView.textContainer?.replaceLayoutManager(editorLayoutManager)
-        textView.layoutManager?.allowsNonContiguousLayout = true
+        textView.layoutManager?.allowsNonContiguousLayout = false
         textView.layoutManager?.backgroundLayoutEnabled = false
         textView.usesRuler = false
         textView.usesInspectorBar = false
@@ -1220,6 +1294,7 @@ struct EditorTextView: NSViewRepresentable {
             lastSerializedMarkdown = markdown
             reportContentEmptyIfNeeded(for: markdown)
             applyVisualStyles(to: textView, isFreshLoad: true)
+            textView.ensureFullDocumentLayout()
             applyingMarkdown = false
             return true
         }
@@ -2345,24 +2420,35 @@ final class MarkdownTextView: NSTextView {
 
     private func paddedSelectionRects(for ranges: [NSValue]) -> [NSRect] {
         guard let layoutManager, let textContainer, let storage = textStorage, storage.length > 0 else { return [] }
+        let visible = visibleRect
+        guard !visible.isEmpty else { return [] }
         let origin = textContainerOrigin
+        let visibleContainerRect = visible.offsetBy(dx: -origin.x, dy: -origin.y)
+        let visibleGlyphs = layoutManager.glyphRange(forBoundingRect: visibleContainerRect, in: textContainer)
+        guard visibleGlyphs.length > 0 else { return [] }
         var rects: [NSRect] = []
         for value in ranges {
             let range = value.rangeValue
             guard range.length > 0, range.location >= 0, NSMaxRange(range) <= storage.length else { continue }
             let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-            guard glyphRange.length > 0 else { continue }
-            let rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+            let clippedGlyphs = NSIntersectionRange(glyphRange, visibleGlyphs)
+            guard clippedGlyphs.length > 0 else { continue }
+            let rect = layoutManager.boundingRect(forGlyphRange: clippedGlyphs, in: textContainer)
                 .offsetBy(dx: origin.x, dy: origin.y)
                 .insetBy(dx: -4, dy: -4)
-            if !rect.isNull && !rect.isEmpty {
-                rects.append(rect)
+            let clippedRect = NSIntersectionRect(rect, visible)
+            if !clippedRect.isNull && !clippedRect.isEmpty {
+                rects.append(clippedRect)
             }
         }
         return rects
     }
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool) {
+        if stillSelectingFlag || selectedRanges == ranges {
+            super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
+            return
+        }
         let oldRects = paddedSelectionRects(for: selectedRanges)
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
         for rect in oldRects {
@@ -2512,6 +2598,29 @@ final class MarkdownTextView: NSTextView {
     }
 
     private var codeBlockSyncScheduled = false
+
+    /// Forces layout of the entire document container so the vertical
+    /// scrollbar knob has the accurate proportion from the very first frame
+    /// instead of shrinking as the user scrolls down.
+    func ensureFullDocumentLayout() {
+        guard let layoutManager, let textContainer, textContainer.size.width > 1 else { return }
+        layoutManager.ensureLayout(for: textContainer)
+        let targetHeight = max(
+            enclosingScrollView?.contentSize.height ?? 0,
+            ceil(layoutManager.usedRect(for: textContainer).maxY + textContainerOrigin.y + textContainerInset.height)
+        )
+        if abs(frame.size.height - targetHeight) > 0.5 {
+            let wasSuppressing = isSuppressingAutoScroll
+            isSuppressingAutoScroll = true
+            var nextFrame = frame
+            nextFrame.size.height = targetHeight
+            frame = nextFrame
+            isSuppressingAutoScroll = wasSuppressing
+        }
+        if let scrollView = enclosingScrollView {
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+    }
 
     /// Scroll events coalesce into one sync per run-loop pass.
     func scheduleCodeBlockSync() {

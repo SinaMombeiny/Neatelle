@@ -2356,7 +2356,7 @@ double estimateCodeBlockHeight(const std::string &code, double width, double fon
     const std::size_t count = std::max<std::size_t>(1, lineLengths.size());
     const std::size_t digits = std::to_string(count).size();
     const double gutter = std::max(38.0, std::ceil(digitWidth * static_cast<double>(digits)) + 20.0);
-    const double available = std::max(40.0, width - gutter - 8.0 - 16.0 - 6.0);
+    const double available = std::max(40.0, width - gutter - 8.0 - 16.0 - 10.0);
     const std::size_t charsPerLine = std::max<std::size_t>(
         8, static_cast<std::size_t>(available / std::max(1.0, spaceWidth)));
     std::size_t visualLines = 0;

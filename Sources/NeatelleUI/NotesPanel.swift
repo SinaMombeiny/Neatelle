@@ -218,6 +218,9 @@ struct NotesPanel: View {
                 ScrollView {
                     notesListContent
                         .padding(.horizontal, 12)
+                        .background {
+                            EditorScrollerInstaller(isDark: colorScheme == .dark)
+                        }
                 }
                 .onAppear {
                     if displayedActiveNote.isEmpty {
@@ -284,6 +287,9 @@ struct NotesPanel: View {
                     ScrollView {
                         recentlyDeletedListContent
                             .padding(.horizontal, 12)
+                            .background {
+                                EditorScrollerInstaller(isDark: colorScheme == .dark)
+                            }
                     }
                     .onAppear {
                         reconcileDeletedSelection()

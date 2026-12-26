@@ -364,6 +364,9 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         codeScrollView.borderType = .noBorder
         codeScrollView.hasVerticalScroller = false
         codeScrollView.hasHorizontalScroller = true
+        codeScrollView.scrollerStyle = .overlay
+        codeScrollView.horizontalScroller = EditorScroller()
+        codeScrollView.horizontalScrollElasticity = .allowed
         codeScrollView.autohidesScrollers = true
 
         codeTextView.isRichText = true
@@ -1701,6 +1704,9 @@ private final class LanguagePickerViewController: NSViewController, NSSearchFiel
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.verticalScroller = EditorScroller()
+        scrollView.verticalScrollElasticity = .allowed
         scrollView.autohidesScrollers = true
         scrollView.documentView = tableView
         root.addSubview(scrollView)
