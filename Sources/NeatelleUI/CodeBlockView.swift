@@ -310,6 +310,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         layer?.backgroundColor = NSColor(calibratedRed: chrome.background.r, green: chrome.background.g, blue: chrome.background.b, alpha: 1).cgColor
         codeTextView.textColor = NSColor(calibratedRed: chrome.text.r, green: chrome.text.g, blue: chrome.text.b, alpha: 1)
         codeTextView.insertionPointColor = NSColor(calibratedRed: chrome.insertionPoint.r, green: chrome.insertionPoint.g, blue: chrome.insertionPoint.b, alpha: 1)
+        codeTextView.applyResolvedSelectionAttributes(for: effectiveAppearance)
         if highlightSyntax {
             updateHeaderControls()
             applySyntaxHighlighting()
@@ -1364,6 +1365,20 @@ final class CodeBlockTextView: NSTextView {
         manager.levelsOfUndo = 20
         return manager
     }()
+
+    private var lastSelectionAppearanceName: NSAppearance.Name?
+
+    func applyResolvedSelectionAttributes(for appearance: NSAppearance) {
+        let name = appearance.bestMatch(from: [.darkAqua, .aqua]) ?? appearance.name
+        guard lastSelectionAppearanceName != name else { return }
+        lastSelectionAppearanceName = name
+        selectedTextAttributes = NSColor.resolvedSelectionAttributes(for: appearance)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyResolvedSelectionAttributes(for: effectiveAppearance)
+    }
 
     override var undoManager: UndoManager? { codeBlockUndoManager }
 

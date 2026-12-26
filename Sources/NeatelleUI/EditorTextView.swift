@@ -292,37 +292,197 @@ private enum MarkdownPresentationAdapter {
     }
 }
 
-private final class EditorLayoutManager: NSLayoutManager {
-    nonisolated(unsafe) var backingScaleFactor: CGFloat = 2.0
-
-    override func fillBackgroundRectArray(
-        _ rectArray: UnsafePointer<NSRect>,
-        count rectCount: Int,
-        forCharacterRange charRange: NSRange,
-        color: NSColor
-    ) {
-        guard rectCount > 0 else { return }
-        let scale = max(1.0, backingScaleFactor)
-        var snapped = [NSRect]()
-        snapped.reserveCapacity(rectCount)
-        for index in 0..<rectCount {
-            let rect = rectArray[index]
-            let minX = floor(rect.minX * scale) / scale
-            let minY = floor(rect.minY * scale) / scale
-            let maxX = ceil(rect.maxX * scale) / scale
-            let maxY = ceil(rect.maxY * scale) / scale
-            snapped.append(NSRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY))
+extension NSColor {
+    static func resolvedSelectionAttributes(for appearance: NSAppearance) -> [NSAttributedString.Key: Any] {
+        var attrs: [NSAttributedString.Key: Any] = [:]
+        appearance.performAsCurrentDrawingAppearance {
+            if let bg = NSColor.selectedTextBackgroundColor.usingColorSpace(.sRGB) {
+                attrs[.backgroundColor] = bg
+            } else {
+                attrs[.backgroundColor] = NSColor.selectedTextBackgroundColor
+            }
+            if let fg = NSColor.selectedTextColor.usingColorSpace(.sRGB) {
+                attrs[.foregroundColor] = fg
+            } else {
+                attrs[.foregroundColor] = NSColor.selectedTextColor
+            }
         }
-        snapped.withUnsafeBufferPointer { buffer in
-            guard let base = buffer.baseAddress else { return }
-            super.fillBackgroundRectArray(base, count: buffer.count, forCharacterRange: charRange, color: color)
+        return attrs
+    }
+}
+
+@MainActor
+final class DragAutoscrollController {
+    private weak var textView: NSTextView?
+    private var timer: Timer?
+    private var lastTick: CFTimeInterval = 0
+    private var holdStart: CFTimeInterval = 0
+    private var dragAnchorIndex: Int = 0
+    private var lastDragWindowPoint: NSPoint?
+    private(set) var isActive = false
+    var topSafeZoneHeight: () -> CGFloat
+
+    init(textView: NSTextView, topSafeZoneHeight: @escaping () -> CGFloat) {
+        self.textView = textView
+        self.topSafeZoneHeight = topSafeZoneHeight
+    }
+
+    func recordEventPoint(_ windowPoint: NSPoint) {
+        lastDragWindowPoint = windowPoint
+    }
+
+    func start(with event: NSEvent) {
+        guard let anchor = characterIndex(atWindowPoint: event.locationInWindow) else { return }
+        dragAnchorIndex = anchor
+        lastDragWindowPoint = event.locationInWindow
+        isActive = true
+        lastTick = CFAbsoluteTimeGetCurrent()
+        holdStart = 0
+        timer?.invalidate()
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.tick()
+            }
+        }
+        timer.tolerance = 0.0005
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        isActive = false
+        lastDragWindowPoint = nil
+        holdStart = 0
+    }
+
+    private func characterIndex(atWindowPoint windowPoint: NSPoint) -> Int? {
+        guard let textView,
+              let storage = textView.textStorage,
+              let layoutManager = textView.layoutManager,
+              let textContainer = textView.textContainer else { return nil }
+        guard storage.length > 0 else { return 0 }
+        let local = textView.convert(windowPoint, from: nil)
+        let origin = textView.textContainerOrigin
+        let clampedX = min(max(local.x - origin.x, 0), max(0, textContainer.containerSize.width))
+        let clampedY = max(0, local.y - origin.y)
+        let index = layoutManager.characterIndex(
+            for: NSPoint(x: clampedX, y: clampedY),
+            in: textContainer,
+            fractionOfDistanceBetweenInsertionPoints: nil
+        )
+        return min(max(0, index), storage.length)
+    }
+
+    private func tick() {
+        guard isActive,
+              NSEvent.pressedMouseButtons & 1 != 0,
+              let textView,
+              let window = textView.window,
+              let scrollView = textView.enclosingScrollView,
+              let storage = textView.textStorage else {
+            stop()
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        let dt = min(0.05, max(1.0 / 240.0, now - lastTick))
+        lastTick = now
+
+        let windowPoint = window.mouseLocationOutsideOfEventStream
+        lastDragWindowPoint = windowPoint
+
+        let clipView = scrollView.contentView
+        let clipBounds = clipView.bounds
+        let localPoint = textView.convert(windowPoint, from: nil)
+        let visible = textView.visibleRect
+        let safeTop = topSafeZoneHeight()
+        let topThreshold = visible.minY + max(44, safeTop)
+        let bottomThreshold = visible.maxY - 48
+
+        let maxY = max(0, textView.frame.height - clipBounds.height)
+        let overshoot: CGFloat
+        if localPoint.y > bottomThreshold && clipBounds.origin.y < maxY - 0.5 {
+            overshoot = localPoint.y - bottomThreshold
+        } else if localPoint.y < topThreshold && clipBounds.origin.y > 0.5 {
+            overshoot = localPoint.y - topThreshold
+        } else {
+            holdStart = 0
+            return
+        }
+
+        if holdStart == 0 {
+            holdStart = now
+        }
+        let holdDuration = max(0.0, now - holdStart)
+
+        let absOvershoot = abs(overshoot)
+        let baseSpeed = 180.0 + absOvershoot * 10.0
+        let edgeBoost = pow(max(0.0, absOvershoot - 16.0), 1.35) * 1.1
+        let holdMultiplier = 1.0 + min(holdDuration, 1.5) * 1.3
+        let speed = min(6_000.0, (baseSpeed + edgeBoost) * holdMultiplier)
+        let deltaY = (overshoot > 0 ? 1 : -1) * speed * CGFloat(dt)
+        let targetY = min(max(0, clipBounds.origin.y + deltaY), maxY)
+        guard abs(targetY - clipBounds.origin.y) > 0.1 else { return }
+
+        clipView.scroll(to: NSPoint(x: clipBounds.origin.x, y: targetY))
+        scrollView.reflectScrolledClipView(clipView)
+
+        guard let layoutManager = textView.layoutManager,
+              let textContainer = textView.textContainer,
+              storage.length > 0 else { return }
+        let endIndex: Int
+        if targetY >= maxY - 0.5 && overshoot > 0 {
+            endIndex = storage.length
+        } else if targetY <= 0.5 && overshoot < 0 {
+            endIndex = 0
+        } else {
+            let newVisible = textView.visibleRect
+            let postScrollLocal = textView.convert(windowPoint, from: nil)
+            let topPadding: CGFloat = targetY > 0.5 ? max(4, safeTop) : 4
+            let clampedY = min(max(postScrollLocal.y, newVisible.minY + topPadding), newVisible.maxY - 4)
+            let origin = textView.textContainerOrigin
+            let clampedX = min(max(postScrollLocal.x - origin.x, 0), max(0, textContainer.containerSize.width))
+            let clampedContainerY = max(0, clampedY - origin.y)
+            endIndex = min(max(0, layoutManager.characterIndex(
+                for: NSPoint(x: clampedX, y: clampedContainerY),
+                in: textContainer,
+                fractionOfDistanceBetweenInsertionPoints: nil
+            )), storage.length)
+        }
+
+        let start = min(dragAnchorIndex, endIndex)
+        let end = min(max(dragAnchorIndex, endIndex), storage.length)
+        let nextRange = NSRange(location: start, length: end - start)
+        if textView.selectedRange() != nextRange {
+            textView.setSelectedRanges(
+                [NSValue(range: nextRange)],
+                affinity: endIndex >= dragAnchorIndex ? .downstream : .upstream,
+                stillSelecting: true
+            )
         }
     }
 }
 
-
 final class EditorScrollView: NSScrollView {
+    static let scrollbarHitZoneWidth: CGFloat = 24
+
     override var mouseDownCanMoveWindow: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let localPoint = convert(point, from: superview)
+        if bounds.contains(localPoint),
+           hasVerticalScroller,
+           let scroller = verticalScroller,
+           !scroller.isHidden,
+           scroller.isEnabled {
+            let zoneWidth = max(Self.scrollbarHitZoneWidth, scroller.frame.width + 8)
+            if localPoint.x >= bounds.width - zoneWidth {
+                return scroller
+            }
+        }
+        return super.hitTest(point)
+    }
 
     var editorMaxWidth: CGFloat = 760 {
         didSet {
@@ -804,11 +964,9 @@ struct EditorTextView: NSViewRepresentable {
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
                                   height: CGFloat.greatestFiniteMagnitude)
         textView.autoresizingMask = [.width]
-        let editorLayoutManager = EditorLayoutManager()
-        editorLayoutManager.backingScaleFactor = textView.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        textView.textContainer?.replaceLayoutManager(editorLayoutManager)
         textView.layoutManager?.allowsNonContiguousLayout = false
         textView.layoutManager?.backgroundLayoutEnabled = false
+        textView.applyResolvedSelectionAttributes(for: scrollView.appearance ?? textView.effectiveAppearance)
         textView.usesRuler = false
         textView.usesInspectorBar = false
         textView.displaysLinkToolTips = false
@@ -1301,10 +1459,12 @@ struct EditorTextView: NSViewRepresentable {
 
         fileprivate func attachCodeBlockDelegates(in textView: MarkdownTextView, syncViews: Bool = true) {
             let wrapLines = parent.preferences.codeWordWrap
+            var foundCodeBlock = false
             if let storage = textView.textStorage, storage.length > 0 {
                 let fullRange = NSRange(location: 0, length: storage.length)
                 storage.enumerateAttribute(.attachment, in: fullRange) { value, _, _ in
                     guard let attachment = value as? CodeBlockAttachment else { return }
+                    foundCodeBlock = true
                     attachment.hostTextView = textView
                     attachment.coordinator = self
                     if attachment.wrapLines != wrapLines {
@@ -1314,8 +1474,9 @@ struct EditorTextView: NSViewRepresentable {
                     }
                 }
             }
+            textView.hasCodeBlockAttachments = foundCodeBlock
             if syncViews {
-                textView.syncCodeBlockViews()
+                textView.syncCodeBlockViews(forceScan: true)
             }
         }
 
@@ -1514,6 +1675,10 @@ struct EditorTextView: NSViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
+            if let markdownTextView = notification.object as? MarkdownTextView,
+               markdownTextView.isDragSelecting {
+                return
+            }
             if !applyingMarkdown && !pendingUserUndoRegistration {
                 undoCoalesceState = NeatelleCore.UndoCoalesceState()
                 pendingTypingAttributes = nil
@@ -1934,6 +2099,7 @@ struct EditorTextView: NSViewRepresentable {
                     .underlineStyle: NSUnderlineStyle.single.rawValue,
                     .cursor: NSCursor.pointingHand
                 ]
+                (textView as? MarkdownTextView)?.applyResolvedSelectionAttributes(for: textView.effectiveAppearance)
             }
             var nextTypingAttributes: [NSAttributedString.Key: Any] = [
                 .font: baseFont,
@@ -1945,6 +2111,7 @@ struct EditorTextView: NSViewRepresentable {
             lastIsDark = parent.isDark
 
             guard let storage = textView.textStorage, storage.length > 0 else {
+                (textView as? MarkdownTextView)?.hasInlineCodeSpans = false
                 textView.typingAttributes = pendingTypingAttributes ?? nextTypingAttributes
                 return
             }
@@ -1963,10 +2130,17 @@ struct EditorTextView: NSViewRepresentable {
                     storage.removeAttribute(.strikethroughStyle, range: targetRange)
                 }
 
-                applyInlineStyles(in: storage, range: targetRange, baseFont: baseFont,
-                                  baseFontSize: fontSize, ink: ink, link: link,
-                                  isFreshLoad: isFreshLoad,
-                                  caretLocation: textView.selectedRange().location)
+                let foundInlineCode = applyInlineStyles(in: storage, range: targetRange, baseFont: baseFont,
+                                                        baseFontSize: fontSize, ink: ink, link: link,
+                                                        isFreshLoad: isFreshLoad,
+                                                        caretLocation: textView.selectedRange().location)
+                if let markdownTextView = textView as? MarkdownTextView {
+                    if scope == nil {
+                        markdownTextView.hasInlineCodeSpans = foundInlineCode
+                    } else if foundInlineCode {
+                        markdownTextView.hasInlineCodeSpans = true
+                    }
+                }
                 if scope == nil || hasLocalAttachment {
                     applyCodeStyles(in: storage, baseFontSize: fontSize)
                 }
@@ -1981,7 +2155,7 @@ struct EditorTextView: NSViewRepresentable {
             }
             if let markdownTextView = textView as? MarkdownTextView,
                scope == nil || hasLocalAttachment {
-                markdownTextView.syncCodeBlockViews()
+                markdownTextView.syncCodeBlockViews(forceScan: true)
             }
             var hasLinks = styleSettingsChanged || scope == nil
             if !hasLinks && targetRange.length > 0 {
@@ -2085,7 +2259,8 @@ struct EditorTextView: NSViewRepresentable {
 
         private func applyInlineStyles(in storage: NSTextStorage, range targetRange: NSRange,
                                        baseFont: NSFont, baseFontSize: CGFloat, ink: NSColor,
-                                       link: NSColor, isFreshLoad: Bool, caretLocation: Int) {
+                                       link: NSColor, isFreshLoad: Bool, caretLocation: Int) -> Bool {
+            var foundInlineCode = false
             let codeInk = inlineCodeInkColor()
             let ltrStyle = paragraphStyle(for: .leftToRight)
             let rtlStyle = paragraphStyle(for: .rightToLeft)
@@ -2143,6 +2318,7 @@ struct EditorTextView: NSViewRepresentable {
                 }
 
                 if inlineCode {
+                    foundInlineCode = true
                     let subRanges = MarkdownTextView.nonNewlineSubranges(in: nsString, range: range)
                     let nonNewlineCoversAll = subRanges.count == 1 && subRanges[0] == range
                     if !nonNewlineCoversAll {
@@ -2197,6 +2373,7 @@ struct EditorTextView: NSViewRepresentable {
             for (range, runUpdates) in updates {
                 storage.addAttributes(runUpdates, range: range)
             }
+            return foundInlineCode
         }
 
         private func applyCodeStyles(in storage: NSTextStorage, baseFontSize: CGFloat) {
@@ -2409,6 +2586,25 @@ final class MarkdownTextView: NSTextView {
     var toggleNotes: (() -> Void)?
     var topSafeZoneHeight: CGFloat = 58
     var isSuppressingAutoScroll = false
+    var hasCodeBlockAttachments = false
+    var hasInlineCodeSpans = false
+    var isDragSelecting = false
+    private lazy var dragAutoscroll = DragAutoscrollController(textView: self) { [weak self] in
+        self?.topSafeZoneHeight ?? 58
+    }
+    private var lastSelectionAppearanceName: NSAppearance.Name?
+
+    func applyResolvedSelectionAttributes(for appearance: NSAppearance) {
+        let name = appearance.bestMatch(from: [.darkAqua, .aqua]) ?? appearance.name
+        guard lastSelectionAppearanceName != name else { return }
+        lastSelectionAppearanceName = name
+        selectedTextAttributes = NSColor.resolvedSelectionAttributes(for: appearance)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyResolvedSelectionAttributes(for: effectiveAppearance)
+    }
 
     private lazy var fallbackUndoManager: UndoManager = {
         let manager = UndoManager()
@@ -2445,7 +2641,10 @@ final class MarkdownTextView: NSTextView {
     }
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool) {
-        if stillSelectingFlag || selectedRanges == ranges {
+        // AppKit can report intermediate drag updates with stillSelecting=false.
+        // Skip the padded old-selection geometry during the whole mouse gesture
+        // so selection remains as cheap as the native read-only preview.
+        if isDragSelecting || stillSelectingFlag || selectedRanges == ranges {
             super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
             return
         }
@@ -2454,6 +2653,14 @@ final class MarkdownTextView: NSTextView {
         for rect in oldRects {
             setNeedsDisplay(rect)
         }
+    }
+
+    override func autoscroll(with event: NSEvent) -> Bool {
+        if dragAutoscroll.isActive {
+            dragAutoscroll.recordEventPoint(event.locationInWindow)
+            return false
+        }
+        return super.autoscroll(with: event)
     }
 
     override func scrollRangeToVisible(_ range: NSRange) {
@@ -2490,13 +2697,11 @@ final class MarkdownTextView: NSTextView {
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        if let editorLayoutManager = layoutManager as? EditorLayoutManager {
-            editorLayoutManager.backingScaleFactor = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        }
     }
 
     override func layout() {
         super.layout()
+        guard !isDragSelecting else { return }
         // Typing already syncs code-block views in `didChangeText`. Repeating
         // that walk during the following layout pass does the same work twice
         // unless the editor size changed.
@@ -2555,8 +2760,12 @@ final class MarkdownTextView: NSTextView {
     }
 
     override func drawBackground(in rect: NSRect) {
+        if isDragSelecting {
+            super.drawBackground(in: rect)
+            return
+        }
         super.drawBackground(in: rect)
-        guard let storage = textStorage, let layoutManager, let textContainer, storage.length > 0 else { return }
+        guard hasInlineCodeSpans, let storage = textStorage, let layoutManager, let textContainer, storage.length > 0 else { return }
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let pillFill = isDark
             ? NSColor.white.withAlphaComponent(0.08)
@@ -2567,9 +2776,11 @@ final class MarkdownTextView: NSTextView {
         let visibleRange = layoutManager.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
         guard visibleRange.length > 0 else { return }
 
-        let nsString = storage.string as NSString
+        var cachedString: NSString?
         storage.enumerateAttribute(.neatelleInlineCode, in: visibleRange) { value, charRange, _ in
             guard (value as? Bool) == true, charRange.length > 0 else { return }
+            let nsString = cachedString ?? (storage.string as NSString)
+            cachedString = nsString
             for subRange in Self.nonNewlineSubranges(in: nsString, range: charRange) {
                 let glyphRange = layoutManager.glyphRange(forCharacterRange: subRange, actualCharacterRange: nil)
                 guard glyphRange.length > 0 else { continue }
@@ -2593,7 +2804,7 @@ final class MarkdownTextView: NSTextView {
         // The pinned top-of-viewport character index is stale once the text
         // changes; typing also means the caret should win over the pin.
         (enclosingScrollView as? EditorScrollView)?.releaseScrollPin()
-        syncCodeBlockViews()
+        syncCodeBlockViews(forceScan: true)
         codeBlocksSyncedAfterEdit = true
     }
 
@@ -2624,6 +2835,8 @@ final class MarkdownTextView: NSTextView {
 
     /// Scroll events coalesce into one sync per run-loop pass.
     func scheduleCodeBlockSync() {
+        guard !isDragSelecting else { return }
+        guard hasCodeBlockAttachments || subviews.contains(where: { $0 is CodeBlockContainerView }) else { return }
         guard !codeBlockSyncScheduled else { return }
         codeBlockSyncScheduled = true
         Task { @MainActor [weak self] in
@@ -2662,11 +2875,15 @@ final class MarkdownTextView: NSTextView {
     private var lastCodeBlockSyncBounds = NSRect.null
     private var codeBlocksSyncedAfterEdit = false
 
-    func syncCodeBlockViews() {
+    func syncCodeBlockViews(forceScan: Bool = false) {
         guard let storage = textStorage, let layoutManager, let textContainer else { return }
         lastCodeBlockSyncBounds = bounds
         if storage.length == 0 {
+            hasCodeBlockAttachments = false
             removeAllCodeBlockSubviews()
+            return
+        }
+        if !forceScan && !hasCodeBlockAttachments && !subviews.contains(where: { $0 is CodeBlockContainerView }) {
             return
         }
         guard bounds.width > 0 else { return }
@@ -2679,6 +2896,7 @@ final class MarkdownTextView: NSTextView {
                 validAttachmentIds.insert(ObjectIdentifier(attachment))
             }
         }
+        hasCodeBlockAttachments = !attachments.isEmpty
         if attachments.isEmpty {
             if subviews.contains(where: { $0 is CodeBlockContainerView }) {
                 removeAllCodeBlockSubviews()
@@ -2872,6 +3090,12 @@ final class MarkdownTextView: NSTextView {
         return glyphRect.contains(containerPoint)
     }
 
+    private func isInScrollbarZone(_ point: NSPoint) -> Bool {
+        guard let scrollView = enclosingScrollView, scrollView.hasVerticalScroller else { return false }
+        let exclusion = max(EditorScrollView.scrollbarHitZoneWidth, (scrollView.verticalScroller?.frame.width ?? 0) + 8)
+        return point.x >= bounds.width - exclusion
+    }
+
     override func mouseDown(with event: NSEvent) {
         (enclosingScrollView as? EditorScrollView)?.releaseScrollPin()
         let localPoint = convert(event.locationInWindow, from: nil)
@@ -2879,6 +3103,11 @@ final class MarkdownTextView: NSTextView {
         let topBoundary = minEditableY(for: origin)
         let insideCodeBlock = subviews.contains { $0 is CodeBlockContainerView && $0.frame.contains(localPoint) }
         if !insideCodeBlock, localPoint.y < topBoundary {
+            if isInScrollbarZone(localPoint) {
+                // Reserve the right-edge strip for the scrollbar so grabbing it at the top never drags the window.
+                NSCursor.arrow.set()
+                return
+            }
             // Only the top titlebar strip drags the window.
             NSCursor.arrow.set()
             window?.performDrag(with: event)
@@ -2913,11 +3142,25 @@ final class MarkdownTextView: NSTextView {
                 return
             }
         }
+        isDragSelecting = true
+        let useSmoothAutoscroll = !insideCodeBlock && event.clickCount == 1 && !event.modifierFlags.contains(.shift)
+        if useSmoothAutoscroll {
+            dragAutoscroll.start(with: event)
+        }
+        defer {
+            dragAutoscroll.stop()
+            isDragSelecting = false
+            setNeedsDisplay(visibleRect)
+            if hasCodeBlockAttachments {
+                scheduleCodeBlockSync()
+            }
+            window?.invalidateCursorRects(for: self)
+        }
         super.mouseDown(with: event)
     }
 
     override func resetCursorRects() {
-        if isHidden || enclosingScrollView?.isHidden == true {
+        if isHidden || enclosingScrollView?.isHidden == true || isDragSelecting {
             return
         }
         discardCursorRects()

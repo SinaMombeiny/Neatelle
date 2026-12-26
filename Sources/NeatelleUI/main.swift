@@ -484,11 +484,13 @@ private struct TahoeWindowChrome: NSViewRepresentable {
         window.titlebarSeparatorStyle = .none
         if isFullScreen {
             window.toolbar = nil
+            coordinator.setTitlebarScrollbarGuardEnabled(false, on: window)
         } else {
             let toolbar = window.toolbar ?? NSToolbar(identifier: "NeatelleToolbar")
             toolbar.showsBaselineSeparator = false
             window.toolbar = toolbar
             window.toolbarStyle = .unified
+            coordinator.setTitlebarScrollbarGuardEnabled(true, on: window)
         }
         window.backgroundColor = NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .black : .white
@@ -527,10 +529,84 @@ private struct TahoeWindowChrome: NSViewRepresentable {
     }
 
     @MainActor
+    private final class TitlebarScrollbarGuardView: NSView {
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func resetCursorRects() {
+            discardCursorRects()
+            addCursorRect(bounds, cursor: .arrow)
+        }
+
+        override func cursorUpdate(with event: NSEvent) {
+            NSCursor.arrow.set()
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            guard let window, let scroller = activeRightEdgeScroller(in: window) else {
+                return
+            }
+            scroller.mouseDown(with: event)
+        }
+
+        private func activeRightEdgeScroller(in window: NSWindow) -> NSScroller? {
+            guard let contentView = window.contentView else { return nil }
+            func find(in view: NSView) -> NSScroller? {
+                guard !view.isHidden, view.alphaValue > 0.01 else { return nil }
+                if let scrollView = view as? NSScrollView,
+                   scrollView.hasVerticalScroller,
+                   let scroller = scrollView.verticalScroller,
+                   !scroller.isHidden,
+                   scroller.isEnabled {
+                    let rectInWindow = scrollView.convert(scrollView.bounds, to: nil)
+                    if abs(rectInWindow.maxX - contentView.bounds.width) < 6 {
+                        return scroller
+                    }
+                }
+                for subview in view.subviews.reversed() {
+                    if let found = find(in: subview) {
+                        return found
+                    }
+                }
+                return nil
+            }
+            return find(in: contentView)
+        }
+    }
+
+    @MainActor
     final class Coordinator {
         var configuredWindowID: ObjectIdentifier?
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
         private var persistTask: Task<Void, Never>?
+        private var scrollbarGuardController: NSTitlebarAccessoryViewController?
+
+        func setTitlebarScrollbarGuardEnabled(_ enabled: Bool, on window: NSWindow) {
+            if enabled {
+                if let existing = scrollbarGuardController {
+                    existing.isHidden = false
+                    if !window.titlebarAccessoryViewControllers.contains(existing) {
+                        window.addTitlebarAccessoryViewController(existing)
+                    }
+                    return
+                }
+                let guardView = TitlebarScrollbarGuardView(
+                    frame: NSRect(x: 0, y: 0, width: EditorScrollView.scrollbarHitZoneWidth, height: 40)
+                )
+                guardView.translatesAutoresizingMaskIntoConstraints = false
+                guardView.widthAnchor.constraint(equalToConstant: EditorScrollView.scrollbarHitZoneWidth).isActive = true
+                let controller = NSTitlebarAccessoryViewController()
+                controller.view = guardView
+                controller.layoutAttribute = .right
+                controller.fullScreenMinHeight = 0
+                controller.isHidden = false
+                window.addTitlebarAccessoryViewController(controller)
+                scrollbarGuardController = controller
+            } else {
+                scrollbarGuardController?.isHidden = true
+            }
+        }
 
         func attach(to window: NSWindow) {
             removeObservers()
@@ -1595,6 +1671,21 @@ private struct RecentlyDeletedGlassButton: View {
 private final class DeletedNotePreviewScrollView: NSScrollView {
     override var mouseDownCanMoveWindow: Bool { false }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let localPoint = convert(point, from: superview)
+        if bounds.contains(localPoint),
+           hasVerticalScroller,
+           let scroller = verticalScroller,
+           !scroller.isHidden,
+           scroller.isEnabled {
+            let zoneWidth = max(EditorScrollView.scrollbarHitZoneWidth, scroller.frame.width + 8)
+            if localPoint.x >= bounds.width - zoneWidth {
+                return scroller
+            }
+        }
+        return super.hitTest(point)
+    }
+
     var editorMaxWidth: CGFloat = 820 {
         didSet { if abs(oldValue - editorMaxWidth) > 0.5 { needsLayout = true } }
     }
@@ -1652,6 +1743,40 @@ private final class DeletedNotePreviewNSTextView: NSTextView {
     override var mouseDownCanMoveWindow: Bool { false }
 
     private var cursorTrackingArea: NSTrackingArea?
+    private var lastSelectionAppearanceName: NSAppearance.Name?
+    private lazy var dragAutoscroll = DragAutoscrollController(textView: self) { [weak self] in
+        self?.topSafeZoneHeight ?? 58
+    }
+
+    func applyResolvedSelectionAttributes(for appearance: NSAppearance) {
+        let name = appearance.bestMatch(from: [.darkAqua, .aqua]) ?? appearance.name
+        guard lastSelectionAppearanceName != name else { return }
+        lastSelectionAppearanceName = name
+        selectedTextAttributes = NSColor.resolvedSelectionAttributes(for: appearance)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyResolvedSelectionAttributes(for: effectiveAppearance)
+    }
+
+    override func autoscroll(with event: NSEvent) -> Bool {
+        if dragAutoscroll.isActive {
+            dragAutoscroll.recordEventPoint(event.locationInWindow)
+            return false
+        }
+        return super.autoscroll(with: event)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 1 && !event.modifierFlags.contains(.shift) {
+            dragAutoscroll.start(with: event)
+        }
+        defer {
+            dragAutoscroll.stop()
+        }
+        super.mouseDown(with: event)
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -1825,6 +1950,7 @@ private struct DeletedNotePreviewTextView: NSViewRepresentable {
         if scrollView.appearance !== targetAppearance {
             scrollView.appearance = targetAppearance
         }
+        textView.applyResolvedSelectionAttributes(for: targetAppearance ?? textView.effectiveAppearance)
         scrollView.editorMaxWidth = editorMaxWidth
         scrollView.verticalInset = topInset
         scrollView.backgroundColor = bg
