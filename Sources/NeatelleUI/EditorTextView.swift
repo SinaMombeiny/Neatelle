@@ -757,7 +757,7 @@ final class EditorScrollView: NSScrollView {
         }
         super.layout()
         if isInitialLayout {
-            markdownTextView?.ensureFullDocumentLayout()
+            markdownTextView?.ensureViewportLayout()
         }
         if let anchor {
             restore(anchor, in: textView)
@@ -994,7 +994,7 @@ struct EditorTextView: NSViewRepresentable {
         textView.autoresizingMask = [.width]
         let layoutManager = PixelSnappingLayoutManager()
         layoutManager.backingScaleFactor = NSScreen.main?.backingScaleFactor ?? 2.0
-        layoutManager.allowsNonContiguousLayout = false
+        layoutManager.allowsNonContiguousLayout = true
         layoutManager.backgroundLayoutEnabled = false
         textView.textContainer?.replaceLayoutManager(layoutManager)
         textView.applyResolvedSelectionAttributes(for: scrollView.appearance ?? textView.effectiveAppearance)
@@ -1471,19 +1471,83 @@ struct EditorTextView: NSViewRepresentable {
             NeatelleCore.clearTextUndoHistory(std.string(noteId))
             textView.disposeAllCodeBlockViews()
             let parsed = MarkdownPresentationAdapter.parse(markdown)
+            let styleSettingsChanged = lastPreferences != parent.preferences
+                || lastNoteFontSize != parent.noteFontSize
+                || lastIsDark != parent.isDark
+            refreshStyleCacheIfNeeded()
+            let fontSize = effectiveFontSize
+            let baseFont = baseFont()
+            let ink = editorInkColor()
+            let background = editorBackgroundColor()
+            let link = linkColor()
+            let activeParagraphStyle = paragraphStyle(for: currentKeyboardDirection)
+            if styleSettingsChanged {
+                textView.backgroundColor = background
+                textView.enclosingScrollView?.backgroundColor = background
+                textView.insertionPointColor = ink
+                textView.font = baseFont
+                textView.textColor = ink
+                textView.defaultParagraphStyle = activeParagraphStyle
+                textView.linkTextAttributes = [
+                    .foregroundColor: link,
+                    .underlineStyle: NSUnderlineStyle.single.rawValue,
+                    .cursor: NSCursor.pointingHand
+                ]
+                textView.applyResolvedSelectionAttributes(for: textView.effectiveAppearance)
+            }
+            lastPreferences = parent.preferences
+            lastNoteFontSize = parent.noteFontSize
+            lastIsDark = parent.isDark
+
+            var foundInlineCode = false
+            if parsed.length > 0 {
+                foundInlineCode = applyInlineStyles(
+                    in: parsed,
+                    range: NSRange(location: 0, length: parsed.length),
+                    baseFont: baseFont,
+                    baseFontSize: fontSize,
+                    ink: ink,
+                    link: link,
+                    isFreshLoad: true,
+                    caretLocation: 0
+                )
+            }
+            textView.hasInlineCodeSpans = foundInlineCode
+
             let undoManager = textView.undoManager
             if switchingNote {
                 undoManager?.removeAllActions()
             }
             undoManager?.disableUndoRegistration()
-            textView.textStorage?.setAttributedString(parsed)
+            if let layoutManager = textView.layoutManager {
+                let newStorage = NSTextStorage(attributedString: parsed)
+                newStorage.delegate = textView.textStorage?.delegate
+                layoutManager.replaceTextStorage(newStorage)
+            } else {
+                textView.textStorage?.setAttributedString(parsed)
+            }
             attachCodeBlockDelegates(in: textView, syncViews: false)
-            textView.setSelectedRange(NSRange(location: parsed.length, length: 0))
+            textView.setSelectedRange(NSRange(location: 0, length: 0))
+            if textView.hasCodeBlockAttachments, let storage = textView.textStorage {
+                applyCodeStyles(in: storage, baseFontSize: fontSize)
+            }
             undoManager?.enableUndoRegistration()
             lastSerializedMarkdown = markdown
             reportContentEmptyIfNeeded(for: markdown)
-            applyVisualStyles(to: textView, isFreshLoad: true)
-            textView.ensureFullDocumentLayout()
+            var nextTypingAttributes: [NSAttributedString.Key: Any] = [
+                .font: baseFont,
+                .foregroundColor: ink,
+                .paragraphStyle: activeParagraphStyle
+            ]
+            updateTypingAttributes(for: textView, baseFont: baseFont, ink: ink, paragraphStyle: activeParagraphStyle, defaults: &nextTypingAttributes)
+            if textView.hasCodeBlockAttachments {
+                textView.syncCodeBlockViews(forceScan: true)
+            }
+            textView.window?.invalidateCursorRects(for: textView)
+            if styleSettingsChanged {
+                textView.setNeedsDisplay(textView.visibleRect)
+            }
+            textView.ensureViewportLayout()
             applyingMarkdown = false
             return true
         }
@@ -2291,7 +2355,7 @@ struct EditorTextView: NSViewRepresentable {
             textView.typingAttributes = defaults
         }
 
-        private func applyInlineStyles(in storage: NSTextStorage, range targetRange: NSRange,
+        private func applyInlineStyles(in storage: NSMutableAttributedString, range targetRange: NSRange,
                                        baseFont: NSFont, baseFontSize: CGFloat, ink: NSColor,
                                        link: NSColor, isFreshLoad: Bool, caretLocation: Int) -> Bool {
             var foundInlineCode = false
@@ -2856,6 +2920,24 @@ final class MarkdownTextView: NSTextView {
     }
 
     private var codeBlockSyncScheduled = false
+
+    /// Lays out only the visible viewport so large notes open immediately.
+    /// With `allowsNonContiguousLayout` and `backgroundLayoutEnabled` enabled,
+    /// AppKit finishes laying out the rest of the document in the background.
+    func ensureViewportLayout() {
+        guard let layoutManager, let textContainer, textContainer.size.width > 1 else { return }
+        let visible = enclosingScrollView?.contentView.bounds ?? bounds
+        let layoutRect = NSRect(
+            x: 0,
+            y: max(0, visible.minY - textContainerOrigin.y),
+            width: textContainer.containerSize.width,
+            height: max(600, visible.height + 200)
+        )
+        layoutManager.ensureLayout(forBoundingRect: layoutRect, in: textContainer)
+        if let scrollView = enclosingScrollView {
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+    }
 
     /// Forces layout of the entire document container so the vertical
     /// scrollbar knob has the accurate proportion from the very first frame

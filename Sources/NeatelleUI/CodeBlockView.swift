@@ -394,6 +394,8 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         codeTextView.isVerticallyResizable = true
         codeTextView.minSize = NSSize(width: 0, height: 0)
         codeTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        codeTextView.layoutManager?.allowsNonContiguousLayout = true
+        codeTextView.layoutManager?.backgroundLayoutEnabled = true
         codeTextView.delegate = self
         codeTextView.textStorage?.delegate = self
 
@@ -570,11 +572,17 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
               let textContainer = codeTextView.textContainer else {
             return 38
         }
+        let storageLength = codeTextView.textStorage?.length ?? 0
         if attachment?.wrapLines == true {
             let textWidth = max(120, width - gutterWidth - 8 - 2 * codeTextView.textContainerInset.width)
             if abs(textContainer.containerSize.width - textWidth) > 0.5 {
                 textContainer.containerSize = NSSize(width: textWidth, height: CGFloat.greatestFiniteMagnitude)
             }
+        }
+        if storageLength > 24_000 {
+            let lineHeight = Self.vsCodeFont.ascender - Self.vsCodeFont.descender + Self.vsCodeFont.leading + Self.baseParagraphStyle.lineSpacing
+            let textHeight = ceil(CGFloat(max(1, cachedLineCount)) * lineHeight)
+            return max(38, ceil(textHeight + bodyTopPadding + bodyBottomPadding))
         }
         layoutManager.ensureLayout(for: textContainer)
         let usedHeight = layoutManager.usedRect(for: textContainer).height
@@ -1200,6 +1208,7 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
         let font = Self.vsCodeFont
         let paragraph = Self.baseParagraphStyle
 
+        let isLargeBlock = entire.length > 24_000
         codeTextView.undoManager?.disableUndoRegistration()
         storage.beginEditing()
         storage.addAttributes([
@@ -1207,23 +1216,61 @@ final class CodeBlockContainerView: NSView, NSTextViewDelegate, @preconcurrency 
             .foregroundColor: baseColor,
             .paragraphStyle: paragraph
         ], range: entire)
-        applyWrappedLineIndentation(in: storage, font: font, lineSpacing: paragraph.lineSpacing)
+        if !isLargeBlock {
+            applyWrappedLineIndentation(in: storage, font: font, lineSpacing: paragraph.lineSpacing)
+        }
 
         let language = attachment?.language ?? "text"
         if language != "text", entire.length > 0 {
-            let spans = NeatelleCore.syntaxSpans(std.string(storage.string), std.string(language))
             let palette = Self.syntaxPalette(for: language, dark: dark)
-            for span in spans {
-                guard let color = palette[String(span.kind)] else { continue }
-                let range = NSRange(location: Int(span.start), length: Int(span.length))
-                if range.location >= 0, NSMaxRange(range) <= storage.length {
-                    storage.addAttribute(.foregroundColor, value: color, range: range)
+            if isLargeBlock {
+                let initialLength = min(entire.length, 12_000)
+                let initialRange = NSRange(location: 0, length: initialLength)
+                let prefix = (storage.string as NSString).substring(to: initialLength)
+                let spans = NeatelleCore.syntaxSpansInRange(
+                    std.string(prefix),
+                    std.string(language),
+                    0,
+                    Int64(initialLength)
+                )
+                for span in spans {
+                    guard let color = palette[String(span.kind)] else { continue }
+                    let spanRange = NSRange(location: Int(span.start), length: Int(span.length))
+                    let clipped = NSIntersectionRange(spanRange, initialRange)
+                    if clipped.length > 0, NSMaxRange(clipped) <= storage.length {
+                        storage.addAttribute(.foregroundColor, value: color, range: clipped)
+                    }
+                }
+            } else {
+                let spans = NeatelleCore.syntaxSpans(std.string(storage.string), std.string(language))
+                for span in spans {
+                    guard let color = palette[String(span.kind)] else { continue }
+                    let range = NSRange(location: Int(span.start), length: Int(span.length))
+                    if range.location >= 0, NSMaxRange(range) <= storage.length {
+                        storage.addAttribute(.foregroundColor, value: color, range: range)
+                    }
                 }
             }
         }
         storage.endEditing()
-        codeTextView.layoutManager?.ensureLayout(for: codeTextView.textContainer!)
+        if let layoutManager = codeTextView.layoutManager, let textContainer = codeTextView.textContainer {
+            if isLargeBlock {
+                let visibleRect = codeTextView.visibleRect
+                if visibleRect.height > 0 {
+                    layoutManager.ensureLayout(forBoundingRect: visibleRect, in: textContainer)
+                }
+            } else {
+                layoutManager.ensureLayout(for: textContainer)
+            }
+        }
         codeTextView.needsDisplay = true
+        if isLargeBlock, language != "text" {
+            fullRecolorTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled, let self else { return }
+                self.applySyntaxColorsOnly()
+            }
+        }
         codeTextView.typingAttributes = [
             .font: font,
             .foregroundColor: baseColor,

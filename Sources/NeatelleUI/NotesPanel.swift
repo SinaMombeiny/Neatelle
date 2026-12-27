@@ -802,7 +802,7 @@ struct NotesPanel: View {
             }
             pendingSelectTask?.cancel()
             pendingSelectTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(155))
+                try? await Task.sleep(for: .milliseconds(16))
                 guard !Task.isCancelled else { return }
                 onSelect(singleId)
             }
@@ -972,7 +972,11 @@ struct NotesPanel: View {
                 notesSelection = update.state
                 displayedActiveNote = nextId
             }
-            onSelect(nextId)
+            pendingSelectTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(35))
+                guard !Task.isCancelled else { return }
+                onSelect(nextId)
+            }
         case .deleteSelected:
             let ids = selectedActiveIds
             let targets = ids.isEmpty ? [currentId] : ids
