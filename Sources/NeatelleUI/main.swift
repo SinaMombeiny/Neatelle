@@ -111,6 +111,7 @@ final class UpdateStatusController {
         let version = String(NeatelleCore.availableUpdateVersionString())
         return version.isEmpty ? nil : version
     }()
+    var quitForUpdateHandler: (() -> Void)?
     private init() {}
 }
 
@@ -135,11 +136,32 @@ struct NeatelleApp: App {
         NeatelleCore.setUpdateMessageCallback(neatelleUpdateMessage)
         NeatelleCore.setUpdatePromptCallback(neatelleUpdatePrompt)
         NeatelleCore.setUpdateAvailableCallback(neatelleUpdateAvailable)
+        NeatelleCore.setUpdateQuitCallback(neatelleUpdateQuit)
         _ = NeatelleCore.runInstallerIfNeeded()
         NeatelleCore.initialize()
-        NeatelleCore.checkForUpdatesOnLaunch()
         _preferences = State(initialValue: WritingPreferences.load())
         _noteFontSize = State(initialValue: NeatelleCore.noteFontSize())
+        let relay = commandRelay
+        UpdateStatusController.shared.quitForUpdateHandler = {
+            MainActor.assumeIsolated {
+                relay.flushPendingSync()
+                NeatelleCore.save()
+                NeatelleLogger.flushSync()
+                for window in NSApp.windows {
+                    var sheet = window.attachedSheet
+                    while let activeSheet = sheet {
+                        let nextSheet = activeSheet.attachedSheet
+                        window.endSheet(activeSheet, returnCode: .cancel)
+                        sheet = nextSheet
+                    }
+                }
+                while NSApp.modalWindow != nil {
+                    NSApp.abortModal()
+                }
+                NSApp.terminate(nil)
+            }
+        }
+        NeatelleCore.checkForUpdatesOnLaunch()
         Task { @MainActor in
             NeatelleLogger.shared.startMonitoring()
         }
@@ -2154,4 +2176,31 @@ private func neatelleUpdateAvailable(_ version: UnsafePointer<CChar>?) {
             UpdateStatusController.shared.availableVersion = nextVersion
         }
     }
+}
+
+@_cdecl("NeatelleUpdateQuit")
+private func neatelleUpdateQuit() {
+    let performQuit = {
+        MainActor.assumeIsolated {
+            if let handler = UpdateStatusController.shared.quitForUpdateHandler {
+                handler()
+            } else {
+                NeatelleCore.save()
+                NeatelleLogger.flushSync()
+                while NSApp.modalWindow != nil {
+                    NSApp.abortModal()
+                }
+                NSApp.terminate(nil)
+            }
+        }
+    }
+    if Thread.isMainThread {
+        performQuit()
+        return
+    }
+    let mainRunLoop = CFRunLoopGetMain()
+    CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) {
+        performQuit()
+    }
+    CFRunLoopWakeUp(mainRunLoop)
 }

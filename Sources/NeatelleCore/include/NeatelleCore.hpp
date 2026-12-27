@@ -637,6 +637,8 @@ using UpdatePromptCallback = bool (*)(const char *, const char *);
 void setUpdatePromptCallback(UpdatePromptCallback callback);
 using UpdateAvailableCallback = void (*)(const char *);
 void setUpdateAvailableCallback(UpdateAvailableCallback callback);
+using UpdateQuitCallback = void (*)();
+void setUpdateQuitCallback(UpdateQuitCallback callback);
 std::string availableUpdateVersionString();
 using LogCallback = void (*)(int, const char *, const char *);
 void setLogCallback(LogCallback callback);

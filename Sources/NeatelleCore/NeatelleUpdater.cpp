@@ -48,6 +48,7 @@ std::string availableUpdateVersion;
 std::atomic<UpdateMessageCallback> messageCallback{nullptr};
 std::atomic<UpdatePromptCallback> promptCallback{nullptr};
 std::atomic<UpdateAvailableCallback> updateAvailableCallback{nullptr};
+std::atomic<UpdateQuitCallback> quitCallback{nullptr};
 
 #if defined(__APPLE__)
 struct CFReleaser {
@@ -627,11 +628,13 @@ void checkForUpdatesWorker(bool silent) {
             return;
         }
 
-        std::filesystem::remove_all(expanded);
-        launchInstaller(packagePath, destination, release->expectedSha256);
-        if (kill(getpid(), SIGTERM) != 0) {
+        const auto onQuit = quitCallback.load();
+        if (onQuit == nullptr) {
             throw std::runtime_error("Could not quit Neatelle to finish installing the update.");
         }
+        std::filesystem::remove_all(expanded);
+        launchInstaller(packagePath, destination, release->expectedSha256);
+        onQuit();
         return;
     } catch (const std::exception &error) {
         if (!silent) showMessage("Update Neatelle", error.what());
@@ -656,6 +659,10 @@ void setUpdatePromptCallback(UpdatePromptCallback callback) {
 
 void setUpdateAvailableCallback(UpdateAvailableCallback callback) {
     updateAvailableCallback.store(callback);
+}
+
+void setUpdateQuitCallback(UpdateQuitCallback callback) {
+    quitCallback.store(callback);
 }
 
 std::string availableUpdateVersionString() {
