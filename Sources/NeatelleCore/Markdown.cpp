@@ -96,60 +96,60 @@ void appendSpan(std::vector<Span> &spans, std::int64_t start, std::int64_t lengt
 }
 
 void parseInlineLine(std::string_view input, ParseOutput &result) {
+    struct InlineToken {
+        enum class Kind { Text, StarDelim, Strike, Underline, Code, Link };
+        Kind kind = Kind::Text;
+        std::string_view text;
+        std::string_view destination;
+        std::size_t stars = 0;
+        bool canOpen = false;
+        bool canClose = false;
+        std::vector<bool> openOrder;   // true = bold, false = italic
+        std::vector<bool> closeOrder;  // true = bold, false = italic
+    };
+
+    std::vector<InlineToken> tokens;
+    std::vector<std::size_t> delimIndices;
     std::size_t cursor = 0;
     while (cursor < input.size()) {
-        const auto bold = input.find("**", cursor);
         const auto strike = input.find("~~", cursor);
         const auto underline = input.find("<u>", cursor);
         const auto code = input.find('`', cursor);
         const auto link = input.find('[', cursor);
-        const auto italic = input.find('*', cursor);
+        const auto star = input.find('*', cursor);
 
         std::size_t next = input.size();
-        for (const auto pos : {bold, strike, underline, code, link, italic}) {
+        for (const auto pos : {strike, underline, code, link, star}) {
             if (pos != std::string_view::npos && pos < next) next = pos;
         }
-        if (next > cursor) result.append(input.substr(cursor, next - cursor));
+        if (next > cursor) {
+            tokens.push_back(InlineToken{InlineToken::Kind::Text, input.substr(cursor, next - cursor)});
+        }
         if (next == input.size()) break;
 
-        if (next == bold && bold + 2 < input.size() && input[bold + 2] == '*') {
-            const auto close = input.find("***", bold + 3);
-            if (close != std::string_view::npos && close > bold + 3) {
-                const auto value = input.substr(bold + 3, close - bold - 3);
-                const auto start = result.length;
-                parseInlineLine(value, result);
-                const auto len = result.length - start;
-                appendSpan(result.doc.spans, start, len, "bold");
-                appendSpan(result.doc.spans, start, len, "italic");
-                cursor = close + 3;
-                continue;
-            }
-        }
-
-        if (next == bold) {
-            auto close = input.find("**", bold + 2);
-            if (close != std::string_view::npos && close + 2 < input.size() && input[close + 2] == '*') {
-                ++close;
-            }
-            if (close != std::string_view::npos && close > bold + 2) {
-                const auto value = input.substr(bold + 2, close - bold - 2);
-                const auto start = result.length;
-                parseInlineLine(value, result);
-                const auto len = result.length - start;
-                appendSpan(result.doc.spans, start, len, "bold");
-                cursor = close + 2;
-                continue;
-            }
+        if (next == star) {
+            std::size_t runEnd = star;
+            while (runEnd < input.size() && input[runEnd] == '*') ++runEnd;
+            auto isWs = [](char ch) {
+                return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+            };
+            const bool canOpen = (runEnd < input.size() && !isWs(input[runEnd]));
+            const bool canClose = (star > 0 && !isWs(input[star - 1]));
+            InlineToken delim;
+            delim.kind = InlineToken::Kind::StarDelim;
+            delim.stars = runEnd - star;
+            delim.canOpen = canOpen;
+            delim.canClose = canClose;
+            delimIndices.push_back(tokens.size());
+            tokens.push_back(std::move(delim));
+            cursor = runEnd;
+            continue;
         }
 
         if (next == strike) {
             const auto close = input.find("~~", strike + 2);
             if (close != std::string_view::npos && close > strike + 2) {
-                const auto value = input.substr(strike + 2, close - strike - 2);
-                const auto start = result.length;
-                parseInlineLine(value, result);
-                const auto len = result.length - start;
-                appendSpan(result.doc.spans, start, len, "strike");
+                tokens.push_back(InlineToken{InlineToken::Kind::Strike, input.substr(strike + 2, close - strike - 2)});
                 cursor = close + 2;
                 continue;
             }
@@ -158,11 +158,7 @@ void parseInlineLine(std::string_view input, ParseOutput &result) {
         if (next == underline) {
             const auto close = input.find("</u>", underline + 3);
             if (close != std::string_view::npos && close > underline + 3) {
-                const auto value = input.substr(underline + 3, close - underline - 3);
-                const auto start = result.length;
-                parseInlineLine(value, result);
-                const auto len = result.length - start;
-                appendSpan(result.doc.spans, start, len, "underline");
+                tokens.push_back(InlineToken{InlineToken::Kind::Underline, input.substr(underline + 3, close - underline - 3)});
                 cursor = close + 4;
                 continue;
             }
@@ -171,10 +167,7 @@ void parseInlineLine(std::string_view input, ParseOutput &result) {
         if (next == code && (next + 2 >= input.size() || input.substr(next, 3) != "```")) {
             const auto close = input.find('`', code + 1);
             if (close != std::string_view::npos && close > code + 1) {
-                const auto value = input.substr(code + 1, close - code - 1);
-                const auto start = result.length;
-                result.append(value);
-                appendSpan(result.doc.spans, start, utf16Length(value), "inlineCode");
+                tokens.push_back(InlineToken{InlineToken::Kind::Code, input.substr(code + 1, close - code - 1)});
                 cursor = close + 1;
                 continue;
             }
@@ -184,33 +177,128 @@ void parseInlineLine(std::string_view input, ParseOutput &result) {
             const auto closeLabel = input.find("](", link + 1);
             const auto closeURL = closeLabel == std::string_view::npos ? std::string_view::npos : input.find(')', closeLabel + 2);
             if (closeLabel != std::string_view::npos && closeURL != std::string_view::npos && closeLabel > link + 1) {
-                const auto label = input.substr(link + 1, closeLabel - link - 1);
-                const auto destination = input.substr(closeLabel + 2, closeURL - closeLabel - 2);
-                const auto start = result.length;
-                parseInlineLine(label, result);
-                const auto len = result.length - start;
-                appendSpan(result.doc.spans, start, len, "link", std::string(destination));
+                tokens.push_back(InlineToken{
+                    InlineToken::Kind::Link,
+                    input.substr(link + 1, closeLabel - link - 1),
+                    input.substr(closeLabel + 2, closeURL - closeLabel - 2)
+                });
                 cursor = closeURL + 1;
                 continue;
             }
         }
 
-        if (next == italic && (italic + 1 >= input.size() || input[italic + 1] != '*')) {
-            const auto close = input.find('*', italic + 1);
-            if (close != std::string_view::npos && close > italic + 1 &&
-                (close + 1 >= input.size() || input[close + 1] != '*')) {
-                const auto value = input.substr(italic + 1, close - italic - 1);
-                const auto start = result.length;
-                parseInlineLine(value, result);
-                const auto len = result.length - start;
-                appendSpan(result.doc.spans, start, len, "italic");
-                cursor = close + 1;
-                continue;
+        tokens.push_back(InlineToken{InlineToken::Kind::Text, input.substr(next, 1)});
+        cursor = next + 1;
+    }
+
+    // Match '*' delimiter runs with flanking rules and a stack so nested/adjacent
+    // bold+italic markers (like ***A*B*C*** or **A *B*!** or *A **B**!*) never leak raw '*'.
+    if (delimIndices.size() >= 2) {
+        std::vector<std::size_t> openStack;
+        openStack.reserve(delimIndices.size());
+        for (const auto tokenIndex : delimIndices) {
+            auto &closer = tokens[tokenIndex];
+            while (closer.stars > 0 && closer.canClose && !openStack.empty()) {
+                std::size_t chosen = openStack.size();
+                // Prefer exact-strength match (2+ with 2+, or 1 with 1) from top of stack.
+                for (std::size_t s = openStack.size(); s-- > 0;) {
+                    const auto oi = openStack[s];
+                    if (oi + 1 == tokenIndex) continue;
+                    const auto &op = tokens[oi];
+                    if (op.stars == 0) continue;
+                    if ((closer.stars >= 2 && op.stars >= 2) || (closer.stars == 1 && op.stars == 1)) {
+                        chosen = s;
+                        break;
+                    }
+                }
+                if (chosen == openStack.size()) {
+                    for (std::size_t s = openStack.size(); s-- > 0;) {
+                        const auto oi = openStack[s];
+                        if (oi + 1 == tokenIndex) continue;
+                        const auto &op = tokens[oi];
+                        if (op.stars == 0) continue;
+                        // Never let a single '*' steal one star from '**' or vice versa.
+                        if (closer.stars == 1 && op.stars == 2) continue;
+                        if (closer.stars == 2 && op.stars == 1) continue;
+                        chosen = s;
+                        break;
+                    }
+                }
+                if (chosen == openStack.size()) break;
+                const auto openerTokenIndex = openStack[chosen];
+                auto &opener = tokens[openerTokenIndex];
+                const bool useBold = opener.stars >= 2 && closer.stars >= 2;
+                const std::size_t consume = useBold ? 2 : 1;
+                opener.stars -= consume;
+                closer.stars -= consume;
+                opener.openOrder.push_back(useBold);
+                closer.closeOrder.push_back(useBold);
+                if (opener.stars == 0) {
+                    openStack.erase(openStack.begin() + static_cast<std::ptrdiff_t>(chosen));
+                }
+            }
+            if (closer.stars > 0 && closer.canOpen) {
+                openStack.push_back(tokenIndex);
             }
         }
+    }
 
-        result.append(input.substr(next, 1));
-        cursor = next + 1;
+    std::vector<std::int64_t> boldStarts;
+    std::vector<std::int64_t> italicStarts;
+    for (const auto &token : tokens) {
+        switch (token.kind) {
+        case InlineToken::Kind::Text:
+            result.append(token.text);
+            break;
+        case InlineToken::Kind::StarDelim: {
+            // Close matched emphasis ending at this delimiter.
+            for (bool isBold : token.closeOrder) {
+                if (isBold && !boldStarts.empty()) {
+                    const auto start = boldStarts.back();
+                    boldStarts.pop_back();
+                    appendSpan(result.doc.spans, start, result.length - start, "bold");
+                } else if (!isBold && !italicStarts.empty()) {
+                    const auto start = italicStarts.back();
+                    italicStarts.pop_back();
+                    appendSpan(result.doc.spans, start, result.length - start, "italic");
+                }
+            }
+            // Any unmatched '*' stay as literal text.
+            for (std::size_t i = 0; i < token.stars; ++i) {
+                result.append("*");
+            }
+            // Open matched emphasis starting at this delimiter (innermost last).
+            for (auto it = token.openOrder.rbegin(); it != token.openOrder.rend(); ++it) {
+                if (*it) boldStarts.push_back(result.length);
+                else italicStarts.push_back(result.length);
+            }
+            break;
+        }
+        case InlineToken::Kind::Strike: {
+            const auto start = result.length;
+            parseInlineLine(token.text, result);
+            appendSpan(result.doc.spans, start, result.length - start, "strike");
+            break;
+        }
+        case InlineToken::Kind::Underline: {
+            const auto start = result.length;
+            parseInlineLine(token.text, result);
+            appendSpan(result.doc.spans, start, result.length - start, "underline");
+            break;
+        }
+        case InlineToken::Kind::Code: {
+            const auto start = result.length;
+            result.append(token.text);
+            appendSpan(result.doc.spans, start, utf16Length(token.text), "inlineCode");
+            break;
+        }
+        case InlineToken::Kind::Link: {
+            const auto start = result.length;
+            parseInlineLine(token.text, result);
+            appendSpan(result.doc.spans, start, result.length - start, "link", std::string(token.destination));
+            break;
+        }
+        }
     }
 }
 
@@ -703,6 +791,321 @@ std::string serializeMarkdownDoc(const std::string &plainText, const std::vector
     std::ranges::stable_sort(others, byStart);
     std::size_t nextHeading = 0;
     std::size_t nextOther = 0;
+    struct LineRun {
+        std::string text;
+        bool bold = false;
+        bool italic = false;
+        bool strike = false;
+        bool underline = false;
+        bool inlineCode = false;
+        bool hasLink = false;
+        std::string linkValue;
+    };
+    std::vector<LineRun> lineRuns;
+
+    auto emitInner = [&](const LineRun &run) {
+        if (run.strike) result += "~~";
+        if (run.underline) result += "<u>";
+        if (run.inlineCode) result += '`';
+        result += run.text;
+        if (run.inlineCode) result += '`';
+        if (run.underline) result += "</u>";
+        if (run.strike) result += "~~";
+    };
+
+    auto sameOuterGroup = [](const LineRun &a, const LineRun &b) {
+        return a.hasLink == b.hasLink && a.linkValue == b.linkValue;
+    };
+
+    auto trimRunOuterSpaces = [](const LineRun &run, std::string_view &lead, std::string_view &core, std::string_view &trail) {
+        std::string_view sv = run.text;
+        std::size_t l = 0;
+        while (l < sv.size() && (sv[l] == ' ' || sv[l] == '\t')) ++l;
+        std::size_t r = sv.size();
+        while (r > l && (sv[r - 1] == ' ' || sv[r - 1] == '\t')) --r;
+        lead = sv.substr(0, l);
+        core = sv.substr(l, r - l);
+        trail = sv.substr(r);
+    };
+
+    auto isAllSpaces = [](std::string_view sv) {
+        for (char ch : sv) {
+            if (ch != ' ' && ch != '\t') return false;
+        }
+        return true;
+    };
+
+    auto emitDecorated = [&](const LineRun &run, std::string_view body) {
+        if (body.empty()) return;
+        if (run.strike) result += "~~";
+        if (run.underline) result += "<u>";
+        if (run.inlineCode) result += '`';
+        result += body;
+        if (run.inlineCode) result += '`';
+        if (run.underline) result += "</u>";
+        if (run.strike) result += "~~";
+    };
+
+    auto coalesceRuns = [&](std::vector<LineRun> &runs) {
+        std::size_t write = 0;
+        for (std::size_t read = 0; read < runs.size(); ++read) {
+            if (runs[read].text.empty()) continue;
+            if (write > 0
+                && runs[write - 1].bold == runs[read].bold
+                && runs[write - 1].italic == runs[read].italic
+                && runs[write - 1].strike == runs[read].strike
+                && runs[write - 1].underline == runs[read].underline
+                && runs[write - 1].inlineCode == runs[read].inlineCode
+                && runs[write - 1].hasLink == runs[read].hasLink
+                && runs[write - 1].linkValue == runs[read].linkValue) {
+                runs[write - 1].text.append(runs[read].text);
+            } else {
+                if (write != read) runs[write] = std::move(runs[read]);
+                ++write;
+            }
+        }
+        runs.resize(write);
+    };
+
+    auto flushLineRuns = [&]() {
+        if (lineRuns.empty()) return;
+
+        // First strip bold/italic from leading and trailing whitespace-only runs of every
+        // contiguous bold/italic span within each link group. Then re-coalesce so
+        // adjacent strike/underline/code whitespace runs collapse into a single wrapper.
+        auto stripOuterWhitespaceFlag = [&](bool isBold) {
+            std::size_t i = 0;
+            while (i < lineRuns.size()) {
+                auto flag = [&](LineRun &r) -> bool& {
+                    return isBold ? r.bold : r.italic;
+                };
+                if (!flag(lineRuns[i])) {
+                    ++i;
+                    continue;
+                }
+                std::size_t end = i + 1;
+                while (end < lineRuns.size()
+                       && sameOuterGroup(lineRuns[i], lineRuns[end])
+                       && flag(lineRuns[end])) {
+                    ++end;
+                }
+                std::size_t coreStart = i;
+                while (coreStart < end && isAllSpaces(lineRuns[coreStart].text)) {
+                    flag(lineRuns[coreStart]) = false;
+                    ++coreStart;
+                }
+                std::size_t coreEnd = end;
+                while (coreEnd > coreStart && isAllSpaces(lineRuns[coreEnd - 1].text)) {
+                    --coreEnd;
+                    flag(lineRuns[coreEnd]) = false;
+                }
+                i = end;
+            }
+        };
+
+        // Repeat until stable because trimming bold can expose trailing spaces for italic and vice versa.
+        stripOuterWhitespaceFlag(true);
+        stripOuterWhitespaceFlag(false);
+        stripOuterWhitespaceFlag(true);
+        coalesceRuns(lineRuns);
+
+        // Emit a contiguous slice [from, to) with a single active outer emphasis
+        // (`outerBold` == true means bold is open; false means italic is open) while
+        // keeping the inner emphasis continuously open across maximal sub-runs.
+        auto emitWithOuter = [&](std::size_t from, std::size_t to, bool outerBold) {
+            const char *outerMark = outerBold ? "**" : "*";
+            const char *innerMark = outerBold ? "*" : "**";
+            auto hasInner = [&](const LineRun &r) { return outerBold ? r.italic : r.bold; };
+
+            while (from < to && isAllSpaces(lineRuns[from].text)) {
+                emitInner(lineRuns[from++]);
+            }
+            std::size_t trailStart = to;
+            while (trailStart > from && isAllSpaces(lineRuns[trailStart - 1].text)) {
+                --trailStart;
+            }
+            const std::size_t origTo = to;
+            to = trailStart;
+            auto emitTrailingSpaces = [&]() {
+                for (std::size_t t = trailStart; t < origTo; ++t) {
+                    emitInner(lineRuns[t]);
+                }
+            };
+
+            if (from >= to) {
+                emitTrailingSpaces();
+                return;
+            }
+
+            std::string_view firstLead, firstCore, firstTrail;
+            std::string_view lastLead, lastCore, lastTrail;
+            trimRunOuterSpaces(lineRuns[from], firstLead, firstCore, firstTrail);
+            trimRunOuterSpaces(lineRuns[to - 1], lastLead, lastCore, lastTrail);
+
+            if (from + 1 == to) {
+                if (firstCore.empty()) {
+                    emitInner(lineRuns[from]);
+                    emitTrailingSpaces();
+                    return;
+                }
+                result += firstLead;
+                result += outerMark;
+                if (hasInner(lineRuns[from])) result += innerMark;
+                emitDecorated(lineRuns[from], firstCore);
+                if (hasInner(lineRuns[from])) result += innerMark;
+                result += outerMark;
+                result += firstTrail;
+                emitTrailingSpaces();
+                return;
+            }
+
+            result += firstLead;
+            result += outerMark;
+            bool innerOpen = false;
+            if (hasInner(lineRuns[from])) {
+                result += innerMark;
+                innerOpen = true;
+            }
+            emitDecorated(lineRuns[from], firstCore);
+            if (innerOpen && !hasInner(lineRuns[from + 1])) {
+                result += innerMark;
+                innerOpen = false;
+            }
+            result += firstTrail;
+
+            for (std::size_t k = from + 1; k + 1 < to; ++k) {
+                const bool wantInner = hasInner(lineRuns[k]);
+                if (wantInner && !innerOpen) {
+                    std::string_view lead, core, trail;
+                    trimRunOuterSpaces(lineRuns[k], lead, core, trail);
+                    result += lead;
+                    if (!core.empty()) {
+                        result += innerMark;
+                        innerOpen = true;
+                        emitDecorated(lineRuns[k], core);
+                        if (!hasInner(lineRuns[k + 1])) {
+                            result += innerMark;
+                            innerOpen = false;
+                        }
+                    } else {
+                        emitInner(lineRuns[k]);
+                    }
+                    result += trail;
+                } else if (!wantInner && innerOpen) {
+                    result += innerMark;
+                    innerOpen = false;
+                    emitInner(lineRuns[k]);
+                } else if (wantInner && innerOpen && !hasInner(lineRuns[k + 1])) {
+                    std::string_view lead, core, trail;
+                    trimRunOuterSpaces(lineRuns[k], lead, core, trail);
+                    result += lead;
+                    emitDecorated(lineRuns[k], core);
+                    result += innerMark;
+                    innerOpen = false;
+                    result += trail;
+                } else {
+                    emitInner(lineRuns[k]);
+                }
+            }
+
+            result += lastLead;
+            if (hasInner(lineRuns[to - 1]) && !innerOpen) {
+                result += innerMark;
+                innerOpen = true;
+            } else if (!hasInner(lineRuns[to - 1]) && innerOpen) {
+                result += innerMark;
+                innerOpen = false;
+            }
+            emitDecorated(lineRuns[to - 1], lastCore);
+            if (innerOpen) {
+                result += innerMark;
+                innerOpen = false;
+            }
+            result += outerMark;
+            result += lastTrail;
+            emitTrailingSpaces();
+        };
+
+        std::size_t i = 0;
+        while (i < lineRuns.size()) {
+            const auto &first = lineRuns[i];
+            if (!first.bold && !first.italic && !first.strike && !first.underline && !first.inlineCode && !first.hasLink) {
+                result += first.text;
+                ++i;
+                continue;
+            }
+            std::size_t groupEnd = i + 1;
+            while (groupEnd < lineRuns.size()
+                   && sameOuterGroup(first, lineRuns[groupEnd])
+                   && (lineRuns[groupEnd].bold || lineRuns[groupEnd].italic
+                       || lineRuns[groupEnd].strike || lineRuns[groupEnd].underline
+                       || lineRuns[groupEnd].inlineCode || lineRuns[groupEnd].hasLink)) {
+                ++groupEnd;
+            }
+            if (first.hasLink) result += '[';
+
+            std::size_t j = i;
+            while (j < groupEnd) {
+                if (lineRuns[j].bold && lineRuns[j].italic) {
+                    std::size_t boldEnd = j + 1;
+                    while (boldEnd < groupEnd && lineRuns[boldEnd].bold) ++boldEnd;
+                    std::size_t italicEnd = j + 1;
+                    while (italicEnd < groupEnd && lineRuns[italicEnd].italic) ++italicEnd;
+                    if (italicEnd > boldEnd) {
+                        emitWithOuter(j, italicEnd, false);
+                        j = italicEnd;
+                    } else {
+                        emitWithOuter(j, boldEnd, true);
+                        j = boldEnd;
+                    }
+                    continue;
+                }
+                if (lineRuns[j].italic) {
+                    std::size_t italicEnd = j + 1;
+                    while (italicEnd < groupEnd && lineRuns[italicEnd].italic) ++italicEnd;
+                    if (italicEnd < groupEnd && lineRuns[italicEnd].bold && lineRuns[italicEnd - 1].bold) {
+                        std::size_t split = italicEnd;
+                        while (split > j && lineRuns[split - 1].bold) --split;
+                        if (split > j) {
+                            emitWithOuter(j, split, false);
+                            j = split;
+                            continue;
+                        }
+                    }
+                    emitWithOuter(j, italicEnd, false);
+                    j = italicEnd;
+                    continue;
+                }
+                if (lineRuns[j].bold) {
+                    std::size_t boldEnd = j + 1;
+                    while (boldEnd < groupEnd && lineRuns[boldEnd].bold) ++boldEnd;
+                    if (boldEnd < groupEnd && lineRuns[boldEnd].italic && lineRuns[boldEnd - 1].italic) {
+                        std::size_t split = boldEnd;
+                        while (split > j && lineRuns[split - 1].italic) --split;
+                        if (split > j) {
+                            emitWithOuter(j, split, true);
+                            j = split;
+                            continue;
+                        }
+                    }
+                    emitWithOuter(j, boldEnd, true);
+                    j = boldEnd;
+                    continue;
+                }
+                emitInner(lineRuns[j]);
+                ++j;
+            }
+
+            if (first.hasLink) {
+                result += "](";
+                result += first.linkValue;
+                result += ')';
+            }
+            i = groupEnd;
+        }
+        lineRuns.clear();
+    };
+
     std::vector<std::size_t> active;
     ForwardByteOffsets offsets(plain);
 
@@ -731,6 +1134,7 @@ std::string serializeMarkdownDoc(const std::string &plainText, const std::vector
             }
         }
         if (codeBlock) {
+            flushLineRuns();
             const auto begin = offsets.at(cursor);
             const auto endIndex = std::min(textLength, codeBlock->start + codeBlock->length);
             const auto end = offsets.at(endIndex);
@@ -772,44 +1176,39 @@ std::string serializeMarkdownDoc(const std::string &plainText, const std::vector
         const auto begin = offsets.at(cursor);
         const auto end = offsets.at(next);
         const std::string_view fullSegment = plain.substr(begin, end - begin);
-        const bool hasInlineStyle = hasInlineCode || hasUnderline || hasStrike || hasItalic || hasBold || linkSpan != nullptr;
-        if (!hasInlineStyle) {
-            result += fullSegment;
-        } else {
-            // Never wrap line terminators inside inline formatting delimiters;
-            // parseInline splits on '\n' first, so cross-line delimiters leak
-            // raw Markdown/HTML markers back into the editor.
-            std::size_t segPos = 0;
-            while (segPos < fullSegment.size()) {
-                const std::size_t termPos = fullSegment.find_first_of("\r\n", segPos);
-                const std::size_t chunkEnd = termPos == std::string_view::npos ? fullSegment.size() : termPos;
-                if (chunkEnd > segPos) {
-                    const std::string_view chunk = fullSegment.substr(segPos, chunkEnd - segPos);
-                    if (linkSpan) result += '[';
-                    if (hasBold) result += "**";
-                    if (hasItalic) result += '*';
-                    if (hasStrike) result += "~~";
-                    if (hasUnderline) result += "<u>";
-                    if (hasInlineCode) result += '`';
-                    result += chunk;
-                    if (hasInlineCode) result += '`';
-                    if (hasUnderline) result += "</u>";
-                    if (hasStrike) result += "~~";
-                    if (hasItalic) result += '*';
-                    if (hasBold) result += "**";
-                    if (linkSpan) {
-                        result += "](";
-                        result += linkSpan->value;
-                        result += ')';
-                    }
+        const std::string_view linkVal = linkSpan ? std::string_view(linkSpan->value) : std::string_view{};
+        const bool hasLink = linkSpan != nullptr;
+
+        // Split on line terminators so inline markers never cross '\n' or '\r'.
+        std::size_t segPos = 0;
+        while (segPos < fullSegment.size()) {
+            const std::size_t termPos = fullSegment.find_first_of("\r\n", segPos);
+            const std::size_t chunkEnd = termPos == std::string_view::npos ? fullSegment.size() : termPos;
+            if (chunkEnd > segPos) {
+                const std::string_view chunk = fullSegment.substr(segPos, chunkEnd - segPos);
+                if (!lineRuns.empty()
+                    && lineRuns.back().bold == hasBold
+                    && lineRuns.back().italic == hasItalic
+                    && lineRuns.back().strike == hasStrike
+                    && lineRuns.back().underline == hasUnderline
+                    && lineRuns.back().inlineCode == hasInlineCode
+                    && lineRuns.back().hasLink == hasLink
+                    && lineRuns.back().linkValue == linkVal) {
+                    lineRuns.back().text.append(chunk);
+                } else {
+                    lineRuns.push_back(LineRun{
+                        std::string(chunk), hasBold, hasItalic, hasStrike, hasUnderline, hasInlineCode, hasLink, std::string(linkVal)
+                    });
                 }
-                if (termPos == std::string_view::npos) break;
-                result += fullSegment[termPos];
-                segPos = termPos + 1;
             }
+            if (termPos == std::string_view::npos) break;
+            flushLineRuns();
+            result += fullSegment[termPos];
+            segPos = termPos + 1;
         }
         cursor = next;
     }
+    flushLineRuns();
     return result;
 }
 

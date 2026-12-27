@@ -539,7 +539,7 @@ final class EditorScrollView: NSScrollView {
     private var lastLayoutBoundsWidth: CGFloat = -1
     private var lastAppliedMaxWidth: CGFloat = -1
     private var lastAppliedVerticalInset: CGFloat = -1
-    private var isSuppressingAutoScroll = false
+    var isSuppressingAutoScroll = false
     var setNotesVisible: ((Bool) -> Void)?
 
     private var swipeState = NeatelleCore.NotesSwipeState()
@@ -1933,13 +1933,28 @@ struct EditorTextView: NSViewRepresentable {
 
             prepareProgrammaticUndo(in: textView, actionName: kind.capitalized)
             defer { textView.undoManager?.enableUndoRegistration() }
+            let scrollView = textView.enclosingScrollView
+            let editorScrollView = scrollView as? EditorScrollView
+            let markdownTextView = textView as? MarkdownTextView
+            let savedOrigin = scrollView?.contentView.bounds.origin
+            let wasScrollSuppressing = editorScrollView?.isSuppressingAutoScroll ?? false
+            let wasTextSuppressing = markdownTextView?.isSuppressingAutoScroll ?? false
+            editorScrollView?.isSuppressingAutoScroll = true
+            markdownTextView?.isSuppressingAutoScroll = true
+            defer {
+                editorScrollView?.isSuppressingAutoScroll = wasScrollSuppressing
+                markdownTextView?.isSuppressingAutoScroll = wasTextSuppressing
+            }
             applyingMarkdown = true
-            storage.beginEditing()
-            storage.removeAttribute(attrKey, range: NSRange(location: 0, length: storage.length))
             let nsString = storage.string as NSString
+            let safeTarget = NSIntersectionRange(target, NSRange(location: 0, length: storage.length))
+            let styleScope = nsString.paragraphRange(for: safeTarget)
+            storage.beginEditing()
+            storage.removeAttribute(attrKey, range: styleScope)
             for span in updatedSpans where span.kind == kind {
-                let range = NSRange(location: span.start, length: span.length)
-                guard range.location >= 0, NSMaxRange(range) <= storage.length else { continue }
+                let fullSpanRange = NSRange(location: span.start, length: span.length)
+                let range = NSIntersectionRange(fullSpanRange, styleScope)
+                guard range.length > 0 else { continue }
                 if kind == "inlineCode" {
                     for subRange in MarkdownTextView.nonNewlineSubranges(in: nsString, range: range) {
                         storage.addAttribute(attrKey, value: true, range: subRange)
@@ -1951,8 +1966,18 @@ struct EditorTextView: NSViewRepresentable {
             storage.endEditing()
             textView.setSelectedRange(target)
             publishDocument(from: textView)
-            applyVisualStyles(to: textView)
+            applyVisualStyles(to: textView, scope: styleScope)
             textView.didChangeText()
+            if let scrollView, let savedOrigin, let docView = scrollView.documentView {
+                let clipView = scrollView.contentView
+                let maxY = max(0, docView.bounds.height - clipView.bounds.height)
+                let clampedOrigin = NSPoint(x: savedOrigin.x, y: min(max(0, savedOrigin.y), maxY))
+                if abs(clipView.bounds.origin.y - clampedOrigin.y) > 0.5
+                    || abs(clipView.bounds.origin.x - clampedOrigin.x) > 0.5 {
+                    clipView.setBoundsOrigin(clampedOrigin)
+                    scrollView.reflectScrolledClipView(clipView)
+                }
+            }
             applyingMarkdown = false
         }
 
@@ -2637,14 +2662,18 @@ struct EditorTextView: NSViewRepresentable {
             undoCoalesceState = NeatelleCore.UndoCoalesceState()
             applyingMarkdown = true
             let scrollView = target.enclosingScrollView
+            let editorScrollView = scrollView as? EditorScrollView
+            let markdownTarget = target as? MarkdownTextView
             let savedOrigin = scrollView?.contentView.bounds.origin
+            let wasScrollSuppressing = editorScrollView?.isSuppressingAutoScroll ?? false
+            let wasTextSuppressing = markdownTarget?.isSuppressingAutoScroll ?? false
+            editorScrollView?.isSuppressingAutoScroll = true
+            markdownTarget?.isSuppressingAutoScroll = true
             let manager = target.undoManager
             manager?.disableUndoRegistration()
-            if let markdownTarget = target as? MarkdownTextView {
-                markdownTarget.disposeAllCodeBlockViews()
-            }
+            markdownTarget?.disposeAllCodeBlockViews()
             storage.setAttributedString(MarkdownPresentationAdapter.parse(restoredMarkdown))
-            if let markdownTarget = target as? MarkdownTextView {
+            if let markdownTarget {
                 attachCodeBlockDelegates(in: markdownTarget, syncViews: false)
             }
             let length = storage.length
@@ -2657,7 +2686,9 @@ struct EditorTextView: NSViewRepresentable {
             scheduleCoreSync(markdown: restoredMarkdown)
             applyVisualStyles(to: target)
             target.didChangeText()
-            if let container = target.textContainer {
+            if let markdownTarget {
+                markdownTarget.ensureFullDocumentLayout()
+            } else if let container = target.textContainer {
                 target.layoutManager?.ensureLayout(for: container)
             }
             if let scrollView, let savedOrigin, let docView = scrollView.documentView {
@@ -2667,7 +2698,8 @@ struct EditorTextView: NSViewRepresentable {
                 clipView.setBoundsOrigin(clampedOrigin)
                 scrollView.reflectScrolledClipView(clipView)
             }
-            target.scrollRangeToVisible(restoredRange)
+            editorScrollView?.isSuppressingAutoScroll = wasScrollSuppressing
+            markdownTarget?.isSuppressingAutoScroll = wasTextSuppressing
             manager?.enableUndoRegistration()
             applyingMarkdown = false
         }
