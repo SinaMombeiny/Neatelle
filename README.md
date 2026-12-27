@@ -8,8 +8,8 @@ The core engine (`NeatelleCore`) is written in C++ so it can compile natively on
 ## Features
 
 - **Private & local-first:** Neatelle stores your drafts locally in `~/Documents/Neatelle Drafts/`, and nobody except you has access to them.
-- **Distraction-free editor:** Live Markdown formatting for headings, lists, links, inline monostyled text, and syntax-highlighted code blocks (`/code`).
-- **Drafts & trash management:** Pin important drafts, rename or switch drafts from the sidebar, and recover deleted drafts from Recently Deleted (kept for 30 days) with a read-only preview matching your editor typography and layout.
+- **Distraction-free editor:** Live Markdown formatting for headings, lists, links, inline monostyled text, and syntax-highlighted code blocks (`/code`), with automatic RTL writing direction detection and non-Latin keyboard shortcut support.
+- **Drafts & trash management:** Pin important drafts, rename or switch drafts from the sidebar, select multiple drafts for batch actions, and recover deleted drafts from Recently Deleted (kept for 30 days) with a read-only preview matching your editor typography and layout.
 - **Hover-to-reveal sidebar:** Move your pointer to the left edge to gently reveal the Drafts panel and hide it when you move away (toggleable in Settings).
 - **Code block line wrapping:** Toggle soft wrapping for long lines inside code blocks to fit the editor width, with smart wrap-aware editing and deletion.
 - **Custom typography:** Comes with **STIX Two Text** bundled in the app, plus settings for font family, size, line spacing, paragraph spacing, editor width, text alignment, and System / Light / Dark appearance.
@@ -53,6 +53,7 @@ Requires **macOS 14.0 or later** on **Apple silicon** (`arm64`).
 
 | Shortcut | Action |
 | --- | --- |
+| `⌘ N` | New draft |
 | `⌘ P` | Show or hide Drafts sidebar |
 | `↑` / `↓` | Move between drafts in sidebar |
 | `Delete` | Delete selected draft in sidebar |
