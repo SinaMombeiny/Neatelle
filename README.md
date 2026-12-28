@@ -17,6 +17,12 @@ The core engine (`NeatelleCore`) is written in C++ so it can compile natively on
 - **Automatic updates:** Checks GitHub Releases silently on launch (or anytime via **Neatelle → Check for Updates...**) and installs updates from `Neatelle-<version>-MacOS.pkg`.
 - **Built-in diagnostics:** Inspect live memory usage, thread count, and core storage stats in **Window → Diagnostic Logs** (`⌥⌘L`).
 
+## Privacy
+
+Neatelle doesn't collect any data about you. There's no account, analytics or tracking. Your drafts are saved on your Mac in `~/Documents/Neatelle Drafts/`.
+
+The only connection Neatelle makes on its own is to GitHub, to check for and download updates.
+
 ## Install on macOS
 
 Requires **macOS 14.0 or later** on **Apple silicon** (`arm64`).
