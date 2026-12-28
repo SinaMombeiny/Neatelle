@@ -1,5 +1,5 @@
 # Neatelle
-<img width="2398" height="1508" alt="Neatelle" src="https://github.com/user-attachments/assets/c1a92064-76e3-4d42-bdc5-4bb01e3214e9" />
+<img width="1207" height="806" alt="N" src="https://github.com/user-attachments/assets/31a14a14-dbb6-4fab-9969-700268d320c0" />
 
 A minimal native writing app for macOS built with **SwiftUI** and a **C++** core.
 
